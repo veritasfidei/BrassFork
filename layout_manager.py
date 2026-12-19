@@ -143,7 +143,7 @@ def matches_queue_filter(filename: str, status: str, query: str, category: str) 
             "Downloading",
             "Active",
             "Starting...",
-            "Extracting...",
+            "Extracting...", "Verifying...",
             "Solving CAPTCHA...",
             "Waiting for you to solve CAPTCHA",
             "Queued",

@@ -121,6 +121,7 @@ from PyQt6.QtCore import Qt, QTimer, QUrl, QEvent, QRectF, QSize, QPointF, QDate
 from theme_styles import DARK_THEME_QSS, LIGHT_THEME_QSS
 import layout_manager
 from title_bar import CustomTitleBar, FramelessResizeHelper
+import integrity
 from theme_manager import (
     BUILTIN_THEMES, get_active_theme, set_active_theme,
     list_theme_names, resolve_theme, get_bundled_themes_dir,
@@ -372,9 +373,9 @@ class ModernTaskDelegate(QStyledItemDelegate):
         elif col == 2:
             status_text = item.text(2) if item else ""
             if status_text:
-                is_error = "Error" in status_text or status_text == "Contains Errors" or status_text == "CAPTCHA Timeout"
-                is_done = status_text in ("Completed", "Extracted")
-                is_active = status_text in ("Downloading", "Active", "Extracting...", "Solving CAPTCHA...", "Waiting for you to solve CAPTCHA", "Starting...")
+                is_error = "Error" in status_text or status_text in ("Contains Errors", "CAPTCHA Timeout", "Corrupt")
+                is_done = status_text in ("Completed", "Extracted", "Verified")
+                is_active = status_text in ("Downloading", "Active", "Extracting...", "Verifying...", "Solving CAPTCHA...", "Waiting for you to solve CAPTCHA", "Starting...")
                 is_paused = status_text in ("Paused", "Pausing...", "Cancelled", "Extract Cancelled")
 
                 # Detect if the app is currently running in dark or light mode based on window palette
@@ -480,12 +481,12 @@ class ModernTaskDelegate(QStyledItemDelegate):
                 if fill_w > 0:
                     fill_rect = QRectF(rect.x() + 4, bar_y, fill_w, bar_h)
                     
-                    is_error = "Error" in status or status == "Contains Errors"
-                    is_done = status in ("Completed", "Extracted", "Extract Cancelled")
+                    is_error = "Error" in status or status in ("Contains Errors", "Corrupt")
+                    is_done = status in ("Completed", "Extracted", "Extract Cancelled", "Verified")
                     
                     # Progress bar stays standard neutral/blue fill, or emerald on complete;
                     # violet while extracting so it reads differently from a download.
-                    if status == "Extracting...":
+                    if status in ("Extracting...", "Verifying..."):
                         g_start = _qcolor(w_tokens.get("progress_extract_start"), "#a78bfa" if is_dark else "#7c3aed")
                         g_end = _qcolor(w_tokens.get("progress_extract_end"), "#6d28d9" if is_dark else "#5b21b6")
                     elif is_done:
@@ -587,7 +588,8 @@ def load_settings():
         "close_to_tray": False,
         "first_launch_setup_done": False,
         "separate_completed_downloads": True,
-        "auto_start_on_boot": False
+        "auto_start_on_boot": False,
+        "auto_verify_archives": False
     }
     settings_path = get_settings_path()
     if os.path.exists(settings_path):
@@ -807,6 +809,14 @@ class SettingsDialog(QDialog):
             "Automatically start unfinished downloads when BrassFork opens, ordering "
             "individual folders from smallest total size to largest (not smallest file within a folder).")
         layout.addRow("Auto-start downloads on launch (smallest folder first):", self.auto_start_boot_checkbox)
+
+        # Auto-Verify Archive Integrity After Download (OFF by default)
+        self.auto_verify_checkbox = QCheckBox()
+        self.auto_verify_checkbox.setChecked(self.current_settings.get("auto_verify_archives", False))
+        self.auto_verify_checkbox.setToolTip(
+            "Automatically verify archive integrity (size, RAR/ZIP/7z headers, and CRC) once a folder "
+            "finishes downloading, without extracting. Corrupt files are flagged so you can re-download only those parts.")
+        layout.addRow("Auto-verify archive integrity after download:", self.auto_verify_checkbox)
         
         # Buttons
         button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
@@ -844,6 +854,7 @@ class SettingsDialog(QDialog):
             self.skip_delete_checkbox.setChecked(False)
             self.close_to_tray_checkbox.setChecked(False)
             self.auto_start_boot_checkbox.setChecked(False)
+            self.auto_verify_checkbox.setChecked(False)
             
             # Reset background invisible settings as well
             self.current_settings["column_widths"] = {}
@@ -871,7 +882,8 @@ class SettingsDialog(QDialog):
             "close_to_tray": self.close_to_tray_checkbox.isChecked(),
             "first_launch_setup_done": self.current_settings.get("first_launch_setup_done", False),
             "separate_completed_downloads": self.current_settings.get("separate_completed_downloads", True),
-            "auto_start_on_boot": self.auto_start_boot_checkbox.isChecked()
+            "auto_start_on_boot": self.auto_start_boot_checkbox.isChecked(),
+            "auto_verify_archives": self.auto_verify_checkbox.isChecked()
         }
 
 
@@ -1455,6 +1467,7 @@ class MainWindow(QMainWindow):
     # Emitted from the connectivity-probe thread once a window-open probe
     # succeeds; carries `now` and is handled on the GUI thread.
     _offpeak_open_ready = pyqtSignal(object)
+    _verify_finished = pyqtSignal(str, object, object, bool)
 
     def __init__(self):
         super().__init__()
@@ -1492,6 +1505,8 @@ class MainWindow(QMainWindow):
         self.dl_session = curl_requests.Session(impersonate="chrome")
         self.is_all_selected = False
         self.extracted_folders = set()
+        self.verified_folders = set()
+        self._verify_finished.connect(self._on_verify_finished)
         self._closing = False
         self._force_quit = False
         self._tray_icon = None
@@ -2785,6 +2800,7 @@ class MainWindow(QMainWindow):
         menu.addAction("[C] Cancel", self.cancel_selected)
         menu.addSeparator()
         menu.addAction("Extract Now", self.manual_extract_selected)
+        menu.addAction("Verify Integrity", self.manual_verify_selected)
         menu.addAction("Open Folder", self.open_selected_folder)
         if any(t.is_update and t.status == "Completed" for t in self.get_selected_tasks()):
             menu.addAction("Install Update", self.install_selected_update)
@@ -3862,7 +3878,7 @@ class MainWindow(QMainWindow):
         for task in self.tasks:
             if not task.tree_item:
                 continue
-            extracting = task.status == "Extracting..."
+            extracting = task.status in ("Extracting...", "Verifying...")
             if extracting:
                 prog_str = f"{task.extract_progress:.1f}%" if task.extract_progress is not None else "-"
             else:
@@ -3877,14 +3893,14 @@ class MainWindow(QMainWindow):
                 remaining_bytes = task.total_bytes - task.downloaded_bytes
                 eta_seconds = remaining_bytes / (task.speed * 1024 * 1024)
                 eta_str = self.format_eta(eta_seconds)
-            elif task.status in ("Completed", "Extracted", "Extracting..."):
+            elif task.status in ("Completed", "Extracted", "Extracting...", "Verifying...", "Verified"):
                 eta_str = "-"
             
             if task.tree_item.text(0) != task.filename:
                 task.tree_item.setText(0, task.filename)
             task.tree_item.setText(2, task.status)
             # Apply word wrap to the tooltip text to avoid very long horizontal lines
-            if "Error" in task.status and task.error_message:
+            if ("Error" in task.status or task.status == "Corrupt") and task.error_message:
                 import textwrap
                 wrapped_text = "\n".join(textwrap.wrap(task.error_message, width=60))
                 task.tree_item.setToolTip(2, wrapped_text)
@@ -3908,9 +3924,9 @@ class MainWindow(QMainWindow):
             task.tree_item.setData(1, Qt.ItemDataRole.UserRole, task.status)
                 
         # Update telemetry stat counters
-        active_count = sum(1 for t in self.tasks if t.status in ("Downloading", "Starting...", "Solving CAPTCHA...", "Waiting for you to solve CAPTCHA", "Extracting..."))
+        active_count = sum(1 for t in self.tasks if t.status in ("Downloading", "Starting...", "Solving CAPTCHA...", "Waiting for you to solve CAPTCHA", "Extracting...", "Verifying..."))
         queued_count = sum(1 for t in self.tasks if t.status in ("Queued", "Pending"))
-        done_count = sum(1 for t in self.tasks if t.status in ("Completed", "Extracted", "Extract Cancelled"))
+        done_count = sum(1 for t in self.tasks if t.status in ("Completed", "Extracted", "Extract Cancelled", "Verified"))
         self.stat_active_val.setText(str(active_count))
         self.stat_queued_val.setText(str(queued_count))
         self.stat_done_val.setText(str(done_count))
@@ -3966,11 +3982,11 @@ class MainWindow(QMainWindow):
                             
                     total_speed += getattr(task, 'speed', 0.0)
                     
-                    if task.status not in ("Completed", "Extracted", "Extracting...", "Extract Cancelled"):
+                    if task.status not in ("Completed", "Extracted", "Extracting...", "Extract Cancelled", "Verified", "Verifying..."):
                         all_completed = False
-                    if task.status == "Extracting...":
+                    if task.status in ("Extracting...", "Verifying..."):
                         extracting_progress.append(task.extract_progress)
-                    if "Error" in task.status:
+                    if "Error" in task.status or task.status == "Corrupt":
                         any_error = True
                     if task.status in ("Downloading", "Starting...", "Pending"):
                         any_downloading = True
@@ -3978,7 +3994,14 @@ class MainWindow(QMainWindow):
             # Determine batch status
             batch_status = "Queued"
             if all_completed:
-                batch_status = "Extracting..." if extracting_progress else "Completed"
+                if any(t.status == "Verifying..." for t in self.tasks if t.folder_name == batch_item.text(0)):
+                    batch_status = "Verifying..."
+                elif extracting_progress:
+                    batch_status = "Extracting..."
+                elif all(t.status == "Verified" for t in self.tasks if t.folder_name == batch_item.text(0)):
+                    batch_status = "Verified"
+                else:
+                    batch_status = "Completed"
             elif any_error:
                 batch_status = "Contains Errors"
             elif any_downloading:
@@ -3986,7 +4009,7 @@ class MainWindow(QMainWindow):
                 
             prog = (total_dl / total_size * 100) if total_size > 0 else 0
             prog_str = f"{prog:.1f}%"
-            if batch_status == "Extracting...":
+            if batch_status in ("Extracting...", "Verifying..."):
                 # The whole folder extracts together, so its tasks share one value.
                 known = [p for p in extracting_progress if p is not None]
                 prog = sum(known) / len(known) if known else 0.0
@@ -4052,12 +4075,189 @@ class MainWindow(QMainWindow):
                         if active >= self.max_workers:
                             break
             
+            # Check for optional auto-verification after download
+            if self.settings.get("auto_verify_archives", False):
+                self.check_auto_verification()
+
             # Check for extraction
             if self.extract_checkbox.isChecked():
                 self.check_extraction()
                 
             time.sleep(1)
             
+    def manual_verify_selected(self):
+        selected_tasks = self.get_selected_tasks()
+        if not selected_tasks:
+            QMessageBox.information(self, "No Selection", "Select one or more completed files or folders to verify.")
+            return
+
+        verifiable_statuses = {"Completed", "Extracted", "Extract Cancelled", "Verified", "Corrupt"}
+        targets = [t for t in selected_tasks if t.status in verifiable_statuses]
+        if not targets:
+            QMessageBox.information(
+                self,
+                "Nothing to Verify",
+                "Only completed downloads can be verified. Wait for active downloads to finish first.",
+            )
+            return
+
+        folders = sorted({t.folder_name for t in targets})
+        label = folders[0] if len(folders) == 1 else f"{len(folders)} folders"
+        threading.Thread(target=self.verify_tasks, args=(label, targets, True), daemon=True).start()
+
+    def check_auto_verification(self):
+        folders = {}
+        for task in self.tasks:
+            folders.setdefault(task.folder_name, []).append(task)
+
+        for folder_name, tasks_in_folder in folders.items():
+            if folder_name in self.verified_folders:
+                continue
+            if any(getattr(t, "is_update", False) for t in tasks_in_folder):
+                continue
+            if not tasks_in_folder:
+                continue
+            if any(t.status == "Verifying..." for t in tasks_in_folder):
+                continue
+            if all(t.status in ("Completed", "Extracted") for t in tasks_in_folder):
+                self.verified_folders.add(folder_name)
+                threading.Thread(
+                    target=self.verify_tasks,
+                    args=(folder_name, list(tasks_in_folder), False),
+                    daemon=True,
+                ).start()
+
+    def verify_tasks(self, label, tasks_to_verify, is_manual=True):
+        prev_status = {t: t.status for t in tasks_to_verify}
+        for t in tasks_to_verify:
+            t.status = "Verifying..."
+            t.extract_progress = 0.0
+            t.cancel_flag = False
+
+        def should_stop():
+            return self._closing or any(t.cancel_flag for t in tasks_to_verify)
+
+        def on_progress(pct):
+            for t in tasks_to_verify:
+                if t.status == "Verifying...":
+                    t.extract_progress = float(pct)
+
+        try:
+            extractor_type, base_cmd, seven_zip = self._find_extractor()
+            tool_cmd = seven_zip or base_cmd
+            tool_type = "7z" if seven_zip else extractor_type
+
+            entries = [
+                {
+                    "filepath": getattr(t, "filepath", "") or os.path.join(t.save_dir, t.filename),
+                    "expected_size": getattr(t, "total_bytes", 0) or 0,
+                }
+                for t in tasks_to_verify
+            ]
+
+            report = integrity.verify_file_batch(
+                entries,
+                tool_cmd=tool_cmd,
+                tool_type=tool_type,
+                on_progress=on_progress,
+                should_stop=should_stop,
+            )
+
+            corrupt_by_path = {
+                os.path.normcase(os.path.abspath(c["filepath"])): c["reason"]
+                for c in report["corrupt"]
+                if c.get("filepath")
+            }
+            corrupt_by_name = {
+                c["filename"].lower(): c["reason"]
+                for c in report["corrupt"]
+                if c.get("filename")
+            }
+
+            for t in tasks_to_verify:
+                t.extract_progress = None
+                fp = getattr(t, "filepath", "") or os.path.join(t.save_dir, t.filename)
+                norm_fp = os.path.normcase(os.path.abspath(fp)) if fp else ""
+                reason = corrupt_by_path.get(norm_fp) or corrupt_by_name.get(t.filename.lower())
+                if reason:
+                    t.status = "Corrupt"
+                    t.error_message = f"Integrity check failed: {reason}"
+                else:
+                    t.status = "Verified"
+                    t.error_message = ""
+
+            self.trigger_history_save()
+            self._verify_finished.emit(label, list(tasks_to_verify), report, bool(is_manual))
+        except integrity.VerificationCancelled:
+            for t in tasks_to_verify:
+                t.extract_progress = None
+                t.status = prev_status.get(t, "Completed")
+        except Exception as exc:
+            logging.error("Integrity verification failed for %s: %s", label, exc)
+            for t in tasks_to_verify:
+                t.extract_progress = None
+                t.status = prev_status.get(t, "Completed")
+
+    def _on_verify_finished(self, label, tasks_checked, report, is_manual):
+        self._last_completed_layout_sig = None
+        if hasattr(self, "_reorganize_completed_section"):
+            self._reorganize_completed_section(force=True)
+
+        corrupt_items = report.get("corrupt", [])
+        passed_items = report.get("passed", [])
+
+        if not corrupt_items:
+            if is_manual:
+                QMessageBox.information(
+                    self,
+                    "Integrity Verified",
+                    f"All {len(passed_items)} file(s) in '{label}' passed integrity verification with no errors.",
+                )
+            return
+
+        # Build concise report of corrupt files and offer one-click re-download
+        lines = []
+        for item in corrupt_items[:20]:
+            lines.append(f"• {item['filename']} — {item['reason']}")
+        if len(corrupt_items) > 20:
+            lines.append(f"...and {len(corrupt_items) - 20} more.")
+        detail_text = "\n".join(lines)
+
+        box = QMessageBox(self)
+        box.setWindowTitle("Corrupt Files Detected")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText(
+            f"Integrity check for '{label}' found {len(corrupt_items)} corrupt file(s) "
+            f"out of {len(corrupt_items) + len(passed_items)} checked."
+        )
+        box.setInformativeText(detail_text)
+        redownload_btn = box.addButton("Re-download Corrupt Files", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Close", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+
+        if box.clickedButton() == redownload_btn:
+            corrupt_tasks = [t for t in tasks_checked if t.status == "Corrupt"]
+            for t in corrupt_tasks:
+                fp = getattr(t, "filepath", "") or os.path.join(t.save_dir, t.filename)
+                try:
+                    if fp and os.path.isfile(fp):
+                        os.remove(fp)
+                except OSError:
+                    pass
+                t.downloaded_bytes = 0
+                t.progress = 0.0
+                t.speed = 0.0
+                t.error_message = ""
+                t.cancel_flag = False
+                t.pause_flag = False
+                t.status = "Pending"
+                self.verified_folders.discard(t.folder_name)
+                self.extracted_folders.discard(t.folder_name)
+            self.trigger_history_save()
+            self._last_completed_layout_sig = None
+            if hasattr(self, "_reorganize_completed_section"):
+                self._reorganize_completed_section(force=True)
+
     def manual_extract_selected(self):
         selected_tasks = self.get_selected_tasks()
         if not selected_tasks:
@@ -4117,7 +4317,7 @@ class MainWindow(QMainWindow):
             if any(getattr(t, "is_update", False) for t in tasks_in_folder):
                 continue
 
-            valid_extraction_statuses = {"Completed", "Extracted", "Extracting..."}
+            valid_extraction_statuses = {"Completed", "Extracted", "Extracting...", "Verified"}
             if tasks_in_folder and all(t.status in valid_extraction_statuses for t in tasks_in_folder):
                 if all(t.status == "Extracted" for t in tasks_in_folder):
                     self.extracted_folders.add(folder_name)
