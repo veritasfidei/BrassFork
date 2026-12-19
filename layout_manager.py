@@ -152,10 +152,10 @@ def matches_queue_filter(filename: str, status: str, query: str, category: str) 
         ):
             return False
     elif cat == "done":
-        if st not in ("Completed", "Extracted"):
+        if st not in ("Completed", "Completed ✓", "Extracted", "Verified"):
             return False
     elif cat == "errors":
-        if not ("Error" in st or st in ("Contains Errors", "CAPTCHA Timeout", "Cancelled", "Extract Cancelled")):
+        if not ("Error" in st or st in ("Contains Errors", "CAPTCHA Timeout", "Cancelled", "Extract Cancelled", "Corrupt")):
             return False
 
     q = (query or "").strip().lower()
@@ -165,7 +165,7 @@ def matches_queue_filter(filename: str, status: str, query: str, category: str) 
     return True
 
 
-COMPLETED_STATUSES = ("Completed", "Extracted", "Extract Cancelled")
+COMPLETED_STATUSES = ("Completed", "Completed ✓", "Extracted", "Extract Cancelled", "Verified")
 AUTOSTART_ELIGIBLE_STATUSES = ("Queued", "Paused", "Pending")
 
 

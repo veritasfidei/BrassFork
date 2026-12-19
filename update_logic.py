@@ -1,178 +1,250 @@
-from PyQt6.QtCore import QThread, pyqtSignal, QTimer, QMetaObject, Qt, Q_ARG
-from PyQt6.QtWidgets import QDialog, QVBoxLayout, QLabel, QProgressBar, QMessageBox
-import sys
-import os
-import time
+"""GitHub Releases update checker and silent background downloader for BrassFork."""
+
 import json
-import urllib.request
-import tempfile
-import threading
-import re
 import logging
+import os
+import re
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
 
-_VERSION_PATTERN = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(.*)$", re.IGNORECASE)
+try:
+    from PyQt6.QtCore import QThread, pyqtSignal
+    _HAS_PYQT6 = True
+except ImportError:
+    _HAS_PYQT6 = False
 
-def version_key(version):
+
+_VERSION_PATTERN = re.compile(r"^v?(\d+(?:\.\d+)*)(.*)$", re.IGNORECASE)
+
+
+def version_key(version: str):
+    """Parse dotted numeric version strings (e.g. v1.0.2, v1.0.2.1, v1.1.0)
+    into a comparable tuple padded to 4 numeric segments."""
+    if not version:
+        return None
     match = _VERSION_PATTERN.fullmatch(version.strip())
     if not match:
         return None
+    nums_str, suffix = match.groups()
+    parts = [int(x) for x in nums_str.split(".")]
+    while len(parts) < 4:
+        parts.append(0)
+    return tuple(parts), bool(suffix.strip()), suffix.strip().casefold()
 
-    major, minor, patch, suffix = match.groups()
-    # major > minor > patch; patch + suffix > patch
-    return int(major), int(minor), int(patch), bool(suffix), suffix.casefold()
 
-def is_newer_version(latest_version, current_version):
+def is_newer_version(latest_version: str, current_version: str) -> bool:
     latest_key = version_key(latest_version)
     current_key = version_key(current_version)
     return latest_key is not None and current_key is not None and latest_key > current_key
 
-class UpdateCheckerThread(QThread):
-    update_available = pyqtSignal(str, str, str) # version, changelog, download_url
-    no_update_found = pyqtSignal()
-    error_checking = pyqtSignal(str)
-    check_finished = pyqtSignal(float) # Emits the new timestamp to save
-    
-    def __init__(self, current_version, repo, settings_path, force=False):
-        super().__init__()
-        self.current_version = current_version
-        self.repo = repo
-        self.settings_path = settings_path
-        self.force = force
-        
-    def _read_last_check(self):
-        try:
-            if os.path.exists(self.settings_path):
-                with open(self.settings_path, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    return data.get("last_update_check", 0.0)
-        except Exception:
-            pass
-        return 0.0
 
-    def _write_last_check(self, timestamp):
-        data = {}
-        try:
-            if os.path.exists(self.settings_path):
-                with open(self.settings_path, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-        except Exception:
-            pass
-        data["last_update_check"] = timestamp
-        try:
-            with open(self.settings_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, indent=4)
-        except Exception:
-            pass
-        
-    def run(self):
-        try:
-            if sys.platform != "win32" or (not hasattr(sys, "frozen") and not self.force):
-                return
-                
-            now = time.time()
-            last_check = self._read_last_check()
-            if not self.force and (now - last_check < 86400):
-                return
-                
-            req = urllib.request.Request(
-                f"https://api.github.com/repos/{self.repo}/releases/latest",
-                headers={"User-Agent": f"BrassFork-Updater/{self.current_version}", "Accept": "application/vnd.github+json"}
-            )
-            with urllib.request.urlopen(req, timeout=10) as res:
-                data = json.loads(res.read().decode())
-            
-            latest_version = data.get("tag_name", "")
-            
-            if latest_version and is_newer_version(latest_version, self.current_version):
-                assets = data.get("assets", [])
-                download_url = None
-                for asset in assets:
-                    name = asset.get("name", "")
-                    if ("BrassFork" in name or "SilverSpoon" in name) and name.endswith(".zip"):
-                        download_url = asset.get("browser_download_url")
-                        break
-                        
-                if download_url:
-                    self.update_available.emit(latest_version, data.get("body", "No changelog provided."), download_url)
+def select_release_asset(assets: list):
+    """Pick the best BrassFork Windows release asset from GitHub Releases API.
+
+    Priority:
+      1. BrassFork Setup installer (.exe)
+      2. Any Windows .exe installer
+      3. BrassFork portable archive (.zip)
+      4. Any .zip archive
+    Returns (asset_name, download_url) or (None, None).
+    """
+    if not assets:
+        return None, None
+
+    exes = []
+    zips = []
+    for asset in assets:
+        name = (asset.get("name") or "").strip()
+        url = (asset.get("browser_download_url") or "").strip()
+        if not name or not url:
+            continue
+        low = name.lower()
+        if low.endswith(".exe"):
+            exes.append((name, url))
+        elif low.endswith(".zip"):
+            zips.append((name, url))
+
+    # 1. BrassFork Setup.exe
+    for name, url in exes:
+        low = name.lower()
+        if "brassfork" in low and "setup" in low:
+            return name, url
+    # 2. Any BrassFork .exe or generic Setup .exe
+    for name, url in exes:
+        if "brassfork" in name.lower() or "setup" in name.lower():
+            return name, url
+    if exes:
+        return exes[0]
+
+    # 3. BrassFork .zip fallback
+    for name, url in zips:
+        if "brassfork" in name.lower():
+            return name, url
+    if zips:
+        return zips[0]
+
+    return None, None
+
+
+if _HAS_PYQT6:
+    class UpdateCheckerThread(QThread):
+        update_available = pyqtSignal(str, str, str)  # version, changelog, download_url
+        no_update_found = pyqtSignal()
+        error_checking = pyqtSignal(str)
+        check_finished = pyqtSignal(float)
+
+        def __init__(self, current_version, repo, settings_path, force=False):
+            super().__init__()
+            self.current_version = current_version
+            self.repo = repo
+            self.settings_path = settings_path
+            self.force = force
+
+        def _read_last_check(self):
+            try:
+                if os.path.exists(self.settings_path):
+                    with open(self.settings_path, "r", encoding="utf-8") as f:
+                        return float(json.load(f).get("last_update_check", 0.0))
+            except Exception:
+                pass
+            return 0.0
+
+        def _write_last_check(self, timestamp):
+            data = {}
+            try:
+                if os.path.exists(self.settings_path):
+                    with open(self.settings_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+            except Exception:
+                pass
+            data["last_update_check"] = timestamp
+            try:
+                with open(self.settings_path, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=4)
+            except Exception:
+                pass
+
+        def run(self):
+            try:
+                if sys.platform != "win32" or (not hasattr(sys, "frozen") and not self.force):
+                    return
+
+                now = time.time()
+                last_check = self._read_last_check()
+                if not self.force and (now - last_check < 86400):
+                    return
+
+                headers = {
+                    "User-Agent": f"BrassFork-Updater/{self.current_version}",
+                    "Accept": "application/vnd.github+json",
+                }
+                data = None
+                try:
+                    req = urllib.request.Request(
+                        f"https://api.github.com/repos/{self.repo}/releases/latest",
+                        headers=headers,
+                    )
+                    with urllib.request.urlopen(req, timeout=15) as res:
+                        data = json.loads(res.read().decode("utf-8", "replace"))
+                except urllib.error.HTTPError as http_err:
+                    if http_err.code == 404:
+                        # GitHub returns 404 on /releases/latest when no stable release is published yet.
+                        # Fall back to /releases (which also lists pre-releases); if none exist, treat as up-to-date.
+                        try:
+                            req_all = urllib.request.Request(
+                                f"https://api.github.com/repos/{self.repo}/releases?per_page=5",
+                                headers=headers,
+                            )
+                            with urllib.request.urlopen(req_all, timeout=15) as res_all:
+                                rels = json.loads(res_all.read().decode("utf-8", "replace"))
+                            if isinstance(rels, list):
+                                published = [r for r in rels if not r.get("draft")]
+                                if published:
+                                    data = published[0]
+                        except urllib.error.HTTPError as http_err2:
+                            if http_err2.code != 404:
+                                raise
+                    else:
+                        raise
+
+                if not data:
+                    if self.force:
+                        self.no_update_found.emit()
                     self._write_last_check(now)
                     self.check_finished.emit(now)
                     return
-                    
-            if self.force:
-                self.no_update_found.emit()
-                    
-            self._write_last_check(now)
-            self.check_finished.emit(now)
-            
-        except Exception as e:
-            self._write_last_check(time.time())
-            self.check_finished.emit(time.time())
-            if self.force:
-                self.error_checking.emit(str(e))
 
-class UpdateDownloaderDialog(QDialog):
-    def __init__(self, download_url, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Downloading Update...")
-        self.setFixedSize(400, 100)
-        self.download_url = download_url
-        
-        layout = QVBoxLayout(self)
-        self.label = QLabel("Downloading latest version, please wait...")
-        layout.addWidget(self.label)
-        
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, 100)
-        layout.addWidget(self.progress_bar)
-        
-        self.error = None
-        self.temp_zip = None
-        self.finished = False
+                latest_version = (data.get("tag_name") or "").strip()
+                if latest_version and is_newer_version(latest_version, self.current_version):
+                    _, download_url = select_release_asset(data.get("assets", []))
+                    if download_url:
+                        self.update_available.emit(
+                            latest_version,
+                            data.get("body") or "No release notes provided.",
+                            download_url,
+                        )
+                        self._write_last_check(now)
+                        self.check_finished.emit(now)
+                        return
 
-        self.timer = QTimer()
-        self.timer.timeout.connect(self.check_worker)
-        self.timer.start(100)
+                if self.force:
+                    self.no_update_found.emit()
 
-        self.worker = threading.Thread(target=self.download_update, daemon=True)
-        self.worker.start()
+                self._write_last_check(now)
+                self.check_finished.emit(now)
 
-    def check_worker(self):
-        if self.finished:
-            self.timer.stop()
-            if self.error:
-                QMessageBox.critical(self, "Update Error", f"Failed to download update:\n{self.error}")
-                self.reject()
-            else:
-                self.accept()
+            except Exception as exc:
+                now = time.time()
+                self._write_last_check(now)
+                self.check_finished.emit(now)
+                if self.force:
+                    self.error_checking.emit(str(exc))
 
-    def download_update(self):
-        try:
-            self.temp_zip = os.path.join(tempfile.gettempdir(), f"brassfork_update_{int(time.time())}.zip")
-            req = urllib.request.Request(self.download_url, headers={"User-Agent": "BrassFork-Updater"})
-            with urllib.request.urlopen(req, timeout=60) as r:
-                total_length = r.headers.get("Content-Length")
-                
-                with open(self.temp_zip, "wb") as f:
-                    if total_length is None:
-                        f.write(r.read())
-                    else:
-                        downloaded = 0
-                        total_length = int(total_length)
+    class SilentUpdateDownloader(QThread):
+        """Silently downloads a BrassFork release installer/archive in the
+        background without cluttering the user's download queue."""
+
+        download_finished = pyqtSignal(str, str)  # version, local_filepath
+        download_failed = pyqtSignal(str, str)    # version, error_message
+
+        def __init__(self, version: str, download_url: str, parent=None):
+            super().__init__(parent)
+            self.version = version
+            self.download_url = download_url
+
+        def run(self):
+            dest_path = None
+            try:
+                update_dir = os.path.join(tempfile.gettempdir(), "BrassFork_Update")
+                os.makedirs(update_dir, exist_ok=True)
+                raw_name = os.path.basename(self.download_url.split("?", 1)[0]) or f"BrassFork-{self.version}-Setup.exe"
+                safe_name = re.sub(r'[<>:"/\\|?*]', "_", raw_name)
+                dest_path = os.path.join(update_dir, safe_name)
+
+                req = urllib.request.Request(
+                    self.download_url,
+                    headers={"User-Agent": f"BrassFork-Updater/{self.version}"},
+                )
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    with open(dest_path, "wb") as out:
                         while True:
-                            chunk = r.read(8192)
+                            chunk = resp.read(65536)
                             if not chunk:
                                 break
-                            downloaded += len(chunk)
-                            f.write(chunk)
-                            done = int(100 * downloaded / total_length)
-                            QMetaObject.invokeMethod(self.progress_bar, "setValue", Qt.ConnectionType.QueuedConnection, Q_ARG(int, done))
-                            
-        except Exception as e:
-            self.error = str(e)
-            if self.temp_zip and os.path.exists(self.temp_zip):
-                try: os.remove(self.temp_zip)
-                except Exception:
-                    logging.debug("Failed to remove temp zip during cleanup", exc_info=True)
-        finally:
-            self.finished = True
+                            out.write(chunk)
 
+                if not os.path.isfile(dest_path) or os.path.getsize(dest_path) <= 0:
+                    raise RuntimeError("Downloaded update file is empty.")
+
+                self.download_finished.emit(self.version, dest_path)
+            except Exception as exc:
+                logging.error("Silent update download failed (%s): %s", self.version, exc)
+                if dest_path and os.path.exists(dest_path):
+                    try:
+                        os.remove(dest_path)
+                    except OSError:
+                        pass
+                self.download_failed.emit(self.version, str(exc))

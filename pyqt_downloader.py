@@ -374,7 +374,7 @@ class ModernTaskDelegate(QStyledItemDelegate):
             status_text = item.text(2) if item else ""
             if status_text:
                 is_error = "Error" in status_text or status_text in ("Contains Errors", "CAPTCHA Timeout", "Corrupt")
-                is_done = status_text in ("Completed", "Extracted", "Verified")
+                is_done = status_text in ("Completed", "Completed ✓", "Extracted", "Verified")
                 is_active = status_text in ("Downloading", "Active", "Extracting...", "Verifying...", "Solving CAPTCHA...", "Waiting for you to solve CAPTCHA", "Starting...")
                 is_paused = status_text in ("Paused", "Pausing...", "Cancelled", "Extract Cancelled")
 
@@ -482,7 +482,7 @@ class ModernTaskDelegate(QStyledItemDelegate):
                     fill_rect = QRectF(rect.x() + 4, bar_y, fill_w, bar_h)
                     
                     is_error = "Error" in status or status in ("Contains Errors", "Corrupt")
-                    is_done = status in ("Completed", "Extracted", "Extract Cancelled", "Verified")
+                    is_done = status in ("Completed", "Completed ✓", "Extracted", "Extract Cancelled", "Verified")
                     
                     # Progress bar stays standard neutral/blue fill, or emerald on complete;
                     # violet while extracting so it reads differently from a download.
@@ -538,7 +538,7 @@ ProgressBarDelegate = ModernTaskDelegate
 from curl_cffi import requests as curl_requests
 from cf_turnstile import TurnstileSolver
 from PyQt6.QtCore import QMetaObject, Q_ARG
-from update_logic import UpdateCheckerThread
+from update_logic import UpdateCheckerThread, SilentUpdateDownloader
 import datetime as _dt
 import scheduler as offpeak
 from ui_style import button_style
@@ -550,9 +550,9 @@ from providers import (
 from extraction import list_archive, is_extracted, run_with_progress, ExtractionCancelled
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
-CURRENT_VERSION = "v1.0.0"
+CURRENT_VERSION = "v1.0.2.1"
 UPSTREAM_SILVERSPOON_VERSION = "v1.6.0"
-GITHUB_REPO = "billysams21/SilverSpoon"
+GITHUB_REPO = "veritasfidei/BrassFork"
 
 def get_settings_path():
     return os.path.expanduser("~/.silverspoon_settings.json")
@@ -1818,10 +1818,6 @@ class MainWindow(QMainWindow):
         github_action.triggered.connect(self.open_github_link)
         help_menu.addAction(github_action)
         
-        contact_action = QAction("&Contact Us", self)
-        contact_action.triggered.connect(self.open_contact_link)
-        help_menu.addAction(contact_action)
-        
         contributing_action = QAction("C&ontributing Guide", self)
         contributing_action.triggered.connect(self.show_contributing_dialog)
         help_menu.addAction(contributing_action)
@@ -2952,7 +2948,7 @@ class MainWindow(QMainWindow):
             if self._is_separator_item(batch_item):
                 continue
             folder_tasks = [t for t in self.tasks if t.folder_name == batch_item.text(0)]
-            if folder_tasks and all(t.status in ("Completed", "Extracted", "Extract Cancelled") for t in folder_tasks):
+            if folder_tasks and all(t.status in ("Completed", "Completed ✓", "Extracted", "Extract Cancelled", "Verified") for t in folder_tasks):
                 batch_item.setExpanded(False)
             else:
                 batch_item.setExpanded(True)
@@ -2973,10 +2969,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.critical(self, "Error", f"Failed to read file:\n{e}")
 
     def open_github_link(self):
-        QDesktopServices.openUrl(QUrl("https://github.com/billysams21/SilverSpoon"))
-        
-    def open_contact_link(self):
-        QDesktopServices.openUrl(QUrl("https://github.com/billysams21/SilverSpoon/issues"))
+        QDesktopServices.openUrl(QUrl(f"https://github.com/{GITHUB_REPO}"))
         
     def show_contributing_dialog(self):
         QMessageBox.information(self, "Contributing Guide",
@@ -2998,7 +2991,7 @@ class MainWindow(QMainWindow):
             f"({UPSTREAM_SILVERSPOON_VERSION}), originally created and developed by <b>billysams21</b>.</p>"
             "<p>Licensed under the <b>GNU General Public License v3.0 (GNU GPLv3)</b>, retaining the original SilverSpoon license.</p>"
             "<hr>"
-            "<h4>What's New in BrassFork v1.0.0:</h4>"
+            f"<h4>What's New in BrassFork {CURRENT_VERSION}:</h4>"
             "<ul>"
             "<li><b>Custom Theme Engine:</b> Drop-in JSON/QSS themes with wallpaper scrims, plus bundled <b>Sanctuary Nocturne</b> and <b>Vespers Twilight</b> themes (View → Theme).</li>"
             "<li><b>Modular Layouts &amp; Drag-and-Drop:</b> 4 presets (Modern Sidebar, Classic Bento, Command Center, Compact Focus), live queue search/filter pills, and freeform panel docking (Ctrl+Shift+L).</li>"
@@ -3006,6 +2999,8 @@ class MainWindow(QMainWindow):
             "<li><b>Separate Completed Downloads:</b> Toggleable Completed divider across all layouts to keep the active queue clutter-free.</li>"
             "<li><b>Background Tray Mode:</b> Optional Close to System Tray setting that keeps downloads running in the background while leaving Minimize normal.</li>"
             "<li><b>Boot Auto-Start:</b> Right-click Auto-Start on Launch per download/folder, plus a Settings toggle to auto-start queued folders from smallest to largest.</li>"
+            "<li><b>Custom Integrated Title Bar:</b> Frameless GitHub Desktop-style top bar integrating the BrassFork icon, menus, and window controls over a soft theme-matched gradient.</li>"
+            "<li><b>Archive Integrity Verification:</b> Right-click Verify Integrity (plus optional auto-verify in Settings) checks size, RAR4/RAR5/ZIP/7z headers, and full CRC via 7-Zip without extracting—marking clean files <b>Completed ✓</b> and offering one-click re-download of corrupt parts.</li>"
             "<li><b>Turnstile Solver Hardening:</b> Eliminates Chromium crash-restore popups, hides off-screen solver windows from the taskbar, kills orphaned browser trees, and auto-closes after idle.</li>"
             "</ul>"
             "<hr>"
@@ -3024,10 +3019,11 @@ class MainWindow(QMainWindow):
         save_settings(self.settings)
 
     def manual_update_check(self):
+        self._manual_update_requested = True
         self.manual_checker = UpdateCheckerThread(CURRENT_VERSION, GITHUB_REPO, get_settings_path(), force=True)
         self.manual_checker.update_available.connect(self.prompt_update)
         self.manual_checker.check_finished.connect(self.update_last_check_time)
-        self.manual_checker.no_update_found.connect(lambda: QMessageBox.information(self, "Up to date", "You are already using the latest version of BrassFork!"))
+        self.manual_checker.no_update_found.connect(lambda: QMessageBox.information(self, "Up to date", f"You are already using the latest version of BrassFork ({CURRENT_VERSION})!"))
         self.manual_checker.error_checking.connect(lambda err: QMessageBox.warning(self, "Update Check Failed", f"Could not check for updates:\n{err}"))
         self.manual_checker.start()
         
@@ -3037,67 +3033,80 @@ class MainWindow(QMainWindow):
         self.settings = load_settings()
         
     def prompt_update(self, version, changelog, download_url):
-        current_exe_dir = os.path.dirname(sys.executable)
-        test_file = os.path.join(current_exe_dir, ".update_test_permission")
-        try:
-            with open(test_file, 'w') as f:
-                f.write("test")
-            os.remove(test_file)
-        except PermissionError:
-            QMessageBox.warning(
-                self, "Update Available (Admin Required)",
-                f"Version {version} is available!\n\n"
-                f"However, BrassFork is located in a protected folder:\n{current_exe_dir}\n\n"
-                "Please run BrassFork as Administrator to update automatically, or move it to a normal folder like Downloads or Desktop."
-            )
+        """Silently download and install the latest BrassFork release in the background."""
+        is_manual = bool(getattr(self, "_manual_update_requested", False))
+        self._manual_update_requested = False
+
+        if getattr(self, "_silent_update_worker", None) is not None and self._silent_update_worker.isRunning():
+            if is_manual:
+                QMessageBox.information(
+                    self,
+                    "Update in Progress",
+                    f"BrassFork {version} is already downloading in the background and will install automatically once ready.",
+                )
             return
-        except Exception:
-            pass
-            
-        # Don't queue the same version twice — but re-offer if the previous try
-        # failed/was cancelled, or its downloaded file is gone.
-        for t in self.tasks:
-            if (getattr(t, "is_update", False) and t.update_version == version
-                    and t.status not in ("Error", "Cancelled")
-                    and os.path.exists(t.filepath)):
-                return
 
-        # Add the update to the normal download queue so it downloads through the
-        # proven engine (pause/resume/Range-resume) instead of a fragile modal
-        # downloader. The user starts it like any other task; on completion it
-        # offers to install now or on next launch.
-        task = self._make_update_task(version, download_url)
-        self.add_task_to_ui(task)
+        if is_manual:
+            if getattr(self, "_tray_icon", None) is not None and self._tray_icon.isVisible():
+                self._tray_icon.showMessage(
+                    "BrassFork Update",
+                    f"Downloading BrassFork {version} in the background. It will update and restart automatically.",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    4000,
+                )
+            else:
+                QMessageBox.information(
+                    self,
+                    "Updating BrassFork",
+                    f"Found BrassFork {version}!\n\n"
+                    "Downloading in the background now — BrassFork will update and restart automatically once finished.",
+                )
 
-        dialog = QDialog(self)
-        dialog.setWindowTitle(f"Update Available: {version}")
-        dialog.setMinimumWidth(500)
+        self._silent_update_worker = SilentUpdateDownloader(version, download_url, parent=self)
+        self._silent_update_worker.download_finished.connect(self._apply_silent_update)
+        self._silent_update_worker.download_failed.connect(
+            lambda ver, err, manual=is_manual: self._on_silent_update_failed(ver, err, manual)
+        )
+        self._silent_update_worker.start()
 
-        layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel(f"<b>A new version ({version}) is available!</b>"))
-        layout.addWidget(QLabel(
-            f'Added to your download queue as "<b>{task.folder_name}</b>". '
-            "Start it now or later — you can pause and resume it like any "
-            "other download."))
+    def _on_silent_update_failed(self, version, error_msg, is_manual):
+        logging.error("Background update to %s failed: %s", version, error_msg)
+        if is_manual:
+            QMessageBox.warning(
+                self,
+                "Update Failed",
+                f"Could not download BrassFork {version}:\n{error_msg}",
+            )
 
-        text_edit = QTextEdit()
-        text_edit.setReadOnly(True)
-        text_edit.setMarkdown(changelog)
-        layout.addWidget(text_edit)
+    def _apply_silent_update(self, version, local_path):
+        """Install a silently downloaded BrassFork Setup.exe or .zip release."""
+        if not local_path or not os.path.isfile(local_path):
+            return
 
-        btn_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Yes | QDialogButtonBox.StandardButton.No)
-        btn_box.button(QDialogButtonBox.StandardButton.Yes).setText("Start download now")
-        btn_box.button(QDialogButtonBox.StandardButton.No).setText("I'll start it later")
-        btn_box.accepted.connect(dialog.accept)
-        btn_box.rejected.connect(dialog.reject)
-        layout.addWidget(btn_box)
+        if local_path.lower().endswith(".exe"):
+            try:
+                cmd = [
+                    local_path,
+                    "/VERYSILENT",
+                    "/SUPPRESSMSGBOXES",
+                    "/NORESTART",
+                    "/CLOSEAPPLICATIONS",
+                    "/RESTARTAPPLICATIONS",
+                ]
+                creationflags = 0x00000008 if sys.platform == "win32" else 0
+                subprocess.Popen(cmd, creationflags=creationflags, close_fds=True)
+                self.quit_application()
+            except Exception as exc:
+                logging.error("Failed to launch silent installer %s: %s", local_path, exc)
+                QMessageBox.warning(
+                    self,
+                    "Update Installer Error",
+                    f"BrassFork {version} was downloaded, but could not launch automatically:\n{exc}\n\n"
+                    f"You can run it manually from:\n{local_path}",
+                )
+        elif local_path.lower().endswith(".zip"):
+            self._apply_downloaded_update(local_path, version)
 
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            task.status = "Pending"
-            task.error_message = ""
-            task.cancel_flag = False
-            task.pause_flag = False
-            
     def _apply_downloaded_update(self, zip_path, version=None):
         # Apply an already-downloaded release zip: extract it, then hand off to a
         # batch script that swaps the app directory and restarts (same robust
@@ -3113,7 +3122,7 @@ class MainWindow(QMainWindow):
                     
                 new_app_dir = None
                 for root, _, files in os.walk(extract_dir):
-                    if any(file.lower() in ("brassfork.exe", "silverspoon.exe") for file in files):
+                    if any(file.lower() in ("brassfork.exe",) for file in files):
                         new_app_dir = root
                         break
 
@@ -3137,7 +3146,7 @@ class MainWindow(QMainWindow):
                 current_exe_name = os.path.basename(current_exe)
                 current_app_dir = os.path.dirname(current_exe)
                 
-                if not current_exe_name.lower().startswith(("brassfork", "silverspoon")):
+                if not current_exe_name.lower().startswith(("brassfork",)):
                     msg_box = QMessageBox(self)
                     msg_box.setWindowTitle("Update Downloaded (Manual Action Required)")
                     msg_box.setText(
@@ -3180,7 +3189,7 @@ class MainWindow(QMainWindow):
                     bat.write(':install\n')
                     bat.write(f'robocopy "{new_app_dir}" "{current_app_dir}" /E /COPY:DAT /R:3 /W:1 > nul\n')
                     bat.write('if errorlevel 8 goto rollback\n')
-                    bat.write(f'set "SILVERSPOON_UPDATE_SUCCESS_MARKER={success_marker}"\n')
+                    bat.write(f'set "BRASSFORK_UPDATE_SUCCESS_MARKER={success_marker}"\n')
                     bat.write(f'start "" "{current_exe}"\n')
                     bat.write('for /l %%i in (1,1,30) do (\n')
                     bat.write(f'    if exist "{success_marker}" goto success\n')
@@ -3448,7 +3457,7 @@ class MainWindow(QMainWindow):
         for task in scheduled:
             key = self._task_key(task)
             session.snapshot[key] = task.downloaded_bytes
-            if task.status in ("Completed", "Extracted", "Extract Cancelled"):
+            if task.status in ("Completed", "Completed ✓", "Extracted", "Extract Cancelled", "Verified"):
                 session.completed_before.add(key)
         self.offpeak_session = session
         self.offpeak_session_uids = {t.uid for t in scheduled}
@@ -3483,7 +3492,7 @@ class MainWindow(QMainWindow):
         scheduled = [t for t in self.tasks if uids is None or t.uid in uids]
         bytes_now = {self._task_key(t): t.downloaded_bytes for t in scheduled}
         completed_now = {self._task_key(t) for t in scheduled
-                         if t.status in ("Completed", "Extracted", "Extract Cancelled")}
+                         if t.status in ("Completed", "Completed ✓", "Extracted", "Extract Cancelled", "Verified")}
         summary = offpeak.summarize(session, now, bytes_now, completed_now)
         report_path = offpeak.get_report_path()
         report_saved = offpeak.append_report(summary, report_path)
@@ -3840,7 +3849,7 @@ class MainWindow(QMainWindow):
         self.trigger_history_save()
                 
     def clear_finished(self):
-        to_remove = [t for t in self.tasks if t.status in ("Completed", "Extracted", "Cancelled", "Extract Cancelled")]
+        to_remove = [t for t in self.tasks if t.status in ("Completed", "Completed ✓", "Extracted", "Cancelled", "Extract Cancelled", "Verified")]
         
         if not to_remove:
             return
@@ -3893,7 +3902,7 @@ class MainWindow(QMainWindow):
                 remaining_bytes = task.total_bytes - task.downloaded_bytes
                 eta_seconds = remaining_bytes / (task.speed * 1024 * 1024)
                 eta_str = self.format_eta(eta_seconds)
-            elif task.status in ("Completed", "Extracted", "Extracting...", "Verifying...", "Verified"):
+            elif task.status in ("Completed", "Completed ✓", "Extracted", "Extracting...", "Verifying...", "Verified"):
                 eta_str = "-"
             
             if task.tree_item.text(0) != task.filename:
@@ -3904,6 +3913,9 @@ class MainWindow(QMainWindow):
                 import textwrap
                 wrapped_text = "\n".join(textwrap.wrap(task.error_message, width=60))
                 task.tree_item.setToolTip(2, wrapped_text)
+            elif task.status in ("Completed ✓", "Verified"):
+                task.tree_item.setToolTip(
+                    2, "Archive integrity verified — file size, headers, and CRC passed with no errors.")
             elif task.status == "Waiting for you to solve CAPTCHA":
                 task.tree_item.setToolTip(
                     2, "Complete the \"Verify you are human\" check in the browser window that opened.")
@@ -3926,7 +3938,7 @@ class MainWindow(QMainWindow):
         # Update telemetry stat counters
         active_count = sum(1 for t in self.tasks if t.status in ("Downloading", "Starting...", "Solving CAPTCHA...", "Waiting for you to solve CAPTCHA", "Extracting...", "Verifying..."))
         queued_count = sum(1 for t in self.tasks if t.status in ("Queued", "Pending"))
-        done_count = sum(1 for t in self.tasks if t.status in ("Completed", "Extracted", "Extract Cancelled", "Verified"))
+        done_count = sum(1 for t in self.tasks if t.status in ("Completed", "Completed ✓", "Extracted", "Extract Cancelled", "Verified"))
         self.stat_active_val.setText(str(active_count))
         self.stat_queued_val.setText(str(queued_count))
         self.stat_done_val.setText(str(done_count))
@@ -3982,7 +3994,7 @@ class MainWindow(QMainWindow):
                             
                     total_speed += getattr(task, 'speed', 0.0)
                     
-                    if task.status not in ("Completed", "Extracted", "Extracting...", "Extract Cancelled", "Verified", "Verifying..."):
+                    if task.status not in ("Completed", "Completed ✓", "Extracted", "Extracting...", "Extract Cancelled", "Verified", "Verifying..."):
                         all_completed = False
                     if task.status in ("Extracting...", "Verifying..."):
                         extracting_progress.append(task.extract_progress)
@@ -3998,8 +4010,8 @@ class MainWindow(QMainWindow):
                     batch_status = "Verifying..."
                 elif extracting_progress:
                     batch_status = "Extracting..."
-                elif all(t.status == "Verified" for t in self.tasks if t.folder_name == batch_item.text(0)):
-                    batch_status = "Verified"
+                elif all(t.status in ("Completed ✓", "Verified") for t in self.tasks if t.folder_name == batch_item.text(0)):
+                    batch_status = "Completed ✓"
                 else:
                     batch_status = "Completed"
             elif any_error:
@@ -4044,6 +4056,10 @@ class MainWindow(QMainWindow):
                     eta_str = self.format_eta(eta_seconds)
             
             batch_item.setText(2, batch_status)
+            if batch_status == "Completed ✓":
+                batch_item.setToolTip(2, "All files in this folder passed integrity verification (size, headers, and CRC).")
+            elif batch_status != "Contains Errors":
+                batch_item.setToolTip(2, "")
             batch_item.setToolTip(2, "")
             batch_item.setText(3, prog_str)
             batch_item.setText(4, speed_str)
@@ -4091,7 +4107,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "No Selection", "Select one or more completed files or folders to verify.")
             return
 
-        verifiable_statuses = {"Completed", "Extracted", "Extract Cancelled", "Verified", "Corrupt"}
+        verifiable_statuses = {"Completed", "Completed ✓", "Extracted", "Extract Cancelled", "Verified", "Corrupt"}
         targets = [t for t in selected_tasks if t.status in verifiable_statuses]
         if not targets:
             QMessageBox.information(
@@ -4183,7 +4199,7 @@ class MainWindow(QMainWindow):
                     t.status = "Corrupt"
                     t.error_message = f"Integrity check failed: {reason}"
                 else:
-                    t.status = "Verified"
+                    t.status = "Completed ✓"
                     t.error_message = ""
 
             self.trigger_history_save()
@@ -4317,7 +4333,7 @@ class MainWindow(QMainWindow):
             if any(getattr(t, "is_update", False) for t in tasks_in_folder):
                 continue
 
-            valid_extraction_statuses = {"Completed", "Extracted", "Extracting...", "Verified"}
+            valid_extraction_statuses = {"Completed", "Completed ✓", "Extracted", "Extracting...", "Verified"}
             if tasks_in_folder and all(t.status in valid_extraction_statuses for t in tasks_in_folder):
                 if all(t.status == "Extracted" for t in tasks_in_folder):
                     self.extracted_folders.add(folder_name)
@@ -5048,7 +5064,7 @@ if __name__ == "__main__":
         splash.close()
         _log_unhandled_exception(*sys.exc_info(), context="Startup crash", show_dialog=True)
         sys.exit(1)
-    update_success_marker = os.environ.get("SILVERSPOON_UPDATE_SUCCESS_MARKER")
+    update_success_marker = os.environ.get("BRASSFORK_UPDATE_SUCCESS_MARKER")
     if update_success_marker:
         try:
             with open(update_success_marker, "w", encoding="utf-8") as marker:

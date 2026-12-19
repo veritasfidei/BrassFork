@@ -1,131 +1,114 @@
-# BrassFork
+<div align="center">
+  <img src="BrassFork.png" alt="BrassFork Logo" width="110" />
+  <h1>BrassFork</h1>
+  <p><strong>A modernized, themeable, modular fork of SilverSpoon.</strong></p>
+  <p>
+    <a href="https://github.com/veritasfidei/BrassFork/releases">
+      <img src="https://img.shields.io/badge/release-v1.0.2.1-d4a24c?style=for-the-badge" alt="Release v1.0.2.1" />
+    </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/license-GPL--3.0-22c55e?style=for-the-badge" alt="License GPL-3.0" />
+    </a>
+    <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-1f6feb?style=for-the-badge" alt="Platform Windows | Linux" />
+    <img src="https://img.shields.io/badge/built%20with-PyQt6-8b5cf6?style=for-the-badge" alt="Built with PyQt6" />
+  </p>
+  <p>
+    <em>Forked from <a href="https://github.com/billysams21/SilverSpoon">SilverSpoon</a> (v1.6.0) by <strong>billysams21</strong> — same rock-solid bulk download engine, rebuilt around a sleek desktop UI, drop-in theming, modular layouts, background tray mode, and built-in archive verification.</em>
+  </p>
+</div>
 
-*A customizable, modular fork of [SilverSpoon](https://github.com/billysams21/SilverSpoon) (v1.6.0), originally created by **billysams21**. Licensed under GNU GPLv3.*
+<br />
 
-A Python bulk downloader for file hosts used by FitGirl Repacks, SteamRIP and similar sites. Paste a batch of links and SilverSpoon gets past each host's Cloudflare check or countdown, fetches the real download links, and downloads everything in parallel with pause, resume and automatic extraction. Ordinary direct download links can be queued alongside them.
+<div align="center">
+  <img src="assets/screenshots/sanctuary_nocturne_modern_sidebar.jpg" alt="BrassFork — Sanctuary Nocturne theme with Modern Sidebar layout" width="100%" />
+  <br />
+  <sub><em>BrassFork running the bundled <strong>Sanctuary Nocturne</strong> theme with the <strong>Modern Sidebar</strong> layout, integrated title bar, live queue filters, and Completed divider.</em></sub>
+</div>
 
-## Supported Hosts
+---
 
-| Host | How links are resolved |
-|---|---|
-| `fuckingfast.co` | Built-in Cloudflare Turnstile solver (hidden Chromium browser) |
-| `datanodes.to` | Built-in solver, including DataNodes' two-step download page and countdown |
-| `bzzhr.to` | Built-in solver for the site's Cloudflare check; the file then downloads with multiple connections |
-| `filekeeper.net` | Plain HTTP: waits out the countdown and requests the link, no browser needed |
-| Any other `http(s)` link | Downloaded directly, with multiple connections when the server allows it |
+## What Makes BrassFork Different
 
-## Features
+If you already know SilverSpoon, here is everything BrassFork adds on top of it:
 
-**Downloading**
-* **Multi-Connection Downloads:** Direct links download over several parallel connections (default 4, `File -> Settings -> Connections per Download`; 1 turns it off). Each part is written straight into one file, and progress is saved beside it so pause and app restarts resume where every part stopped. Hosts that refuse extra connections are handled by carrying on with fewer.
-* **Concurrent Queue:** Downloads several files at once (default 3, customizable in Settings) with a live global speed graph and per-file and per-batch ETAs.
-* **Pause, Resume & Retry:** Pause anytime, recover from network drops, or retry failed links; resumes use HTTP `Range` requests. Optional auto-retry (up to 3 times).
-* **Bandwidth Limiter:** A global speed limit in Settings reserves bandwidth for other apps.
-* **Real File Names:** Links without a file name (such as `bzzhr.to/<id>`) use the name the server sends.
+| Feature | Upstream SilverSpoon | BrassFork `v1.0.2.1` |
+| :--- | :---: | :---: |
+| **Frameless Integrated Title Bar** (theme-matched soft gradient) | — | **Yes** |
+| **Drop-In Custom Theme Engine** (JSON + QSS + wallpaper scrims) | Dark / Light only | **Yes (+2 bundled themes)** |
+| **Modular Drag-and-Drop Layouts** (`Ctrl+Shift+L` + 4 presets) | Fixed layout | **Yes** |
+| **First-Launch Appearance & Layout Setup** (live previews) | — | **Yes** |
+| **Queue Search Bar & Filter Pills** (`All` / `Active` / `Done` / `Errors`) | — | **Yes** |
+| **Separate `─── COMPLETED ───` Divider** | — | **Yes (toggleable)** |
+| **Built-In Archive Integrity Verification** (`Completed ✓` + 1-click re-download) | — | **Yes (manual + optional auto)** |
+| **Close to System Tray** (background mode; Minimize stays normal) | — | **Yes** |
+| **Boot Auto-Start** (per-item right-click + smallest-folder-first global mode) | — | **Yes** |
 
-**Cloudflare & CAPTCHAs**
-* **Background Solver:** A Chromium browser (via `nodriver`) passes Cloudflare Turnstile checks automatically. It runs off-screen, so no window pops up for every link.
-* **Pops Up Only When Needed:** If a check wants a human click ("Verify you are human"), the browser window comes to the front, the task shows **Waiting for you to solve CAPTCHA**, and you get extra time to complete it; it hides again afterwards. `File -> Settings -> Show the CAPTCHA browser window` keeps it visible.
-* **Self-Healing:** A failed resolution closes the browser instead of reusing a broken one, so it never re-spawns endlessly.
+---
 
-**Extraction**
-* **Auto-Extract:** Tick **Auto-Extract** and each finished batch is extracted with the bundled 7-Zip on Windows, or `7z`/`7zz` on Linux and macOS.
-* **Progress & Cancel:** A progress bar shows extraction progress for each task and batch; **Cancel** stops it, and **Extract Now** resumes later.
-* **Skips Finished Work:** Auto-extract skips batches whose files are already on disk with the right sizes, and **Extract Now** asks before overwriting an extracted batch.
+## Showcase
 
-**Queue & Workflow**
-* **Grouped Batch Folders:** Downloads are grouped into collapsible batch folders with aggregated progress, speed and ETA. A folder name is suggested so main parts and optional files land together.
-* **Smart Clipboard & Import:** Paste text or rich HTML (e.g. a copied table) and SilverSpoon extracts the links, or import a `.txt` list.
-* **Download Scheduler:** Download automatically during an off-peak window (weekly or one-off), with optional Windows wake timers and sleep prevention.
-* **Persistent History & Settings:** Your queue, progress, folders and preferences survive restarts.
-* **Single Instance:** Only one copy runs at a time, so two windows can't corrupt the shared queue.
-* **Auto-Updater (Windows):** New releases are added to your download queue; when one finishes, choose **Install now** or **Install on next open**.
-* **Diagnostics & Shortcuts:** Error tooltips, **Copy Error Details**, right-click actions (Extract Now, Open Folder, Retry, Force Redownload, scheduling) and keyboard shortcuts (`Space` to pause/resume, `Delete` to remove).
-* **Dark & Light Themes**, plus a lightweight **command-line** script.
+### 1. First-Launch Appearance & Layout Setup
+Pick your look in seconds on first boot—or revisit it anytime under **`View → Appearance & Layout Setup...`**. Every theme and layout preset previews live before you hit **Apply**.
 
-## Requirements
+<div align="center">
+  <img src="assets/screenshots/appearance_layout_setup.png" alt="BrassFork Appearance and Layout Setup dialog" width="82%" />
+</div>
 
-* Python 3.10+
-* Dependencies listed in `requirements.txt`
-* For FuckingFast, DataNodes and BZZHR: a Chromium-based browser. The Windows release bundles one; from source on Windows or Linux, an installed Chrome, Chromium, Edge or Brave works, or install Playwright's with `python -m playwright install chromium`. (The solver doesn't look for browsers on macOS yet, so those hosts don't work there; FileKeeper and direct links do.)
-* For extraction on Linux/macOS: 7-Zip (`7zip` or `p7zip` package). Windows uses the bundled `7z.exe`.
+### 2. Custom Integrated Title Bar & Drop-In Theme Engine
+BrassFork replaces the standard Windows title bar with a slim, GitHub Desktop–style unified bar combining the BrassFork icon, **`File` / `View` / `Help` / `About`** menus, native Windows Aero Snap, and vector window controls painted over a soft gradient pulled directly from your active theme.
+
+* **Bundled Flagship Themes**: **Sanctuary Nocturne** (nocturnal watercolor backdrop, smoked-glass cards, antique-brass accents) and **Vespers Twilight** (twilight indigo-violet palette), alongside classic **Dark** and **Light**.
+* **Bring Your Own Theme**: Drop any `theme.json` (plus optional `overrides.qss` and wallpaper) into the themes folder via **`View → Theme → Open Themes Folder...`** and reload live—no restart required.
+
+### 3. Modular Workstations & Queue Organization
+Switch instantly between **Modern Sidebar**, **Classic Bento**, **Command Center**, and **Compact Focus** under **`View → Layout`**, or press **`Ctrl+Shift+L`** to drag, stack, tab, and dock panels anywhere you want.
+
+<div align="center">
+  <img src="assets/screenshots/vespers_twilight_command_center.jpg" alt="BrassFork — Vespers Twilight theme with Command Center 3-column layout" width="100%" />
+  <br />
+  <sub><em><strong>Vespers Twilight</strong> paired with the widescreen 3-column <strong>Command Center</strong> preset.</em></sub>
+</div>
+
+* **Clutter-Free Queue**: Toggle **`Separate Completed Downloads`** to tuck finished batches neatly beneath a **`─── COMPLETED (N) ───`** divider, and filter large queues instantly with the live search bar and `All` / `Active` / `Done` / `Errors` pills.
+
+### 4. Built-In Archive Integrity Verification (`Completed ✓`)
+Stop discovering corrupt `.partXX.rar` files half an hour into extracting a 100+ GB batch. Right-click any completed file or folder and hit **`Verify Integrity`** (or enable optional **`Auto-verify archive integrity after download`** in **`File → Settings`**):
+
+* **Fast Per-Part Structural Scan**: Catches missing/0-byte files, truncated downloads (size mismatches), HTML error pages saved as archives, corrupt ZIP directories, and RAR4/RAR5 block-header CRC errors by exact filename in milliseconds.
+* **Full Stream CRC Test**: Uses 7-Zip (`7z t`) in the background with live progress—zero disk extraction.
+* **`Completed ✓` Badge & One-Click Recovery**: Verified files stay neatly in the Completed section with a **`Completed ✓`** badge and hover tooltip. If any parts are damaged, BrassFork flags them **`Corrupt`** and offers a one-click **`Re-download Corrupt Files`** button that replaces *only* the broken parts.
+
+### 5. Background Tray Mode & Boot Auto-Start
+* **Close to System Tray**: Enable **`File → Settings → Close to system tray (run in background)`** so clicking **X** hides BrassFork to the tray with live speed tooltips and tray controls while downloads continue—leaving **Minimize** behaving normally to the taskbar.
+* **Smart Boot Auto-Start**: Right-click any download or folder and check **`Auto-Start on Launch`**, or turn on **`Auto-start downloads on launch (smallest folder first)`** in Settings to automatically work through queued folders from smallest total folder size to largest.
+
+---
+
+## Core Capabilities at a Glance
+Built on SilverSpoon's foundation, BrassFork supports multi-threaded bulk downloads, pause/resume, multi-connection segmented downloads, off-peak scheduling, bandwidth limiting, automatic/manual archive extraction (7-Zip / WinRAR / bundled `7z.exe`), and link resolution for FuckingFast, DataNodes, FileKeeper, BZZHR, and direct URLs.
+
+> **Seamless Migration**: BrassFork reads your existing `~/.silverspoon_settings.json` and `~/.silverspoon_history.json` automatically, so all your settings and completed download history carry right over.
+
+---
 
 ## Installation
 
-1. Clone this repository:
-   ```bash
-   git clone https://github.com/billysams21/SilverSpoon.git
-   cd SilverSpoon
-   ```
-2. Install the required Python packages (or do it inside a virtual environment):
-   ```bash
-   pip install -r requirements.txt
-   ```
+### Windows Installer (Recommended)
+1. Download **`BrassFork-1.0.2.1-Setup.exe`** from the [**Releases**](https://github.com/veritasfidei/BrassFork/releases) page.
+2. Run the installer—everything (including bundled `7z.exe` and `playwright-chromium`) is packaged and ready out of the box.
 
-Or download the ready-made Windows build (`BrassFork-windows.zip`) from the [Releases](https://github.com/billysams21/SilverSpoon/releases) page.
-
-## Usage
-
-### Using the GUI (Recommended)
-Launch the graphical interface (or double-click `BrassFork.exe`):
+### Run from Source
 ```bash
+git clone https://github.com/veritasfidei/BrassFork.git
+cd BrassFork
+pip install -r requirements.txt
+playwright install chromium
 python pyqt_downloader.py
 ```
 
-![App Screenshot 1](assets/screenshot1.png)
+---
 
-1. Click **Browse** to select your base save directory (or set a default in `File -> Settings`).
-2. Open the game page and pick a mirror (FuckingFast, DataNodes, FileKeeper, or BZZHR on SteamRIP). Plain direct links from any other host can be pasted as-is.
-![FitGirl 1](assets/fitgirl1.png)
-3. Copy the links you want to download.
-4. Paste your links into the top text box (one per line) or use `File -> Import Links from File...`. You can also copy links or tables straight from your browser and click **Paste Clipboard**; SilverSpoon extracts the URLs from rich HTML clipboard data.
-![App Screenshot 2](assets/screenshot2.png)
-5. Click **Add to Queue** and confirm the batch folder name, so all main and optional files go to the same place.
-6. Click **Select All** (or tick individual boxes) for the files you want to download.
-7. (Optional) Tick **Auto-Extract** to extract each batch automatically once all its parts are downloaded.
-8. Click **Start / Resume** to begin downloading.
-![App Screenshot 3](assets/screenshot3.png)
-9. Use **Pause**, **Cancel** and **Start / Resume** to manage your selected downloads at any time. If the CAPTCHA browser pops up, complete the check and the download continues.
-
-### Useful Settings (`File -> Settings`)
-* **Max Concurrent Downloads**: how many files download at once.
-* **Connections per Download**: parallel connections per file for direct links (1 = off).
-* **Global Bandwidth Limit**: total speed cap.
-* **CAPTCHA Solve Timeout** and **Show the CAPTCHA browser window**: how long the solver waits on its own, and whether its window stays visible.
-* **Extract after download by default** and **Automatically retry failed downloads**.
-
-### Download Scheduler
-Queue your links, then let SilverSpoon download them automatically during a chosen window (e.g. off-peak hours):
-1. Add and select your links as usual, but leave them **paused/queued** (don't press Start).
-2. Open `File -> Download Scheduler` (or right-click one or more downloads and choose **Schedule download at specific interval** to schedule only those instead of the whole queue).
-3. Set the **Start** and **End** times using the hour / minute / AM–PM dropdowns. If the end is earlier than the start, the window is treated as crossing midnight (e.g. `11:00 PM`–`5:00 AM`).
-4. Choose **Repeat weekly** (and pick the active days) or **Run once** on a specific date.
-5. *(Optional, Windows)* Tick **Wake the computer to run downloads** to register a Windows wake timer that powers the PC on and launches SilverSpoon when the window starts. Leave **Keep the computer awake** on so it doesn't sleep mid-download.
-6. Click **Add Schedule**. When the window opens, SilverSpoon verifies your connection and starts the scheduled downloads; when it closes, it pauses them and shows a summary (also saved to `~/.silverspoon_offpeak_report.jsonl`).
-
-> **Note:** The wake timer is Windows-only. On Linux/macOS the app still auto-starts and keeps the display awake while it is running, but it cannot power the machine on from a fully off state. If SilverSpoon is already open when the wake timer fires, the new launch exits quietly and the running window handles the schedule.
-
-### Using the CLI
-For servers or automation:
-1. Put your links into `link.txt` (one per line).
-2. Run the script:
-   ```bash
-   python downloader.py link.txt
-   ```
-*(Files are downloaded to the current working directory. The CLI handles the browser-solved hosts: FuckingFast, DataNodes and BZZHR. FileKeeper, plain direct links, multi-connection downloads and extraction are GUI-only.)*
-
-## Building the Windows executable
-
-Run `build_exe.bat` (needs `pyinstaller` and a Playwright Chromium under `%LOCALAPPDATA%\ms-playwright`); the distributable folder lands in `dist\BrassFork`. Pushing a `v*.*.*` tag runs the same build on GitHub Actions and attaches `BrassFork-windows.zip` to the release.
-
-## Contributing
-
-We welcome contributions! See the [Contributing Guide](CONTRIBUTING.md) for how to set up your environment, follow the branching strategy (`dev` branch) and submit Pull Requests. The headless tests run with `python test_<name>.py` (e.g. `python test_providers.py`), and GitHub Actions runs all of them on every push and pull request.
-
-## Changelog
-
-Detailed release notes and history of changes can be found in the [CHANGELOG.md](CHANGELOG.md) file.
-
-## Disclaimer
-
-This tool is provided for educational and automation purposes only. The author is not responsible for the content downloaded using this tool. Please respect the terms of service of the file-hosting providers.
+## Credits & License
+* **Upstream Project**: Forked from [**SilverSpoon**](https://github.com/billysams21/SilverSpoon) (`v1.6.0`), created and developed by [**billysams21**](https://github.com/billysams21).
+* **Changelog**: See [`CHANGELOG.md`](CHANGELOG.md) for the complete BrassFork and upstream SilverSpoon release history.
+* **License**: Released under the [**GNU General Public License v3.0 (GNU GPLv3)**](LICENSE), retaining the original SilverSpoon license.

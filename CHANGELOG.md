@@ -2,11 +2,32 @@
 
 All notable changes to **BrassFork** (and its upstream **SilverSpoon** foundation by **billysams21**) are documented in this file.
 
+## [BrassFork v1.0.2.1] - 2026-12-19
+
+### UI & Polish
+* **Verified Downloads Stay in Completed (`Completed ✓`)**: Verified downloads and folders now display a **`Completed ✓`** badge with a hover tooltip (`"Archive integrity verified — file size, headers, and CRC passed with no errors."`) and remain neatly grouped under the **Completed** divider and **Done** filter pill.
+* **Silent Background Auto-Updater (`veritasfidei/BrassFork`)**: Rewrote `Check for Updates...` to check `veritasfidei/BrassFork` GitHub Releases, silently download the latest `BrassFork-*-Setup.exe` in the background (without cluttering your download queue), install silently via Inno Setup, and relaunch BrassFork automatically.
+* **Help Menu & Full Rebrand Cleanup**: Removed deprecated `Contact Us` link, pointed `Help -> GitHub Repository` directly to `veritasfidei/BrassFork`, and scrubbed remaining SilverSpoon user-facing strings (keeping upstream credits in About BrassFork).
+* **Version & Docs Sync**: Updated application version (`v1.0.2.1`), About BrassFork dialog, GitHub update repo (`veritasfidei/BrassFork`), `CHANGELOG.md`, `BrassFork.iss`, and `README.md`.
+
+## [BrassFork v1.0.2] - 2026-12-19
+
+### New Features
+* **Archive Integrity Verification (`integrity.py`)**: Added right-click **Verify Integrity** on any completed file or folder, plus an optional **File -> Settings -> Auto-verify archive integrity after download** toggle (off by default).
+  * **Phase 1 (Fast Structural Check)**: Checks every part individually for missing/0-byte files, truncated downloads (size mismatch), HTML error pages masquerading as archives, corrupt ZIP central directories, and RAR4/RAR5 block-header CRC errors.
+  * **Phase 2 (Full CRC Stream Test)**: Runs `7z.exe t` (or installed 7-Zip/WinRAR) with live progress without extracting anything to disk.
+  * **One-Click Recovery**: Corrupt parts are flagged **Corrupt** with the exact failure reason and a **Re-download Corrupt Files** button that removes and re-queues only the broken parts.
+
+## [BrassFork v1.0.1] - 2026-12-18
+
+### New Features
+* **Custom Frameless Integrated Title Bar (`title_bar.py`)**: Replaced the default Windows title bar with a sleek 34 px GitHub Desktop–style unified bar combining the BrassFork icon, integrated `File` / `View` / `Help` / `About` menus, draggable empty space with native Windows Aero Snap, 8-direction edge/corner resizing, and custom vector Minimize / Maximize-Restore / Close controls painted over a soft theme-matched gradient that updates live with every theme.
+
 ## [BrassFork v1.0.0] - 2026-12-18
 *Forked from [SilverSpoon v1.6.0](https://github.com/billysams21/SilverSpoon) by **billysams21**, licensed under GNU GPLv3.*
 
 ### Rebrand & Identity
-* **BrassFork Rebrand**: Established BrassFork v1.0.0 with a custom antique-brass-on-nocturnal-teal application icon (`BrassFork.ico` / `BrassFork.png`), updated About dialog crediting **billysams21** and the SilverSpoon project, removed donation links, and retained the GNU GPLv3 license.
+* **BrassFork Rebrand**: Established BrassFork v1.0.0 with a custom flat minimalist antique-brass fork application icon (`BrassFork.ico` / `BrassFork.png`), updated About dialog crediting **billysams21** and the SilverSpoon project, removed donation links, and retained the GNU GPLv3 license.
 
 ### New Features
 * **Custom Theme Engine (`View -> Theme`)**: Added a JSON + optional QSS drop-in theme system supporting custom backgrounds with readability scrims, dynamic theme reloading, and an **Open Themes Folder...** shortcut. Theme selection was moved exclusively to the `View` menu (removed from `File -> Settings`).
