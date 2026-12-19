@@ -1,4 +1,6 @@
-# SilverSpoon (previously FitGirlDownloader)
+# BrassFork
+
+*A customizable, modular fork of [SilverSpoon](https://github.com/billysams21/SilverSpoon) (v1.6.0), originally created by **billysams21**. Licensed under GNU GPLv3.*
 
 A Python bulk downloader for file hosts used by FitGirl Repacks, SteamRIP and similar sites. Paste a batch of links and SilverSpoon gets past each host's Cloudflare check or countdown, fetches the real download links, and downloads everything in parallel with pause, resume and automatic extraction. Ordinary direct download links can be queued alongside them.
 
@@ -60,12 +62,12 @@ A Python bulk downloader for file hosts used by FitGirl Repacks, SteamRIP and si
    pip install -r requirements.txt
    ```
 
-Or download the ready-made Windows build (`SilverSpoon-windows.zip`) from the [Releases](https://github.com/billysams21/SilverSpoon/releases) page.
+Or download the ready-made Windows build (`BrassFork-windows.zip`) from the [Releases](https://github.com/billysams21/SilverSpoon/releases) page.
 
 ## Usage
 
 ### Using the GUI (Recommended)
-Launch the graphical interface (or double-click `SilverSpoon.exe`):
+Launch the graphical interface (or double-click `BrassFork.exe`):
 ```bash
 python pyqt_downloader.py
 ```
@@ -114,7 +116,7 @@ For servers or automation:
 
 ## Building the Windows executable
 
-Run `build_exe.bat` (needs `pyinstaller` and a Playwright Chromium under `%LOCALAPPDATA%\ms-playwright`); the distributable folder lands in `dist\SilverSpoon`. Pushing a `v*.*.*` tag runs the same build on GitHub Actions and attaches `SilverSpoon-windows.zip` to the release.
+Run `build_exe.bat` (needs `pyinstaller` and a Playwright Chromium under `%LOCALAPPDATA%\ms-playwright`); the distributable folder lands in `dist\BrassFork`. Pushing a `v*.*.*` tag runs the same build on GitHub Actions and attaches `BrassFork-windows.zip` to the release.
 
 ## Contributing
 

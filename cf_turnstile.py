@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -72,6 +73,128 @@ def find_browsers():
     return found
 
 
+def _clear_crash_state(profile_dir):
+    """Reset Chromium's crash flag so the 'didn't shut down correctly' bubble never appears."""
+    prefs_path = os.path.join(profile_dir, "Default", "Preferences")
+    if not os.path.isfile(prefs_path):
+        return
+    try:
+        with open(prefs_path, "r", encoding="utf-8") as fh:
+            prefs = json.load(fh)
+        if isinstance(prefs, dict):
+            profile = prefs.setdefault("profile", {})
+            if isinstance(profile, dict):
+                profile["exited_cleanly"] = True
+                profile["exit_type"] = "Normal"
+            with open(prefs_path, "w", encoding="utf-8") as fh:
+                json.dump(prefs, fh)
+    except Exception:
+        pass
+
+
+def _kill_profile_chromium(profile_dir):
+    """Terminate ONLY Chromium processes bound to BrassFork's temp profile.
+
+    Never touches the user's personal Chrome/Edge browsers. Prevents multiple
+    orphaned Chromium windows from piling up in the taskbar.
+    """
+    marker = os.path.basename(os.path.normpath(profile_dir)) or "silverspoon_browser_profile"
+    if sys.platform != "win32":
+        return
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        ps_cmd = (
+            "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+            f"Where-Object {{ $_.CommandLine -like '*{marker}*' }} | "
+            "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+        )
+        subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=6,
+            creationflags=creationflags,
+        )
+    except Exception:
+        pass
+
+
+def _set_taskbar_hidden_win32(hidden=True):
+    """Hide/restore BrassFork's off-screen Chromium window from the Windows taskbar.
+
+    Uses WS_EX_TOOLWINDOW so Chromium stays rendered at full speed off-screen
+    (Turnstile still passes) while showing ZERO taskbar icons.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        GWL_EXSTYLE = -20
+        WS_EX_APPWINDOW = 0x00040000
+        WS_EX_TOOLWINDOW = 0x00000080
+        SW_HIDE = 0
+        SW_SHOWNOACTIVATE = 4
+
+        class RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", ctypes.c_long),
+                ("top", ctypes.c_long),
+                ("right", ctypes.c_long),
+                ("bottom", ctypes.c_long),
+            ]
+
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = wintypes.LONG
+        user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+        user32.SetWindowLongW.restype = wintypes.LONG
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+
+        EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [EnumWindowsProc, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+        class_buf = ctypes.create_unicode_buffer(64)
+
+        def _cb(hwnd, _lparam):
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                user32.GetClassNameW(hwnd, class_buf, 64)
+                if class_buf.value != "Chrome_WidgetWin_1":
+                    return True
+                rect = RECT()
+                if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                    return True
+                # Only touch Chromium windows positioned off-screen by BrassFork
+                if hidden and rect.left > -5000 and rect.top > -5000:
+                    return True
+                ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                if hidden:
+                    new_ex = (ex | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
+                else:
+                    new_ex = (ex | WS_EX_APPWINDOW) & ~WS_EX_TOOLWINDOW
+                if new_ex != ex:
+                    user32.ShowWindow(hwnd, SW_HIDE)
+                    user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex)
+                    user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(EnumWindowsProc(_cb), 0)
+    except Exception:
+        pass
+
+
 class TurnstileSolver:
     MAX_ATTEMPTS = 2
     # Extra time the user gets once the window is shown for a check that
@@ -98,6 +221,7 @@ class TurnstileSolver:
         self._cookies = None
         self._stop_requested = False
         self._init_lock = threading.Lock()
+        self._idle_close_task = None
 
     def _ensure_loop(self):
         with self._init_lock:
@@ -123,29 +247,67 @@ class TurnstileSolver:
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         return future.result()
 
-    async def _close_browser(self):
-        if self._browser:
-            try:
-                logger.info("TurnstileSolver: stopping browser")
-                # nodriver's stop() is synchronous (it terminates the process
-                # itself); only await it if a version returns a coroutine. The
-                # timeout guards against that hanging on a frozen browser.
-                result = self._browser.stop()
-                if inspect.isawaitable(result):
-                    await asyncio.wait_for(result, timeout=3.0)
-            except Exception as e:
-                logger.error("TurnstileSolver: error stopping browser gracefully: %s", e)
-                # Force kill the underlying process if gracefully stopping failed
+    def _extract_browser_pid(self, browser):
+        """Extract the Chromium OS process ID across nodriver versions."""
+        if browser is None:
+            return None
+        pid = getattr(browser, "_process_pid", None)
+        if pid:
+            return int(pid)
+        for proc in (
+            getattr(browser, "_process", None),
+            getattr(getattr(browser, "config", None), "browser_process", None),
+        ):
+            if proc is not None and getattr(proc, "pid", None):
+                return int(proc.pid)
+        return None
+
+    def _force_kill_browser_tree(self, browser, pid):
+        """Ensure the entire Chromium process tree is terminated (no zombie windows)."""
+        for proc in (
+            getattr(browser, "_process", None),
+            getattr(getattr(browser, "config", None), "browser_process", None),
+        ):
+            if proc is not None:
                 try:
-                    if hasattr(self._browser, "config") and hasattr(self._browser.config, "browser_process"):
-                        proc = self._browser.config.browser_process
-                        if proc:
-                            proc.kill()
-                            logger.info("TurnstileSolver: browser process force killed")
-                except Exception as kill_e:
-                    logger.error("TurnstileSolver: failed to force kill browser: %s", kill_e)
-            self._browser = None
-            self._tab = None
+                    if getattr(proc, "returncode", None) is None:
+                        proc.kill()
+                except Exception:
+                    pass
+        if pid:
+            try:
+                if sys.platform == "win32":
+                    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                        creationflags=creationflags,
+                    )
+                else:
+                    os.kill(pid, 9)
+            except Exception:
+                pass
+        _kill_profile_chromium(self._profile_dir)
+
+    async def _close_browser(self):
+        browser = self._browser
+        self._browser = None
+        self._tab = None
+        if not browser:
+            return
+        pid = self._extract_browser_pid(browser)
+        try:
+            logger.info("TurnstileSolver: stopping browser (pid=%s)", pid)
+            result = browser.stop()
+            if inspect.isawaitable(result):
+                await asyncio.wait_for(result, timeout=2.0)
+            await asyncio.sleep(0.25)
+        except Exception as e:
+            logger.error("TurnstileSolver: error stopping browser gracefully: %s", e)
+        finally:
+            self._force_kill_browser_tree(browser, pid)
 
     async def _ensure_browser(self):
         if self._browser is not None:
@@ -157,6 +319,8 @@ class TurnstileSolver:
                 "SilverSpoon and keep the playwright-chromium folder beside the executable."
             )
         os.makedirs(self._profile_dir, exist_ok=True)
+        _kill_profile_chromium(self._profile_dir)
+        _clear_crash_state(self._profile_dir)
         last_err = None
         for bp in candidates:
             try:
@@ -170,6 +334,9 @@ class TurnstileSolver:
                         "--no-first-run",
                         "--no-default-browser-check",
                         "--disable-restore-session-state",
+                        "--hide-crash-restore-bubble",
+                        "--disable-session-crashed-bubble",
+                        "--noerrdialogs",
                         "--window-size=500,550",
                         "--window-position=50,50" if self.show_window
                         else "--window-position=-32000,-32000",
@@ -210,6 +377,9 @@ class TurnstileSolver:
                         }).observe(document, {childList: true, subtree: true});
                     })();"""
                 ))
+                if not self.show_window:
+                    await asyncio.sleep(0.15)
+                    _set_taskbar_hidden_win32(True)
                 logger.info("TurnstileSolver: browser ready, popup creation blocked")
                 return
             except Exception as e:
@@ -269,6 +439,43 @@ class TurnstileSolver:
         logger.info("TurnstileSolver: page loaded: %s", page_url)
         return tab
 
+    async def _close_extra_targets(self):
+        """Close any stray popup tabs/windows beyond our single retained tab."""
+        if not self._browser:
+            return
+        try:
+            await self._browser.update_targets()
+            for target in list(self._browser.targets):
+                if target is self._tab:
+                    continue
+                if getattr(target, "type_", "") == "page":
+                    try:
+                        await target.close()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def _cancel_idle_close(self):
+        if self._idle_close_task is not None and not self._idle_close_task.done():
+            self._idle_close_task.cancel()
+        self._idle_close_task = None
+
+    def _schedule_idle_close(self, delay=15.0):
+        self._cancel_idle_close()
+        async def _delayed():
+            try:
+                await asyncio.sleep(delay)
+                async with self._browser_lock:
+                    if self._browser is not None:
+                        logger.info("TurnstileSolver: closing idle browser after %.0fs", delay)
+                        await self._close_browser()
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+        self._idle_close_task = asyncio.ensure_future(_delayed())
+
     async def _ask_user(self, tab):
         """Bring the (normally off-screen) window in front of the user so they
         can complete a check that didn't pass on its own."""
@@ -279,6 +486,7 @@ class TurnstileSolver:
         try:
             if not self.show_window:
                 await tab.set_window_state(left=50, top=50, width=500, height=550, state="normal")
+                _set_taskbar_hidden_win32(False)
             await tab.bring_to_front()
         except Exception as e:
             logger.warning("TurnstileSolver: could not show the window: %s", e)
@@ -293,6 +501,7 @@ class TurnstileSolver:
         try:
             if not self.show_window:
                 await tab.set_window_state(left=-32000, top=-32000, width=500, height=550, state="normal")
+                _set_taskbar_hidden_win32(True)
         except Exception as e:
             logger.warning("TurnstileSolver: could not hide the window: %s", e)
         if self._notify:
@@ -603,6 +812,7 @@ class TurnstileSolver:
 
     async def _resolve_direct_link_async(self, link, notify=None):
         async with self._browser_lock:
+            self._cancel_idle_close()
             self._notify, self._revealed = notify, False
             await self._ensure_browser()
             try:
@@ -642,11 +852,12 @@ class TurnstileSolver:
             # Navigating back to about:blank cleans up the solver window visually
             # and prevents the page from continuing to execute scripts or use RAM
             # while waiting for the next link.
+            await self._close_extra_targets()
             try:
                 await self._tab.get("about:blank")
             except Exception as e:
                 logger.warning("TurnstileSolver: could not clear tab after solve: %s", e)
-                
+            self._schedule_idle_close(15.0)
             return {"direct_url": direct_url, "cookies": cookies, "user_agent": user_agent}
 
     def get_direct_link(self, link, notify=None):
@@ -689,8 +900,4 @@ class TurnstileSolver:
         self._loop = None
 
     async def _stop_browser_async(self):
-        if self._browser is not None:
-            try:
-                self._browser.stop()
-            except Exception:
-                pass
+        await self._close_browser()

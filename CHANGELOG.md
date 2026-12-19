@@ -1,6 +1,30 @@
 # Changelog
 
-All notable changes to this project will be documented in this file.
+All notable changes to **BrassFork** (and its upstream **SilverSpoon** foundation by **billysams21**) are documented in this file.
+
+## [BrassFork v1.0.0] - 2026-12-18
+*Forked from [SilverSpoon v1.6.0](https://github.com/billysams21/SilverSpoon) by **billysams21**, licensed under GNU GPLv3.*
+
+### Rebrand & Identity
+* **BrassFork Rebrand**: Established BrassFork v1.0.0 with a custom antique-brass-on-nocturnal-teal application icon (`BrassFork.ico` / `BrassFork.png`), updated About dialog crediting **billysams21** and the SilverSpoon project, removed donation links, and retained the GNU GPLv3 license.
+
+### New Features
+* **Custom Theme Engine (`View -> Theme`)**: Added a JSON + optional QSS drop-in theme system supporting custom backgrounds with readability scrims, dynamic theme reloading, and an **Open Themes Folder...** shortcut. Theme selection was moved exclusively to the `View` menu (removed from `File -> Settings`).
+* **Bundled Flagship Themes**: Included **Sanctuary Nocturne** (bespoke nocturnal watercolor backdrop, smoked-glass cards, antique-brass accents, >14.5:1 primary text contrast) and **Vespers Twilight**.
+* **Modular Click-and-Drag Layout System (`View -> Layout`)**: Overhauled the UI into dockable panels (`Ingest & Links`, `Live Telemetry`, `Action Controls`) around a central Download Queue hero canvas with live search and `All` / `Active` / `Done` / `Errors` filter pills. Includes 4 presets (**Modern Sidebar**, **Classic Bento**, **Command Center**, **Compact Focus**) plus **Customize Layout (Drag & Drop)** (`Ctrl+Shift+L`) with persistent custom layout saving.
+* **First-Launch Appearance & Layout Setup**: Added a visual first-launch setup dialog (also accessible anytime via `View -> Appearance & Layout Setup...`) featuring theme palette swatches, wireframe layout thumbnails, queue organization toggle, and live previews.
+* **Separate Completed Downloads Divider**: Added a toggleable `─── COMPLETED (N) ───` divider (available in `View -> Layout` and in the Appearance & Layout Setup dialog) that keeps finished batches collapsed below active downloads across every layout.
+* **Close to System Tray (Background Mode)**: Added `File -> Settings -> Close to system tray (run in background)` so clicking the window's `X` button hides BrassFork to the system tray and keeps downloads running, while minimizing still minimizes normally to the taskbar. Includes live speed tooltips and tray controls (`Show BrassFork`, `Start / Resume`, `Pause All`, `Exit BrassFork`).
+* **Per-Download & Global Boot Auto-Start**: Added a right-click **Auto-Start on Launch** toggle (persisted per task/folder in history) plus `File -> Settings -> Auto-start downloads on launch (smallest folder first)`, which orders unfinished folders from smallest total folder size to largest while preserving part order inside each folder.
+* **Windows Installer Script (`BrassFork.iss`)**: Included an Inno Setup script to package `dist\BrassFork` into a standard `BrassFork-1.0.0-Setup.exe` installer.
+
+### Fixes & Reliability Improvements
+* **Chromium Turnstile Solver Hardening**: Suppressed Chromium's "Chrome did not shut down correctly" restore popup, enforced single-instance browser process-tree cleanup (`taskkill /F /T /PID`), hid off-screen solver windows from the Windows taskbar via properly typed 64-bit Win32 `ctypes` calls, closed stray popup tabs, and added 15-second idle auto-close.
+* **Crash & Startup Stability**: Fixed pre-show `resizeDocks()` timing, Qt6 dock title-bar widget lifecycles, `LiveSpeedGraph` height constraint conflicts, and added silent crash logging (`~/.silverspoon_crash.log` via `faulthandler` and `sys.excepthook`) with a persistent "Don't warn me again" option on fatal error dialogs.
+
+---
+
+## Upstream SilverSpoon History (by billysams21)
 
 ## [v1.6.0] - 2026-10-17
 

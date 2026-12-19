@@ -1,4 +1,4 @@
-# Design system themes and stylesheets for SilverSpoon (PyQt6)
+# Design system themes and stylesheets for BrassFork (PyQt6)
 # Industrial / Swiss clean aesthetic with crisp, subtle borders and minimal rounding
 import os as _os
 import sys as _sys
@@ -466,6 +466,118 @@ QToolTip {
     border-radius: 2px;
     padding: 5px 8px;
 }
+
+/* Modular Docks, Drag Handles & Modern Queue Toolbar */
+QDockWidget {
+    background-color: transparent;
+    border: none;
+    color: #c9d1d9;
+}
+
+QMainWindow::separator {
+    background-color: transparent;
+    width: 5px;
+    height: 5px;
+}
+
+QMainWindow::separator:hover {
+    background-color: #1f6feb;
+}
+
+QFrame#dockDragHandle {
+    background-color: #1c2128;
+    border: 1px dashed #58a6ff;
+    border-bottom: none;
+    border-top-left-radius: 4px;
+    border-top-right-radius: 4px;
+}
+
+QLabel#dockDragTitle {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 1px;
+    color: #58a6ff;
+    background-color: transparent;
+}
+
+QFrame#customizeBanner {
+    background-color: #161f2e;
+    border: 1px solid #388bfd;
+    border-radius: 5px;
+}
+
+QLabel#customizeBannerText {
+    color: #e6edf3;
+    font-weight: 600;
+    font-size: 12px;
+    background-color: transparent;
+}
+
+QFrame#queueToolbar {
+    background-color: #14171d;
+    border: 1px solid #222731;
+    border-radius: 4px;
+}
+
+QPushButton#filterPill {
+    background-color: transparent;
+    border: 1px solid #2d333b;
+    border-radius: 11px;
+    color: #8b949e;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 10px;
+}
+
+QPushButton#filterPill:hover {
+    border-color: #58a6ff;
+    color: #e6edf3;
+}
+
+QPushButton#filterPill:checked {
+    background-color: #1f6feb;
+    border-color: #58a6ff;
+    color: #ffffff;
+}
+
+QTabBar::tab {
+    background-color: #14171d;
+    border: 1px solid #222731;
+    border-bottom: none;
+    border-top-left-radius: 4px;
+    border-top-right-radius: 4px;
+    padding: 5px 12px;
+    color: #8b949e;
+    font-size: 11px;
+    font-weight: 600;
+    margin-right: 2px;
+}
+
+QTabBar::tab:selected {
+    background-color: #1c2128;
+    border-color: #388bfd;
+    color: #e6edf3;
+}
+
+QPushButton#setupCard {
+    background-color: #14171d;
+    border: 1px solid #2d333b;
+    border-radius: 7px;
+    padding: 8px 10px;
+    text-align: left;
+    color: #e6edf3;
+}
+
+QPushButton#setupCard:hover {
+    border-color: #58a6ff;
+    background-color: #1c2128;
+}
+
+QPushButton#setupCard:checked {
+    background-color: #162336;
+    border: 2px solid #58a6ff;
+    color: #ffffff;
+}
 """
 
 LIGHT_THEME_QSS = """
@@ -902,6 +1014,118 @@ QToolTip {
     border: 1px solid #1f2328;
     border-radius: 2px;
     padding: 5px 8px;
+}
+
+/* Modular Docks, Drag Handles & Modern Queue Toolbar */
+QDockWidget {
+    background-color: transparent;
+    border: none;
+    color: #24292f;
+}
+
+QMainWindow::separator {
+    background-color: transparent;
+    width: 5px;
+    height: 5px;
+}
+
+QMainWindow::separator:hover {
+    background-color: #0969da;
+}
+
+QFrame#dockDragHandle {
+    background-color: #eaeef2;
+    border: 1px dashed #0969da;
+    border-bottom: none;
+    border-top-left-radius: 4px;
+    border-top-right-radius: 4px;
+}
+
+QLabel#dockDragTitle {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 1px;
+    color: #0969da;
+    background-color: transparent;
+}
+
+QFrame#customizeBanner {
+    background-color: #ddf4ff;
+    border: 1px solid #54aeff;
+    border-radius: 5px;
+}
+
+QLabel#customizeBannerText {
+    color: #0a3069;
+    font-weight: 600;
+    font-size: 12px;
+    background-color: transparent;
+}
+
+QFrame#queueToolbar {
+    background-color: #ffffff;
+    border: 1px solid #d0d7de;
+    border-radius: 4px;
+}
+
+QPushButton#filterPill {
+    background-color: transparent;
+    border: 1px solid #d0d7de;
+    border-radius: 11px;
+    color: #57606a;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 10px;
+}
+
+QPushButton#filterPill:hover {
+    border-color: #0969da;
+    color: #1f2328;
+}
+
+QPushButton#filterPill:checked {
+    background-color: #0969da;
+    border-color: #0969da;
+    color: #ffffff;
+}
+
+QTabBar::tab {
+    background-color: #f6f8fa;
+    border: 1px solid #d0d7de;
+    border-bottom: none;
+    border-top-left-radius: 4px;
+    border-top-right-radius: 4px;
+    padding: 5px 12px;
+    color: #57606a;
+    font-size: 11px;
+    font-weight: 600;
+    margin-right: 2px;
+}
+
+QTabBar::tab:selected {
+    background-color: #ffffff;
+    border-color: #0969da;
+    color: #1f2328;
+}
+
+QPushButton#setupCard {
+    background-color: #ffffff;
+    border: 1px solid #d0d7de;
+    border-radius: 7px;
+    padding: 8px 10px;
+    text-align: left;
+    color: #1f2328;
+}
+
+QPushButton#setupCard:hover {
+    border-color: #0969da;
+    background-color: #f6f8fa;
+}
+
+QPushButton#setupCard:checked {
+    background-color: #ddf4ff;
+    border: 2px solid #0969da;
+    color: #0a3069;
 }
 """
 

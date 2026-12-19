@@ -76,7 +76,7 @@ class UpdateCheckerThread(QThread):
                 
             req = urllib.request.Request(
                 f"https://api.github.com/repos/{self.repo}/releases/latest",
-                headers={"User-Agent": f"SilverSpoon-Updater/{self.current_version}", "Accept": "application/vnd.github+json"}
+                headers={"User-Agent": f"BrassFork-Updater/{self.current_version}", "Accept": "application/vnd.github+json"}
             )
             with urllib.request.urlopen(req, timeout=10) as res:
                 data = json.loads(res.read().decode())
@@ -88,7 +88,7 @@ class UpdateCheckerThread(QThread):
                 download_url = None
                 for asset in assets:
                     name = asset.get("name", "")
-                    if "SilverSpoon" in name and name.endswith(".zip"):
+                    if ("BrassFork" in name or "SilverSpoon" in name) and name.endswith(".zip"):
                         download_url = asset.get("browser_download_url")
                         break
                         
@@ -147,8 +147,8 @@ class UpdateDownloaderDialog(QDialog):
 
     def download_update(self):
         try:
-            self.temp_zip = os.path.join(tempfile.gettempdir(), f"silverspoon_update_{int(time.time())}.zip")
-            req = urllib.request.Request(self.download_url, headers={"User-Agent": "SilverSpoon-Updater"})
+            self.temp_zip = os.path.join(tempfile.gettempdir(), f"brassfork_update_{int(time.time())}.zip")
+            req = urllib.request.Request(self.download_url, headers={"User-Agent": "BrassFork-Updater"})
             with urllib.request.urlopen(req, timeout=60) as r:
                 total_length = r.headers.get("Content-Length")
                 

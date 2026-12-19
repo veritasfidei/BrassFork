@@ -1,4 +1,4 @@
-"""Off-peak download scheduler for SilverSpoon.
+"""Off-peak download scheduler for BrassFork.
 
 Pure logic + thin OS helpers, deliberately free of any PyQt import so it can be
 unit-tested headlessly (see test_scheduler.py). The GUI owns the QTimer and the
@@ -17,7 +17,7 @@ import sys
 WEEKDAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday",
                  "Friday", "Saturday", "Sunday"]
 
-WAKE_TASK_NAME = "SilverSpoonOffPeak"
+WAKE_TASK_NAME = "BrassForkOffPeak"
 
 
 def default_schedule():

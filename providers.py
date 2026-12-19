@@ -142,7 +142,7 @@ def resolve_form_link(link, sleep=time.sleep, timeout=30):
             "The file page has no download button. The file may have been removed, "
             "or the page layout changed.")
     if info.get("has-captcha") == "true":
-        raise ResolveError("The host is asking for a CAPTCHA for this file, which SilverSpoon can't fill in.")
+        raise ResolveError("The host is asking for a CAPTCHA for this file, which BrassFork can't fill in.")
     if info.get("has-password") == "true":
         raise ResolveError("This file is password-protected.")
 

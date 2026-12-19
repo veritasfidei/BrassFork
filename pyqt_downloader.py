@@ -15,9 +15,12 @@ import uuid
 import urllib.request
 import urllib.error
 import urllib.parse
+import traceback
+import faulthandler
 from collections import deque
 
 LOG_PATH = os.path.expanduser("~/.silverspoon.log")
+CRASH_LOG_PATH = os.path.expanduser("~/.silverspoon_crash.log")
 # Rotate so the log can't grow without bound: 1 MB per file, 5 backups
 # (.silverspoon.log.1 ... .5). delay=True avoids creating an empty log.
 logging.basicConfig(
@@ -28,6 +31,77 @@ logging.basicConfig(
     format='%(asctime)s - %(levelname)s - %(message)s'
 )
 
+try:
+    _crash_fh = open(CRASH_LOG_PATH, "a", encoding="utf-8")
+    faulthandler.enable(file=_crash_fh, all_threads=True)
+except Exception:
+    _crash_fh = None
+
+
+def _is_error_popup_suppressed():
+    try:
+        sp = os.path.expanduser("~/.silverspoon_settings.json")
+        if os.path.exists(sp):
+            with open(sp, "r", encoding="utf-8") as sf:
+                return bool(json.load(sf).get("suppress_error_popups", False))
+    except Exception:
+        pass
+    return False
+
+
+def _set_error_popup_suppressed(flag=True):
+    try:
+        sp = os.path.expanduser("~/.silverspoon_settings.json")
+        data = {}
+        if os.path.exists(sp):
+            with open(sp, "r", encoding="utf-8") as sf:
+                data = json.load(sf)
+        data["suppress_error_popups"] = bool(flag)
+        with open(sp, "w", encoding="utf-8") as sf:
+            json.dump(data, sf, indent=4)
+    except Exception:
+        pass
+
+
+def _log_unhandled_exception(exc_type, exc_value, exc_tb, context="Unhandled exception", show_dialog=False):
+    if issubclass(exc_type, KeyboardInterrupt):
+        return
+    tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+    logging.error("%s:\n%s", context, tb_text)
+    try:
+        with open(CRASH_LOG_PATH, "a", encoding="utf-8") as cf:
+            cf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} {context} ---\n{tb_text}\n")
+    except Exception:
+        pass
+    if not show_dialog or _is_error_popup_suppressed():
+        return
+    try:
+        from PyQt6.QtWidgets import QApplication, QMessageBox, QCheckBox
+        app = QApplication.instance()
+        if app is not None and threading.current_thread() is threading.main_thread():
+            box = QMessageBox()
+            box.setIcon(QMessageBox.Icon.Critical)
+            box.setWindowTitle("BrassFork Error")
+            box.setText(
+                f"BrassFork hit an unexpected error:\n\n{exc_type.__name__}: {exc_value}\n\n"
+                f"Full details were saved to:\n{CRASH_LOG_PATH}"
+            )
+            cb = QCheckBox("Don't warn me again")
+            box.setCheckBox(cb)
+            box.exec()
+            if cb.isChecked():
+                _set_error_popup_suppressed(True)
+    except Exception:
+        pass
+
+
+# Non-fatal Qt/Python exceptions log silently to ~/.silverspoon_crash.log without interrupting startup
+sys.excepthook = lambda t, v, tb: _log_unhandled_exception(t, v, tb, "Unhandled exception", show_dialog=False)
+if hasattr(threading, "excepthook"):
+    threading.excepthook = lambda args: _log_unhandled_exception(
+        args.exc_type, args.exc_value, args.exc_traceback, f"Thread crash ({args.thread.name})", show_dialog=False
+    )
+
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QTextEdit, QTreeWidget,
@@ -35,21 +109,35 @@ from PyQt6.QtWidgets import (
     QCheckBox, QDialog, QFormLayout, QSpinBox, QDialogButtonBox,
     QMessageBox, QInputDialog, QSplashScreen, QMenu, QStyledItemDelegate,
     QComboBox, QFrame, QGridLayout, QProgressBar, QSizePolicy,
-    QDateEdit, QRadioButton, QButtonGroup, QGroupBox
+    QDateEdit, QRadioButton, QButtonGroup, QGroupBox,
+    QDockWidget, QTabWidget, QBoxLayout, QSystemTrayIcon, QScrollArea
 )
 from PyQt6.QtGui import (
     QAction, QDesktopServices, QIcon, QPixmap, QColor, QBrush, 
     QKeySequence, QPalette, QPainter, QLinearGradient, QPen, QFont,
     QPainterPath
 )
-from PyQt6.QtCore import Qt, QTimer, QUrl, QEvent, QRectF, QSize, QPointF, QDate, pyqtSignal, QLockFile
+from PyQt6.QtCore import Qt, QTimer, QUrl, QEvent, QRectF, QSize, QPointF, QDate, QByteArray, pyqtSignal, QLockFile
 from theme_styles import DARK_THEME_QSS, LIGHT_THEME_QSS
+import layout_manager
+from title_bar import CustomTitleBar, FramelessResizeHelper
+from theme_manager import (
+    BUILTIN_THEMES, get_active_theme, set_active_theme,
+    list_theme_names, resolve_theme, get_bundled_themes_dir,
+    get_user_themes_dir, parse_color_rgba,
+)
+
+def _qcolor(value, fallback="#ffffff", alpha_override=None):
+    r, g, b, a = parse_color_rgba(value, parse_color_rgba(fallback))
+    if alpha_override is not None:
+        a = max(0, min(255, int(alpha_override)))
+    return QColor(r, g, b, a)
 
 class LiveSpeedGraph(QWidget):
     def __init__(self, max_points=30, parent=None):
         super().__init__(parent)
         self.history = deque([0.0] * max_points, maxlen=max_points)
-        self.setFixedHeight(34)
+        self.setMinimumHeight(34)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
 
     def add_sample(self, speed_mb):
@@ -67,12 +155,13 @@ class LiveSpeedGraph(QWidget):
         if w <= 0 or h <= 0:
             return
 
+        w_tokens = get_active_theme().get("widgets", {})
         window_bg = self.palette().color(QPalette.ColorRole.Window)
         is_dark = window_bg.lightness() < 128
 
         # Draw subtle frame background
-        bg_col = QColor(10, 12, 16, 160) if is_dark else QColor(241, 245, 249, 160)
-        border_col = QColor(34, 39, 49, 140) if is_dark else QColor(203, 213, 225, 140)
+        bg_col = _qcolor(w_tokens.get("speed_graph_bg"), "#0a0c10" if is_dark else "#f1f5f9")
+        border_col = _qcolor(w_tokens.get("speed_graph_border"), "#222731" if is_dark else "#cbd5e1")
         painter.setPen(QPen(border_col, 1))
         painter.setBrush(QBrush(bg_col))
         painter.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 2, 2)
@@ -109,14 +198,10 @@ class LiveSpeedGraph(QWidget):
         fill_path.closeSubpath()
 
         grad = QLinearGradient(0, 0, 0, h)
-        if is_dark:
-            grad.setColorAt(0.0, QColor(63, 185, 80, 75))
-            grad.setColorAt(1.0, QColor(63, 185, 80, 5))
-            line_color = QColor(63, 185, 80, 230)
-        else:
-            grad.setColorAt(0.0, QColor(26, 127, 55, 60))
-            grad.setColorAt(1.0, QColor(26, 127, 55, 5))
-            line_color = QColor(26, 127, 55, 230)
+        line_hex = w_tokens.get("speed_graph_line", "#3fb950" if is_dark else "#1a7f37")
+        grad.setColorAt(0.0, _qcolor(line_hex, alpha_override=75 if is_dark else 60))
+        grad.setColorAt(1.0, _qcolor(line_hex, alpha_override=5))
+        line_color = _qcolor(line_hex, alpha_override=230)
 
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QBrush(grad))
@@ -180,21 +265,23 @@ class ScheduleDot(QWidget):
         cx = rect.width() / 2.0
         cy = rect.height() / 2.0
 
+        w_tokens = get_active_theme().get("widgets", {})
+        active_hex = w_tokens.get("clock_active", "#3fb950" if is_dark else "#1a7f37")
+        idle_hex = w_tokens.get("clock_idle", "#58a6ff" if is_dark else "#0969da")
+
         # Outer subtle halo
-        halo_col = QColor(63, 185, 80, 35) if self._window_active else QColor(88, 166, 255, 30)
-        if not is_dark:
-            halo_col = QColor(26, 127, 55, 25) if self._window_active else QColor(9, 105, 218, 20)
+        halo_col = _qcolor(
+            active_hex if self._window_active else idle_hex,
+            alpha_override=(35 if self._window_active else 30) if is_dark else (25 if self._window_active else 20),
+        )
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QBrush(halo_col))
         painter.drawEllipse(QRectF(cx - 9.5, cy - 9.5, 19, 19))
 
         # Distinct high-contrast outer bezel/outline
         r = 7.2  # dial radius
-        face_fill = QColor(13, 17, 23) if is_dark else QColor(255, 255, 255)
-        if self._window_active:
-            bezel_color = QColor(63, 185, 80) if is_dark else QColor(26, 127, 55)
-        else:
-            bezel_color = QColor(88, 166, 255) if is_dark else QColor(9, 105, 218)
+        face_fill = _qcolor(w_tokens.get("clock_face"), "#0d1117" if is_dark else "#ffffff")
+        bezel_color = _qcolor(active_hex if self._window_active else idle_hex)
 
         painter.setBrush(QBrush(face_fill))
         bezel_pen = QPen(bezel_color, 1.6)
@@ -202,7 +289,7 @@ class ScheduleDot(QWidget):
         painter.drawEllipse(QRectF(cx - r, cy - r, r * 2, r * 2))
 
         # Ticks at 12/3/6/9 — high-contrast crisp marks
-        tick_col = QColor(139, 148, 158, 200) if is_dark else QColor(101, 109, 118, 190)
+        tick_col = _qcolor(w_tokens.get("clock_tick"), "rgba(139, 148, 158, 0.78)" if is_dark else "rgba(101, 109, 118, 0.75)")
         painter.setPen(QPen(tick_col, 1))
         # 12 o'clock
         painter.drawLine(QPointF(cx, cy - r + 1.2), QPointF(cx, cy - r + 3.0))
@@ -230,8 +317,8 @@ class ScheduleDot(QWidget):
             a = math.radians(angle_deg)
             return cx + math.sin(a) * length, cy - math.cos(a) * length
 
-        hand_col = QColor(240, 246, 252) if is_dark else QColor(31, 35, 40)
-        hand_active = QColor(63, 185, 80) if is_dark else QColor(26, 127, 55)
+        hand_col = _qcolor(w_tokens.get("clock_hand"), "#f0f6fc" if is_dark else "#1f2328")
+        hand_active = _qcolor(active_hex)
 
         # Hour hand — bold, shorter
         hx, hy = polar(hour_angle_deg, 3.8)
@@ -294,49 +381,44 @@ class ModernTaskDelegate(QStyledItemDelegate):
                 window_bg = option.palette.color(QPalette.ColorRole.Window)
                 is_dark = window_bg.lightness() < 128
 
+                w_tokens = get_active_theme().get("widgets", {})
                 if is_dark:
                     if is_error:
-                        bg_color = QColor(239, 68, 68, 30)
-                        border_color = QColor(239, 68, 68, 140)
-                        text_color = QColor(252, 165, 165)
+                        key, bg_a, bd_a, fb, fb_t = "status_error", 32, 145, "#ef4444", "#fca5a5"
                     elif is_done:
-                        bg_color = QColor(34, 197, 94, 25)
-                        border_color = QColor(34, 197, 94, 140)
-                        text_color = QColor(134, 239, 172)
+                        key, bg_a, bd_a, fb, fb_t = "status_done", 28, 145, "#22c55e", "#86efac"
                     elif is_active:
-                        bg_color = QColor(14, 165, 233, 25)
-                        border_color = QColor(14, 165, 233, 140)
-                        text_color = QColor(125, 211, 252)
+                        key, bg_a, bd_a, fb, fb_t = "status_active", 28, 145, "#0ea5e9", "#7dd3fc"
                     elif is_paused:
-                        bg_color = QColor(234, 179, 8, 20)
-                        border_color = QColor(234, 179, 8, 120)
-                        text_color = QColor(253, 224, 71)
+                        key, bg_a, bd_a, fb, fb_t = "status_paused", 24, 130, "#eab308", "#fde047"
                     else:
-                        bg_color = QColor(100, 116, 139, 20)
-                        border_color = QColor(100, 116, 139, 80)
-                        text_color = QColor(203, 213, 225)
+                        key, bg_a, bd_a, fb, fb_t = "status_idle", 24, 90, "#64748b", "#cbd5e1"
+                    base_hex = w_tokens.get(key, fb)
+                    bg_color = _qcolor(base_hex, fb, alpha_override=bg_a)
+                    border_color = _qcolor(base_hex, fb, alpha_override=bd_a)
+                    text_color = _qcolor(w_tokens.get(f"{key}_text", fb_t), fb_t)
                 else:
                     # Light mode high-contrast text and solid legible backgrounds
                     if is_error:
                         bg_color = QColor(254, 242, 242)
-                        border_color = QColor(248, 113, 113)
-                        text_color = QColor(153, 27, 27)
+                        border_color = _qcolor(w_tokens.get("status_error"), "#f87171")
+                        text_color = _qcolor(w_tokens.get("status_error_text"), "#991b1b")
                     elif is_done:
                         bg_color = QColor(240, 253, 244)
-                        border_color = QColor(74, 222, 128)
-                        text_color = QColor(22, 101, 52)
+                        border_color = _qcolor(w_tokens.get("status_done"), "#4ade80")
+                        text_color = _qcolor(w_tokens.get("status_done_text"), "#166534")
                     elif is_active:
                         bg_color = QColor(240, 249, 255)
-                        border_color = QColor(56, 189, 248)
-                        text_color = QColor(7, 89, 133)
+                        border_color = _qcolor(w_tokens.get("status_active"), "#38bdf8")
+                        text_color = _qcolor(w_tokens.get("status_active_text"), "#075985")
                     elif is_paused:
                         bg_color = QColor(254, 252, 232)
-                        border_color = QColor(250, 204, 21)
-                        text_color = QColor(133, 77, 14)
+                        border_color = _qcolor(w_tokens.get("status_paused"), "#facc15")
+                        text_color = _qcolor(w_tokens.get("status_paused_text"), "#854d0e")
                     else:
                         bg_color = QColor(248, 250, 252)
-                        border_color = QColor(203, 213, 225)
-                        text_color = QColor(51, 65, 85)
+                        border_color = _qcolor(w_tokens.get("status_idle"), "#cbd5e1")
+                        text_color = _qcolor(w_tokens.get("status_idle_text"), "#334155")
 
                 tag_height = 18
                 tag_y = rect.y() + (rect.height() - tag_height) / 2
@@ -378,13 +460,16 @@ class ModernTaskDelegate(QStyledItemDelegate):
                 window_bg = option.palette.color(QPalette.ColorRole.Window)
                 is_dark = window_bg.lightness() < 128
 
+                w_tokens = get_active_theme().get("widgets", {})
                 # Background trough
-                if is_dark:
-                    trough_color = QColor(28, 34, 44, 140)
-                    trough_border = QColor(45, 55, 70, 120)
-                else:
-                    trough_color = QColor(226, 232, 240)
-                    trough_border = QColor(203, 213, 225)
+                trough_color = _qcolor(
+                    w_tokens.get("progress_trough"),
+                    "rgba(28, 34, 44, 0.55)" if is_dark else "#e2e8f0",
+                )
+                trough_border = _qcolor(
+                    w_tokens.get("progress_trough_border"),
+                    "rgba(45, 55, 70, 0.47)" if is_dark else "#cbd5e1",
+                )
 
                 painter.setPen(QPen(trough_border, 1))
                 painter.setBrush(QBrush(trough_color))
@@ -401,14 +486,18 @@ class ModernTaskDelegate(QStyledItemDelegate):
                     # Progress bar stays standard neutral/blue fill, or emerald on complete;
                     # violet while extracting so it reads differently from a download.
                     if status == "Extracting...":
-                        g_start, g_end = (QColor("#a78bfa"), QColor("#6d28d9")) if is_dark else (QColor("#7c3aed"), QColor("#5b21b6"))
+                        g_start = _qcolor(w_tokens.get("progress_extract_start"), "#a78bfa" if is_dark else "#7c3aed")
+                        g_end = _qcolor(w_tokens.get("progress_extract_end"), "#6d28d9" if is_dark else "#5b21b6")
                     elif is_done:
-                        g_start, g_end = (QColor("#22c55e"), QColor("#15803d")) if is_dark else (QColor("#16a34a"), QColor("#15803d"))
+                        g_start = _qcolor(w_tokens.get("progress_done_start"), "#22c55e" if is_dark else "#16a34a")
+                        g_end = _qcolor(w_tokens.get("progress_done_end"), "#15803d")
                     elif is_error:
-                        # Muted slate/amber fill on error so it doesn't scream red alongside the red error tag
-                        g_start, g_end = (QColor("#64748b"), QColor("#475569")) if is_dark else (QColor("#94a3b8"), QColor("#64748b"))
+                        # Muted slate fill on error so it doesn't scream red alongside the red error tag
+                        g_start = _qcolor(w_tokens.get("progress_error_start"), "#64748b" if is_dark else "#94a3b8")
+                        g_end = _qcolor(w_tokens.get("progress_error_end"), "#475569" if is_dark else "#64748b")
                     else:
-                        g_start, g_end = (QColor("#38bdf8"), QColor("#1d4ed8")) if is_dark else (QColor("#0284c7"), QColor("#0369a1"))
+                        g_start = _qcolor(w_tokens.get("progress_download_start"), "#38bdf8" if is_dark else "#0284c7")
+                        g_end = _qcolor(w_tokens.get("progress_download_end"), "#1d4ed8" if is_dark else "#0369a1")
 
                     p_grad = QLinearGradient(fill_rect.topLeft(), fill_rect.bottomRight())
                     p_grad.setColorAt(0, g_start)
@@ -460,7 +549,8 @@ from providers import (
 from extraction import list_archive, is_extracted, run_with_progress, ExtractionCancelled
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
-CURRENT_VERSION = "v1.6.0"
+CURRENT_VERSION = "v1.0.0"
+UPSTREAM_SILVERSPOON_VERSION = "v1.6.0"
 GITHUB_REPO = "billysams21/SilverSpoon"
 
 def get_settings_path():
@@ -478,7 +568,7 @@ def load_settings():
         default_downloads = os.path.abspath(".")
         
     default_settings = {
-        "theme": "Dark",
+        "theme": "Vespers Twilight" if "Vespers Twilight" in list_theme_names() else "Dark",
         "default_save_dir": default_downloads,
         "max_workers": 3,
         "max_connections": 4,
@@ -489,7 +579,15 @@ def load_settings():
         "column_widths": {},
         "skip_delete_confirmation": False,
         "show_warning_dialog": True,
-        "last_update_check": 0.0
+        "last_update_check": 0.0,
+        "layout_preset": layout_manager.DEFAULT_PRESET,
+        "qt_window_state": "",
+        "panel_visibility": {"ingest": True, "telemetry": True, "controls": True, "search_bar": True},
+        "suppress_error_popups": False,
+        "close_to_tray": False,
+        "first_launch_setup_done": False,
+        "separate_completed_downloads": True,
+        "auto_start_on_boot": False
     }
     settings_path = get_settings_path()
     if os.path.exists(settings_path):
@@ -513,42 +611,37 @@ def save_settings(settings):
         logging.error("Failed to save settings: %s", e)
 
 def apply_theme(app, theme_name):
-    if theme_name == "Dark":
-        app.setStyle("Fusion")
-        dark_palette = QPalette()
-        dark_palette.setColor(QPalette.ColorRole.Window, QColor("#0f1115"))
-        dark_palette.setColor(QPalette.ColorRole.WindowText, QColor("#e6edf3"))
-        dark_palette.setColor(QPalette.ColorRole.Base, QColor("#0d0f14"))
-        dark_palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#161922"))
-        dark_palette.setColor(QPalette.ColorRole.ToolTipBase, QColor("#1c212c"))
-        dark_palette.setColor(QPalette.ColorRole.ToolTipText, QColor("#f0f6fc"))
-        dark_palette.setColor(QPalette.ColorRole.Text, QColor("#e6edf3"))
-        dark_palette.setColor(QPalette.ColorRole.Button, QColor("#21262d"))
-        dark_palette.setColor(QPalette.ColorRole.ButtonText, QColor("#c9d1d9"))
-        dark_palette.setColor(QPalette.ColorRole.BrightText, QColor("#ff7b72"))
-        dark_palette.setColor(QPalette.ColorRole.Link, QColor("#58a6ff"))
-        dark_palette.setColor(QPalette.ColorRole.Highlight, QColor("#1f6feb"))
-        dark_palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
-        app.setPalette(dark_palette)
-        app.setStyleSheet(DARK_THEME_QSS)
-    else:
+    spec = resolve_theme(theme_name)
+    set_active_theme(spec)
+    c = spec["colors"]
+
+    if spec.get("is_builtin") and spec.get("name") == "Light":
         app.setStyle("windowsvista" if sys.platform == "win32" else "Fusion")
-        light_palette = QPalette()
-        light_palette.setColor(QPalette.ColorRole.Window, QColor("#f6f8fa"))
-        light_palette.setColor(QPalette.ColorRole.WindowText, QColor("#1f2328"))
-        light_palette.setColor(QPalette.ColorRole.Base, QColor("#ffffff"))
-        light_palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#f6f8fa"))
-        light_palette.setColor(QPalette.ColorRole.ToolTipBase, QColor("#24292f"))
-        light_palette.setColor(QPalette.ColorRole.ToolTipText, QColor("#ffffff"))
-        light_palette.setColor(QPalette.ColorRole.Text, QColor("#1f2328"))
-        light_palette.setColor(QPalette.ColorRole.Button, QColor("#f6f8fa"))
-        light_palette.setColor(QPalette.ColorRole.ButtonText, QColor("#24292f"))
-        light_palette.setColor(QPalette.ColorRole.BrightText, QColor("#cf222e"))
-        light_palette.setColor(QPalette.ColorRole.Link, QColor("#0969da"))
-        light_palette.setColor(QPalette.ColorRole.Highlight, QColor("#0969da"))
-        light_palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
-        app.setPalette(light_palette)
-        app.setStyleSheet(LIGHT_THEME_QSS)
+    else:
+        app.setStyle("Fusion")
+
+    palette = QPalette()
+    palette.setColor(QPalette.ColorRole.Window, _qcolor(c.get("palette_window", c["window_bg"])))
+    palette.setColor(QPalette.ColorRole.WindowText, _qcolor(c["text"]))
+    palette.setColor(QPalette.ColorRole.Base, _qcolor(c.get("palette_base", c["surface_solid"])))
+    palette.setColor(QPalette.ColorRole.AlternateBase, _qcolor(c.get("palette_alt_base", c["surface_solid"])))
+    palette.setColor(QPalette.ColorRole.ToolTipBase, _qcolor(c["tooltip_bg"]))
+    palette.setColor(QPalette.ColorRole.ToolTipText, _qcolor(c["tooltip_text"]))
+    palette.setColor(QPalette.ColorRole.Text, _qcolor(c["text"]))
+    palette.setColor(QPalette.ColorRole.Button, _qcolor(c["surface_solid"]))
+    palette.setColor(QPalette.ColorRole.ButtonText, _qcolor(c["text_secondary"]))
+    palette.setColor(QPalette.ColorRole.BrightText, _qcolor(c.get("bright_text", "#ff7b72")))
+    palette.setColor(QPalette.ColorRole.Link, _qcolor(c["accent"]))
+    palette.setColor(QPalette.ColorRole.Highlight, _qcolor(c["accent_bg"]))
+    palette.setColor(QPalette.ColorRole.HighlightedText, _qcolor(c["accent_text"]))
+    app.setPalette(palette)
+    app.setStyleSheet(spec["qss"])
+
+    for widget in app.topLevelWidgets():
+        if hasattr(widget, "reload_theme_background"):
+            widget.reload_theme_background()
+        widget.update()
+    return spec
 
 def format_error_message(error, max_length=160):
     text = str(error).strip()
@@ -574,7 +667,7 @@ def format_error_message(error, max_length=160):
 class WarningDialog(QDialog):
     def __init__(self, settings, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Welcome to SilverSpoon!")
+        self.setWindowTitle("Welcome to BrassFork!")
         self.setMinimumWidth(480)
         self.settings = settings
         
@@ -634,13 +727,6 @@ class SettingsDialog(QDialog):
         self.current_settings = current_settings
         
         layout = QFormLayout(self)
-        
-        # Application Theme
-        self.theme_combo = QComboBox()
-        self.theme_combo.addItems(["Dark", "Light"])
-        current_theme = self.current_settings.get("theme", "Dark")
-        self.theme_combo.setCurrentText(current_theme)
-        layout.addRow("Application Theme:", self.theme_combo)
         
         # Save Directory
         dir_layout = QHBoxLayout()
@@ -704,6 +790,23 @@ class SettingsDialog(QDialog):
         self.skip_delete_checkbox = QCheckBox()
         self.skip_delete_checkbox.setChecked(self.current_settings.get("skip_delete_confirmation", False))
         layout.addRow("Skip delete confirmation:", self.skip_delete_checkbox)
+
+        # Close to System Tray Option
+        self.close_to_tray_checkbox = QCheckBox()
+        self.close_to_tray_checkbox.setChecked(self.current_settings.get("close_to_tray", False))
+        self.close_to_tray_checkbox.setToolTip(
+            "When enabled, clicking the window's X button hides BrassFork to the system tray "
+            "and keeps downloads running in the background. Minimizing still minimizes normally "
+            "to the taskbar. Use File -> Exit or the tray icon menu to quit completely.")
+        layout.addRow("Close to system tray (run in background):", self.close_to_tray_checkbox)
+
+        # Auto-Start Downloads on Boot (Smallest Folder First)
+        self.auto_start_boot_checkbox = QCheckBox()
+        self.auto_start_boot_checkbox.setChecked(self.current_settings.get("auto_start_on_boot", False))
+        self.auto_start_boot_checkbox.setToolTip(
+            "Automatically start unfinished downloads when BrassFork opens, ordering "
+            "individual folders from smallest total size to largest (not smallest file within a folder).")
+        layout.addRow("Auto-start downloads on launch (smallest folder first):", self.auto_start_boot_checkbox)
         
         # Buttons
         button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
@@ -731,7 +834,6 @@ class SettingsDialog(QDialog):
                 default_dir = os.path.abspath(".")
             
             self.dir_input.setText(default_dir)
-            self.theme_combo.setCurrentText("Dark")
             self.workers_spinbox.setValue(3)
             self.connections_spinbox.setValue(4)
             self.bandwidth_spinbox.setValue(0)
@@ -740,6 +842,8 @@ class SettingsDialog(QDialog):
             self.extract_checkbox.setChecked(False)
             self.auto_retry_checkbox.setChecked(False)
             self.skip_delete_checkbox.setChecked(False)
+            self.close_to_tray_checkbox.setChecked(False)
+            self.auto_start_boot_checkbox.setChecked(False)
             
             # Reset background invisible settings as well
             self.current_settings["column_widths"] = {}
@@ -747,7 +851,7 @@ class SettingsDialog(QDialog):
 
     def get_updated_settings(self):
         return {
-            "theme": self.theme_combo.currentText(),
+            "theme": self.current_settings.get("theme", "Dark"),
             "default_save_dir": self.dir_input.text(),
             "max_workers": self.workers_spinbox.value(),
             "max_connections": self.connections_spinbox.value(),
@@ -759,7 +863,15 @@ class SettingsDialog(QDialog):
             "skip_delete_confirmation": self.skip_delete_checkbox.isChecked(),
             "column_widths": self.current_settings.get("column_widths", {}),
             "show_warning_dialog": self.current_settings.get("show_warning_dialog", True),
-            "last_update_check": self.current_settings.get("last_update_check", 0.0)
+            "last_update_check": self.current_settings.get("last_update_check", 0.0),
+            "layout_preset": self.current_settings.get("layout_preset", layout_manager.DEFAULT_PRESET),
+            "qt_window_state": self.current_settings.get("qt_window_state", ""),
+            "panel_visibility": self.current_settings.get("panel_visibility", {"ingest": True, "telemetry": True, "controls": True, "search_bar": True}),
+            "suppress_error_popups": self.current_settings.get("suppress_error_popups", False),
+            "close_to_tray": self.close_to_tray_checkbox.isChecked(),
+            "first_launch_setup_done": self.current_settings.get("first_launch_setup_done", False),
+            "separate_completed_downloads": self.current_settings.get("separate_completed_downloads", True),
+            "auto_start_on_boot": self.auto_start_boot_checkbox.isChecked()
         }
 
 
@@ -984,6 +1096,7 @@ class DownloadTask:
         # isn't shown again on every launch; installing later goes through the
         # task's "Install Update" menu item.
         self.install_handled = False
+        self.auto_start = False
 
         # Extraction progress (0-100) while status is "Extracting...", or None
         # when the extractor doesn't report one. Not persisted.
@@ -1003,7 +1116,8 @@ class DownloadTask:
             "is_update": self.is_update,
             "update_version": self.update_version,
             "install_handled": self.install_handled,
-            "filename": self.filename
+            "filename": self.filename,
+            "auto_start": self.auto_start
         }
         
     @classmethod
@@ -1027,6 +1141,7 @@ class DownloadTask:
         task.is_update = data.get("is_update", False)
         task.update_version = data.get("update_version")
         task.install_handled = data.get("install_handled", False)
+        task.auto_start = bool(data.get("auto_start", False))
         # A name taken from the server (links like bzzhr.to/<id> carry none).
         if data.get("filename") and data["filename"] != task.filename:
             task.filename = data["filename"]
@@ -1057,6 +1172,285 @@ def save_history(tasks):
     except Exception as e:
         logging.error("Failed to save history: %s", e)
 
+class LayoutThumbnailWidget(QWidget):
+    """Minimal theme-aware wireframe preview of a layout preset."""
+
+    def __init__(self, preset_name, parent=None):
+        super().__init__(parent)
+        self.preset_name = preset_name
+        self.setFixedSize(92, 58)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        spec = get_active_theme()
+        colors = spec.get("colors", {})
+        bg = _qcolor(colors.get("window_bg", "#0f111a"))
+        panel = _qcolor(colors.get("surface_solid", "#1a2030"))
+        accent = _qcolor(colors.get("accent", "#58a6ff"))
+        border = _qcolor(colors.get("border", "#30363d"))
+
+        w, h = self.width(), self.height()
+        painter.setPen(QPen(border, 1))
+        painter.setBrush(QBrush(bg))
+        painter.drawRoundedRect(1, 1, w - 2, h - 2, 5, 5)
+
+        def block(rx, ry, rw, rh, highlight=False):
+            fill = QColor(accent.red(), accent.green(), accent.blue(), 65) if highlight else panel
+            pen = QPen(accent if highlight else border, 1)
+            painter.setPen(pen)
+            painter.setBrush(QBrush(fill))
+            painter.drawRoundedRect(int(rx), int(ry), int(rw), int(rh), 3, 3)
+
+        p = self.preset_name
+        if p == "Modern Sidebar":
+            block(5, 5, 25, 22)              # Ingest
+            block(5, 30, 25, 13)             # Telemetry
+            block(33, 5, 54, 38, True)       # Queue Hero
+            block(5, 46, 82, 7)              # Controls
+        elif p == "Classic Bento":
+            block(5, 5, 52, 16)              # Ingest
+            block(60, 5, 27, 16)             # Telemetry
+            block(5, 24, 82, 19, True)       # Queue
+            block(5, 46, 82, 7)              # Controls
+        elif p == "Command Center":
+            block(5, 5, 21, 38)              # Ingest
+            block(29, 5, 34, 38, True)       # Queue
+            block(66, 5, 21, 38)             # Telemetry
+            block(5, 46, 82, 7)              # Controls
+        else:  # Compact Focus
+            block(5, 5, 58, 38, True)        # Queue Hero
+            block(66, 5, 21, 38)             # Tabbed Side
+            block(5, 46, 82, 7)              # Controls
+
+
+class AppearanceSetupDialog(QDialog):
+    """First-launch & on-demand Theme + Layout Preset picker with live preview."""
+
+    def __init__(self, main_window, is_first_launch=False, parent=None):
+        super().__init__(parent or main_window)
+        self.main_window = main_window
+        self.is_first_launch = is_first_launch
+        self.orig_theme = main_window.settings.get("theme", "Dark")
+        self.orig_layout = main_window.settings.get("layout_preset", layout_manager.DEFAULT_PRESET)
+        self.orig_separate_completed = bool(main_window.settings.get("separate_completed_downloads", True))
+        self.selected_separate_completed = self.orig_separate_completed
+        self.selected_theme = self.orig_theme
+        self.selected_layout = (
+            self.orig_layout if self.orig_layout in layout_manager.LAYOUT_PRESETS
+            else layout_manager.DEFAULT_PRESET
+        )
+
+        self.setWindowTitle(
+            "Welcome to BrassFork — Appearance & Layout"
+            if is_first_launch else "Appearance & Layout Setup"
+        )
+        self.setMinimumSize(660, 520)
+        self.resize(700, 560)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(18, 16, 18, 16)
+        outer.setSpacing(12)
+
+        # Header
+        title = QLabel(
+            "Make BrassFork Yours" if is_first_launch else "Appearance & Layout Setup"
+        )
+        title.setStyleSheet("font-size: 18px; font-weight: 700; background: transparent;")
+        outer.addWidget(title)
+
+        subtitle = QLabel(
+            "Pick a theme and layout preset to get started. Everything previews live—and you can "
+            "change or drag & drop panels anytime under View."
+        )
+        subtitle.setObjectName("statLabel")
+        subtitle.setWordWrap(True)
+        outer.addWidget(subtitle)
+
+        # Scrollable content area so extra custom themes never crowd the dialog
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        body = QWidget()
+        body.setStyleSheet("background: transparent;")
+        body_l = QVBoxLayout(body)
+        body_l.setContentsMargins(0, 4, 4, 4)
+        body_l.setSpacing(14)
+
+        # --- SECTION 1: THEME PICKER ---
+        theme_hdr = QLabel("1. CHOOSE YOUR THEME")
+        theme_hdr.setObjectName("sectionTitle")
+        body_l.addWidget(theme_hdr)
+
+        theme_grid = QGridLayout()
+        theme_grid.setSpacing(8)
+        self._theme_group = QButtonGroup(self)
+        self._theme_group.setExclusive(True)
+
+        theme_names = list_theme_names()
+        for idx, tname in enumerate(theme_names):
+            spec = resolve_theme(tname)
+            colors = spec.get("colors", {})
+            is_custom = not spec.get("is_builtin", False)
+
+            btn = QPushButton()
+            btn.setObjectName("setupCard")
+            btn.setCheckable(True)
+            btn.setChecked(tname == self.selected_theme)
+            btn.setMinimumHeight(60)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+            card_l = QHBoxLayout(btn)
+            card_l.setContentsMargins(12, 8, 12, 8)
+            card_l.setSpacing(10)
+
+            text_col = QVBoxLayout()
+            text_col.setSpacing(2)
+            name_lbl = QLabel(tname)
+            name_lbl.setStyleSheet("font-size: 13px; font-weight: 700; background: transparent;")
+            name_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            badge_lbl = QLabel("Custom Theme" if is_custom else "Built-in Theme")
+            badge_lbl.setObjectName("statLabel")
+            badge_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            text_col.addWidget(name_lbl)
+            text_col.addWidget(badge_lbl)
+            card_l.addLayout(text_col, stretch=1)
+
+            # 4 color swatches from the theme's palette
+            swatch_row = QHBoxLayout()
+            swatch_row.setSpacing(4)
+            for key in ("window_bg", "surface_solid", "accent", "text"):
+                sw = QFrame()
+                sw.setFixedSize(14, 14)
+                sw.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                cval = colors.get(key, "#58a6ff")
+                sw.setStyleSheet(
+                    f"background-color: {cval}; border: 1px solid rgba(255,255,255,0.28); border-radius: 7px;"
+                )
+                swatch_row.addWidget(sw)
+            card_l.addLayout(swatch_row)
+
+            btn.clicked.connect(lambda checked=False, t=tname: self._preview_theme(t))
+            self._theme_group.addButton(btn)
+            theme_grid.addWidget(btn, idx // 2, idx % 2)
+
+        body_l.addLayout(theme_grid)
+
+        # --- SECTION 2: LAYOUT PRESET PICKER ---
+        layout_hdr = QLabel("2. CHOOSE YOUR LAYOUT PRESET")
+        layout_hdr.setObjectName("sectionTitle")
+        body_l.addWidget(layout_hdr)
+
+        layout_grid = QGridLayout()
+        layout_grid.setSpacing(8)
+        self._layout_group = QButtonGroup(self)
+        self._layout_group.setExclusive(True)
+        self._thumbs = []
+
+        for idx, pname in enumerate(layout_manager.list_preset_names()):
+            pspec = layout_manager.LAYOUT_PRESETS[pname]
+            btn = QPushButton()
+            btn.setObjectName("setupCard")
+            btn.setCheckable(True)
+            btn.setChecked(pname == self.selected_layout)
+            btn.setMinimumHeight(82)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+            card_l = QHBoxLayout(btn)
+            card_l.setContentsMargins(10, 8, 10, 8)
+            card_l.setSpacing(10)
+
+            thumb = LayoutThumbnailWidget(pname, btn)
+            self._thumbs.append(thumb)
+            card_l.addWidget(thumb)
+
+            text_col = QVBoxLayout()
+            text_col.setSpacing(3)
+            plbl = QLabel(pname)
+            plbl.setStyleSheet("font-size: 13px; font-weight: 700; background: transparent;")
+            plbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            dlbl = QLabel(pspec.get("description", ""))
+            dlbl.setObjectName("statLabel")
+            dlbl.setWordWrap(True)
+            dlbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            text_col.addWidget(plbl)
+            text_col.addWidget(dlbl)
+            text_col.addStretch()
+            card_l.addLayout(text_col, stretch=1)
+
+            btn.clicked.connect(lambda checked=False, p=pname: self._preview_layout(p))
+            self._layout_group.addButton(btn)
+            layout_grid.addWidget(btn, idx // 2, idx % 2)
+
+        body_l.addLayout(layout_grid)
+
+        # --- SECTION 3: QUEUE ORGANIZATION ---
+        queue_hdr = QLabel("3. QUEUE ORGANIZATION")
+        queue_hdr.setObjectName("sectionTitle")
+        body_l.addWidget(queue_hdr)
+
+        sep_card = QFrame()
+        sep_card.setObjectName("bentoCard")
+        sep_l = QHBoxLayout(sep_card)
+        sep_l.setContentsMargins(12, 8, 12, 8)
+        self.separate_completed_cb = QCheckBox(
+            "Separate completed downloads below a Completed divider (reduces queue clutter)"
+        )
+        self.separate_completed_cb.setChecked(self.selected_separate_completed)
+        self.separate_completed_cb.toggled.connect(self._preview_separate_completed)
+        sep_l.addWidget(self.separate_completed_cb)
+        body_l.addWidget(sep_card)
+
+        body_l.addStretch()
+        scroll.setWidget(body)
+        outer.addWidget(scroll, stretch=1)
+
+        # Footer
+        footer = QHBoxLayout()
+        footer.setSpacing(8)
+        tip = QLabel("Tip: Press Ctrl+Shift+L anytime to drag & drop panels freely.")
+        tip.setObjectName("statLabel")
+        footer.addWidget(tip, stretch=1)
+
+        cancel_btn = QPushButton("Skip" if is_first_launch else "Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        footer.addWidget(cancel_btn)
+
+        apply_btn = QPushButton("Apply && Continue" if is_first_launch else "Apply")
+        apply_btn.setObjectName("primaryBtn")
+        apply_btn.clicked.connect(self.accept)
+        footer.addWidget(apply_btn)
+        outer.addLayout(footer)
+
+    def _preview_theme(self, theme_name):
+        self.selected_theme = theme_name
+        self.main_window.switch_theme(theme_name)
+        for t in self._thumbs:
+            t.update()
+
+    def _preview_layout(self, preset_name):
+        self.selected_layout = preset_name
+        self.main_window.apply_layout_preset(preset_name, save=False)
+
+    def _preview_separate_completed(self, checked):
+        self.selected_separate_completed = bool(checked)
+        self.main_window.set_separate_completed_downloads(self.selected_separate_completed, save=False)
+
+    def reject(self):
+        if self.selected_theme != self.orig_theme:
+            self.main_window.switch_theme(self.orig_theme)
+        if self.selected_layout != self.orig_layout:
+            if self.orig_layout in layout_manager.LAYOUT_PRESETS:
+                self.main_window.apply_layout_preset(self.orig_layout, save=False)
+            else:
+                self.main_window._restore_initial_layout()
+        if self.selected_separate_completed != self.orig_separate_completed:
+            self.main_window.set_separate_completed_downloads(self.orig_separate_completed, save=False)
+        super().reject()
+
+
 class MainWindow(QMainWindow):
     # Emitted from the connectivity-probe thread once a window-open probe
     # succeeds; carries `now` and is handled on the GUI thread.
@@ -1064,15 +1458,27 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(f"SilverSpoon {CURRENT_VERSION}")
+        self.setWindowTitle(f"BrassFork {CURRENT_VERSION}")
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowSystemMenuHint
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+        )
         self.resize(1000, 650)
+        self.custom_title_bar = None
+        self._resize_helper = FramelessResizeHelper(self)
+        _app_inst = QApplication.instance()
+        if _app_inst is not None:
+            _app_inst.installEventFilter(self._resize_helper)
         
         if hasattr(sys, '_MEIPASS'):
             self.base_dir = sys._MEIPASS
         else:
             self.base_dir = os.path.dirname(os.path.abspath(__file__))
             
-        icon_path = os.path.join(self.base_dir, 'SilverSpoon.ico')
+        icon_path = os.path.join(self.base_dir, 'BrassFork.ico')
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
         
@@ -1086,9 +1492,18 @@ class MainWindow(QMainWindow):
         self.dl_session = curl_requests.Session(impersonate="chrome")
         self.is_all_selected = False
         self.extracted_folders = set()
+        self._closing = False
+        self._force_quit = False
+        self._tray_icon = None
+        self._tray_notified = False
+        self._completed_separator_item = None
+        self._last_completed_layout_sig = None
         
         self.setup_ui()
+        self._setup_tray_icon()
+        self._sync_tray_behavior()
         self.load_tasks_from_history()
+        QTimer.singleShot(900, self._run_boot_auto_start)
         
         if self.settings.get("show_warning_dialog", True):
             QTimer.singleShot(100, self.show_warning_dialog)
@@ -1126,19 +1541,167 @@ class MainWindow(QMainWindow):
         # Offer to finish installing an update that was deferred to "next open".
         QTimer.singleShot(1200, self._check_pending_update)
 
+        # Show first-launch Theme & Layout setup once on initial run
+        if not self.settings.get("first_launch_setup_done", False):
+            QTimer.singleShot(1150, self._maybe_show_first_launch_setup)
+
+    def _setup_tray_icon(self):
+        try:
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                self._tray_icon = None
+                return
+            icon = self.windowIcon()
+            if icon.isNull():
+                ico_path = os.path.join(self.base_dir, "BrassFork.ico")
+                png_path = os.path.join(self.base_dir, "BrassFork.png")
+                if os.path.exists(ico_path):
+                    icon = QIcon(ico_path)
+                elif os.path.exists(png_path):
+                    icon = QIcon(png_path)
+
+            tray = QSystemTrayIcon(icon, self)
+            tray.setToolTip(f"BrassFork {CURRENT_VERSION}")
+
+            tray_menu = QMenu(self)
+            show_act = QAction("Show BrassFork", self)
+            show_act.triggered.connect(self.restore_from_tray)
+            tray_menu.addAction(show_act)
+
+            tray_menu.addSeparator()
+
+            start_act = QAction("Start / Resume Downloads", self)
+            start_act.triggered.connect(self.start_downloads)
+            tray_menu.addAction(start_act)
+
+            pause_act = QAction("Pause All Downloads", self)
+            pause_act.triggered.connect(self._pause_all_from_tray)
+            tray_menu.addAction(pause_act)
+
+            tray_menu.addSeparator()
+
+            quit_act = QAction("Exit BrassFork", self)
+            quit_act.triggered.connect(self.quit_application)
+            tray_menu.addAction(quit_act)
+
+            tray.setContextMenu(tray_menu)
+            tray.activated.connect(self._on_tray_activated)
+            tray.hide()
+            self._tray_icon = tray
+        except Exception as exc:
+            logging.error("Failed to initialize system tray icon: %s", exc)
+            self._tray_icon = None
+
+    def _sync_tray_behavior(self):
+        enabled = bool(self.settings.get("close_to_tray", False))
+        try:
+            app = QApplication.instance()
+            if app is not None:
+                app.setQuitOnLastWindowClosed(not enabled)
+        except Exception:
+            pass
+        if not enabled and self._tray_icon is not None and self._tray_icon.isVisible():
+            self._tray_icon.hide()
+            if not self.isVisible():
+                self.showNormal()
+
+    def _on_tray_activated(self, reason):
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.restore_from_tray()
+
+    def restore_from_tray(self):
+        if self._tray_icon is not None and self._tray_icon.isVisible():
+            self._tray_icon.hide()
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _pause_all_from_tray(self):
+        changed = False
+        for task in self.tasks:
+            if task.status in ("Downloading", "Starting...", "Queued", "Pending"):
+                task.pause_flag = True
+                if task.status in ("Queued", "Pending"):
+                    task.status = "Paused"
+                changed = True
+        if changed:
+            self.trigger_history_save()
+
+    def quit_application(self):
+        self._force_quit = True
+        self.close()
+
     def closeEvent(self, event):
+        if (
+            not self._force_quit
+            and bool(self.settings.get("close_to_tray", False))
+            and self._tray_icon is not None
+            and QSystemTrayIcon.isSystemTrayAvailable()
+        ):
+            try:
+                app = QApplication.instance()
+                if app is not None:
+                    app.setQuitOnLastWindowClosed(False)
+                self._tray_icon.show()
+                self.hide()
+                if not self._tray_notified:
+                    self._tray_notified = True
+                    self._tray_icon.showMessage(
+                        "BrassFork",
+                        "Still running in the background. Click the tray icon to restore, or right-click to exit.",
+                        QSystemTrayIcon.MessageIcon.Information,
+                        3000,
+                    )
+                event.ignore()
+                return
+            except Exception as exc:
+                logging.error("Close-to-tray failed, exiting normally: %s", exc)
+
+        self._closing = True
+        if getattr(self, "_resize_helper", None) is not None:
+            try:
+                _app_inst = QApplication.instance()
+                if _app_inst is not None:
+                    _app_inst.removeEventFilter(self._resize_helper)
+            except Exception:
+                pass
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.hide()
+            except Exception:
+                pass
         save_history(self.tasks)
         col_widths = {}
         for i in range(self.tree.columnCount()):
             col_widths[str(i)] = self.tree.columnWidth(i)
         self.settings["column_widths"] = col_widths
+        if hasattr(self, "_capture_layout_state"):
+            self._capture_layout_state()
         save_settings(self.settings)
         offpeak.allow_sleep()
         self.turnstile_solver.stop()
         event.accept()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            if getattr(self, "custom_title_bar", None) is not None:
+                self.custom_title_bar.sync_maximized_state(self.isMaximized())
+            self.update()
 
     def setup_ui(self):
-        menu_bar = self.menuBar()
+        png_icon_path = os.path.join(self.base_dir, 'BrassFork.png')
+        ico_icon_path = os.path.join(self.base_dir, 'BrassFork.ico')
+        tb_icon = png_icon_path if os.path.exists(png_icon_path) else ico_icon_path
+        self.custom_title_bar = CustomTitleBar(self, icon_path=tb_icon, parent=self)
+        self.setMenuWidget(self.custom_title_bar)
+        self.custom_title_bar.apply_theme_spec(get_active_theme())
+        menu_bar = self.custom_title_bar.menu_bar
 
         file_menu = menu_bar.addMenu("&File")
         
@@ -1157,24 +1720,82 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
 
         exit_action = QAction("&Exit", self)
-        exit_action.triggered.connect(self.close)
+        exit_action.triggered.connect(self.quit_application)
         file_menu.addAction(exit_action)
 
         view_menu = menu_bar.addMenu("&View")
         
         self.theme_menu = view_menu.addMenu("&Theme")
-        self.theme_dark_action = QAction("Dark Theme", self, checkable=True)
-        self.theme_dark_action.triggered.connect(lambda: self.switch_theme("Dark"))
-        self.theme_light_action = QAction("Light Theme", self, checkable=True)
-        self.theme_light_action.triggered.connect(lambda: self.switch_theme("Light"))
-        self.theme_menu.addAction(self.theme_dark_action)
-        self.theme_menu.addAction(self.theme_light_action)
-        
-        current_theme = self.settings.get("theme", "Dark")
-        if current_theme == "Dark":
-            self.theme_dark_action.setChecked(True)
-        else:
-            self.theme_light_action.setChecked(True)
+        self.theme_actions = {}
+        self._bg_pixmap = None
+        self._bg_pixmap_path = ""
+        self._bg_scaled_cache = None
+        self._bg_cache_key = None
+        self._rebuild_theme_menu()
+        self.reload_theme_background()
+
+        self.layout_menu = view_menu.addMenu("&Layout")
+        self.layout_preset_actions = {}
+        self.panel_toggle_actions = {}
+        self._customize_mode = False
+        self._applying_layout = False
+        self._queue_filter_category = "All"
+
+        for preset_name in layout_manager.list_preset_names():
+            act = QAction(preset_name, self)
+            act.setCheckable(True)
+            act.triggered.connect(lambda checked=False, p=preset_name: self.apply_layout_preset(p))
+            self.layout_menu.addAction(act)
+            self.layout_preset_actions[preset_name] = act
+
+        self.custom_layout_action = QAction("Custom (Saved)", self)
+        self.custom_layout_action.setCheckable(True)
+        self.custom_layout_action.setEnabled(False)
+        self.layout_menu.addAction(self.custom_layout_action)
+
+        self.layout_menu.addSeparator()
+
+        self.customize_layout_action = QAction("Customize Layout (Drag && Drop)", self)
+        self.customize_layout_action.setCheckable(True)
+        self.customize_layout_action.setShortcut(QKeySequence("Ctrl+Shift+L"))
+        self.customize_layout_action.triggered.connect(self.set_customize_mode)
+        self.layout_menu.addAction(self.customize_layout_action)
+
+        self.layout_menu.addSeparator()
+
+        self.panels_menu = self.layout_menu.addMenu("Panels")
+        for pid in layout_manager.PANEL_IDS:
+            p_act = QAction(layout_manager.PANEL_META[pid]["title"], self)
+            p_act.setCheckable(True)
+            p_act.setChecked(True)
+            p_act.triggered.connect(lambda checked=False, p=pid: self._toggle_panel_visibility(p, checked))
+            self.panels_menu.addAction(p_act)
+            self.panel_toggle_actions[pid] = p_act
+
+        self.search_bar_toggle_action = QAction("Queue Search Bar", self)
+        self.search_bar_toggle_action.setCheckable(True)
+        self.search_bar_toggle_action.setChecked(True)
+        self.search_bar_toggle_action.triggered.connect(self._toggle_search_bar)
+        self.panels_menu.addAction(self.search_bar_toggle_action)
+
+        self.separate_completed_action = QAction("Separate Completed Downloads", self)
+        self.separate_completed_action.setCheckable(True)
+        self.separate_completed_action.setChecked(bool(self.settings.get("separate_completed_downloads", True)))
+        self.separate_completed_action.triggered.connect(
+            lambda checked=False: self.set_separate_completed_downloads(checked, save=True)
+        )
+        self.layout_menu.addAction(self.separate_completed_action)
+
+        self.layout_menu.addSeparator()
+
+        reset_layout_action = QAction("Reset Current Layout", self)
+        reset_layout_action.triggered.connect(self.reset_current_layout)
+        self.layout_menu.addAction(reset_layout_action)
+
+        view_menu.addSeparator()
+        appearance_setup_action = QAction("&Appearance && Layout Setup...", self)
+        appearance_setup_action.triggered.connect(lambda: self.open_appearance_setup_dialog(is_first_launch=False))
+        view_menu.addAction(appearance_setup_action)
 
         help_menu = menu_bar.addMenu("&Help")
         
@@ -1202,31 +1823,136 @@ class MainWindow(QMainWindow):
 
         about_menu = menu_bar.addMenu("&About")
         
-        about_action = QAction("&About SilverSpoon", self)
+        about_action = QAction("&About BrassFork", self)
         about_action.triggered.connect(self.show_about_dialog)
         about_menu.addAction(about_action)
         
-        donate_action = QAction("&Donate", self)
-        donate_action.triggered.connect(self.open_donate_link)
-        about_menu.addAction(donate_action)
-        
+        # Enable modern nested & tabbed drag-and-drop docking
+        self.setDockOptions(
+            QMainWindow.DockOption.AnimatedDocks
+            | QMainWindow.DockOption.AllowNestedDocks
+            | QMainWindow.DockOption.AllowTabbedDocks
+        )
+        try:
+            self.setTabPosition(
+                Qt.DockWidgetArea.LeftDockWidgetArea
+                | Qt.DockWidgetArea.RightDockWidgetArea
+                | Qt.DockWidgetArea.TopDockWidgetArea
+                | Qt.DockWidgetArea.BottomDockWidgetArea,
+                QTabWidget.TabPosition.North,
+            )
+        except Exception as exc:
+            logging.error("setTabPosition failed: %s", exc)
+
+        # CENTRAL HERO CANVAS: Customize Banner + Queue Filter Toolbar + Queue Tree
         central_widget = QWidget()
+        central_widget.setObjectName("centralCanvas")
         self.setCentralWidget(central_widget)
         main_layout = QVBoxLayout(central_widget)
-        main_layout.setContentsMargins(10, 2, 10, 8)
+        main_layout.setContentsMargins(8, 6, 8, 6)
         main_layout.setSpacing(6)
 
-        # 1. TOP BENTO GRID: INGESTION HERO & STATUS
-        top_grid = QHBoxLayout()
-        top_grid.setSpacing(8)
+        # Floating Customize Mode Banner (hidden unless Customize Layout is enabled)
+        self.customize_banner = QFrame()
+        self.customize_banner.setObjectName("customizeBanner")
+        banner_layout = QHBoxLayout(self.customize_banner)
+        banner_layout.setContentsMargins(12, 6, 10, 6)
+        banner_layout.setSpacing(10)
+        banner_lbl = QLabel("Customize Mode: Drag any panel by its ⋮⋮ handle to move, dock, or stack — drag edges to resize.")
+        banner_lbl.setObjectName("customizeBannerText")
+        banner_lbl.setWordWrap(True)
+        banner_layout.addWidget(banner_lbl, stretch=1)
+        done_custom_btn = QPushButton("Done Customizing")
+        done_custom_btn.setObjectName("primaryBtn")
+        done_custom_btn.clicked.connect(lambda: self.set_customize_mode(False))
+        banner_layout.addWidget(done_custom_btn)
+        self.customize_banner.setVisible(False)
+        main_layout.addWidget(self.customize_banner)
 
-        # Left Bento Card: Target Directory & Quick Ingest
+        # Modern Queue Filter & Search Toolbar
+        self.queue_toolbar = QFrame()
+        self.queue_toolbar.setObjectName("queueToolbar")
+        qt_layout = QHBoxLayout(self.queue_toolbar)
+        qt_layout.setContentsMargins(10, 5, 10, 5)
+        qt_layout.setSpacing(8)
+
+        queue_title = QLabel("DOWNLOAD QUEUE")
+        queue_title.setObjectName("sectionTitle")
+        qt_layout.addWidget(queue_title)
+
+        self.queue_search_input = QLineEdit()
+        self.queue_search_input.setPlaceholderText("Filter queue by filename or status...")
+        self.queue_search_input.setClearButtonEnabled(True)
+        self.queue_search_input.textChanged.connect(self._apply_queue_filter)
+        qt_layout.addWidget(self.queue_search_input, stretch=1)
+
+        self.filter_pills = {}
+        self._filter_btn_group = QButtonGroup(self)
+        self._filter_btn_group.setExclusive(True)
+        for cat in ("All", "Active", "Done", "Errors"):
+            pill = QPushButton(cat)
+            pill.setObjectName("filterPill")
+            pill.setCheckable(True)
+            pill.setChecked(cat == "All")
+            pill.clicked.connect(lambda checked=False, c=cat: self._set_queue_filter_category(c))
+            self._filter_btn_group.addButton(pill)
+            qt_layout.addWidget(pill)
+            self.filter_pills[cat] = pill
+
+        main_layout.addWidget(self.queue_toolbar)
+
+        # MAIN QUEUE TREE
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(7)
+        self.tree.setHeaderLabels(["Filename / Folder", "Sel", "Status", "Progress", "Speed", "ETA", "Size"])
+        self.tree.setItemDelegate(ProgressBarDelegate(self.tree))
+
+        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        self.tree.setColumnWidth(1, 38)
+        self.tree.header().setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        self.tree.header().setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        self.tree.header().setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
+        self.tree.header().setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
+        self.tree.header().setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
+
+        saved_widths = self.settings.get("column_widths", {})
+        if saved_widths:
+            for i in range(self.tree.columnCount()):
+                width = saved_widths.get(str(i))
+                if width:
+                    self.tree.setColumnWidth(i, width)
+        else:
+            self.tree.setColumnWidth(0, 320)
+            self.tree.setColumnWidth(2, 110)
+            self.tree.setColumnWidth(3, 110)
+            self.tree.setColumnWidth(4, 90)
+            self.tree.setColumnWidth(5, 80)
+            self.tree.setColumnWidth(6, 120)
+
+        self.tree.header().moveSection(1, 0)
+        self.tree.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self.show_tree_context_menu)
+        self.tree.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.tree.installEventFilter(self)
+        self.tree.itemClicked.connect(self.handle_item_clicked)
+        self.tree.itemSelectionChanged.connect(self.handle_item_selection_changed)
+        main_layout.addWidget(self.tree, stretch=1)
+
+        # --- MODULAR DOCK 1: INGEST & LINKS ---
+        ingest_wrap = QWidget()
+        ingest_wrap_l = QVBoxLayout(ingest_wrap)
+        ingest_wrap_l.setContentsMargins(6, 4, 6, 4)
+        ingest_wrap_l.setSpacing(0)
+
         left_card = QFrame()
         left_card.setObjectName("bentoCard")
-        left_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         left_layout = QVBoxLayout(left_card)
-        left_layout.setContentsMargins(10, 6, 10, 6)
-        left_layout.setSpacing(6)
+        left_layout.setContentsMargins(10, 8, 10, 8)
+        left_layout.setSpacing(7)
 
         left_header = QHBoxLayout()
         left_header.setSpacing(6)
@@ -1243,9 +1969,9 @@ class MainWindow(QMainWindow):
         self.text_links = QTextEdit()
         self.text_links.setPlaceholderText("Paste FuckingFast / DataNodes / FileKeeper / BZZHR links or any direct download URLs here...")
         self.text_links.setAcceptRichText(False)
-        self.text_links.setFixedHeight(77)
+        self.text_links.setMinimumHeight(68)
         self.text_links.installEventFilter(self)
-        left_layout.addWidget(self.text_links)
+        left_layout.addWidget(self.text_links, stretch=1)
 
         dir_row = QHBoxLayout()
         dir_row.setSpacing(6)
@@ -1255,30 +1981,35 @@ class MainWindow(QMainWindow):
 
         default_dir = self.settings.get("default_save_dir", os.path.join(os.path.expanduser("~"), "Downloads"))
         self.dir_input = QLineEdit(default_dir)
-        dir_row.addWidget(self.dir_input)
+        dir_row.addWidget(self.dir_input, stretch=1)
 
         browse_btn = QPushButton("Browse")
         browse_btn.clicked.connect(self.browse_dir)
         dir_row.addWidget(browse_btn)
+        left_layout.addLayout(dir_row)
 
         add_btn = QPushButton("Add to Queue")
         add_btn.setObjectName("primaryBtn")
         add_btn.clicked.connect(self.add_links)
-        dir_row.addWidget(add_btn)
+        left_layout.addWidget(add_btn)
 
-        left_layout.addLayout(dir_row)
-        top_grid.addWidget(left_card, stretch=65)
+        ingest_wrap_l.addWidget(left_card)
 
-        # Right Bento Card: Global Status & Stats
+        # --- MODULAR DOCK 2: LIVE TELEMETRY ---
+        telemetry_wrap = QWidget()
+        telemetry_wrap_l = QVBoxLayout(telemetry_wrap)
+        telemetry_wrap_l.setContentsMargins(6, 4, 6, 4)
+        telemetry_wrap_l.setSpacing(0)
+
         right_card = QFrame()
         right_card.setObjectName("statusCard")
         right_layout = QVBoxLayout(right_card)
-        right_layout.setContentsMargins(10, 6, 10, 6)
-        right_layout.setSpacing(4)
+        right_layout.setContentsMargins(10, 8, 10, 8)
+        right_layout.setSpacing(5)
 
         status_header = QHBoxLayout()
         status_header.setSpacing(6)
-        right_title = QLabel("LIVE STATUS")
+        right_title = QLabel("LIVE TELEMETRY")
         right_title.setObjectName("sectionTitle")
         status_header.addWidget(right_title)
 
@@ -1295,6 +2026,7 @@ class MainWindow(QMainWindow):
         right_layout.addLayout(status_header)
 
         self.speed_graph = LiveSpeedGraph(max_points=35)
+        self.speed_graph.setMinimumHeight(42)
         self.speed_graph.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         right_layout.addWidget(self.speed_graph, stretch=1)
 
@@ -1325,107 +2057,93 @@ class MainWindow(QMainWindow):
         stats_grid.addWidget(stat_done_lbl, 1, 2)
 
         right_layout.addLayout(stats_grid)
-        top_grid.addWidget(right_card, stretch=35)
+        telemetry_wrap_l.addWidget(right_card)
 
-        main_layout.addLayout(top_grid, stretch=0)
+        # --- MODULAR DOCK 3: ACTION CONTROLS ---
+        controls_wrap = QWidget()
+        controls_wrap_l = QVBoxLayout(controls_wrap)
+        controls_wrap_l.setContentsMargins(6, 4, 6, 6)
+        controls_wrap_l.setSpacing(0)
 
-        # 2. MAIN QUEUE TREE
-        self.tree = QTreeWidget()
-        self.tree.setColumnCount(7)
-        self.tree.setHeaderLabels(["Filename / Folder", "Sel", "Status", "Progress", "Speed", "ETA", "Size"])
+        controls_card = QFrame()
+        controls_card.setObjectName("bentoCard")
+        self.controls_box_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, controls_card)
+        self.controls_box_layout.setContentsMargins(10, 6, 10, 6)
+        self.controls_box_layout.setSpacing(7)
 
-        self.tree.setItemDelegate(ProgressBarDelegate(self.tree))
-        
-        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        self.tree.setColumnWidth(1, 38)
-        self.tree.header().setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-        self.tree.header().setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
-        self.tree.header().setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
-        self.tree.header().setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
-        self.tree.header().setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
-        
-        saved_widths = self.settings.get("column_widths", {})
-        if saved_widths:
-            for i in range(self.tree.columnCount()):
-                width = saved_widths.get(str(i))
-                if width:
-                    self.tree.setColumnWidth(i, width)
-        else:
-            self.tree.setColumnWidth(0, 320)
-            self.tree.setColumnWidth(2, 110)
-            self.tree.setColumnWidth(3, 110)
-            self.tree.setColumnWidth(4, 90)
-            self.tree.setColumnWidth(5, 80)
-            self.tree.setColumnWidth(6, 120)
-
-        self.tree.header().moveSection(1, 0)
-        
-        self.tree.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.tree.customContextMenuRequested.connect(self.show_tree_context_menu)
-        
-        self.tree.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.tree.installEventFilter(self)
-        
-        self.tree.itemClicked.connect(self.handle_item_clicked)
-        self.tree.itemSelectionChanged.connect(self.handle_item_selection_changed)
-        main_layout.addWidget(self.tree, stretch=1)
-
-        # 3. ACTION CONTROLS BAR
-        action_layout = QHBoxLayout()
-        action_layout.setSpacing(8)
-        
         self.select_all_btn = QPushButton("Select All")
         self.select_all_btn.clicked.connect(self.toggle_select_all)
-        action_layout.addWidget(self.select_all_btn)
-        
+        self.controls_box_layout.addWidget(self.select_all_btn)
+
         self.start_btn = QPushButton("Start / Resume")
         self.start_btn.setObjectName("successBtn")
         self.start_btn.clicked.connect(self.start_downloads)
-        action_layout.addWidget(self.start_btn)
-        
+        self.controls_box_layout.addWidget(self.start_btn)
+
         self.pause_btn = QPushButton("Pause")
         self.pause_btn.setObjectName("warningBtn")
         self.pause_btn.clicked.connect(self.pause_selected)
-        action_layout.addWidget(self.pause_btn)
-        
+        self.controls_box_layout.addWidget(self.pause_btn)
+
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setObjectName("dangerBtn")
         self.cancel_btn.clicked.connect(self.cancel_selected)
-        action_layout.addWidget(self.cancel_btn)
-        
+        self.controls_box_layout.addWidget(self.cancel_btn)
+
         self.retry_btn = QPushButton("Retry")
         self.retry_btn.setObjectName("purpleBtn")
         self.retry_btn.clicked.connect(self.retry_selected)
-        action_layout.addWidget(self.retry_btn)
+        self.controls_box_layout.addWidget(self.retry_btn)
 
         self.force_redownload_btn = QPushButton("Force Redownload")
         self.force_redownload_btn.setObjectName("darkRedBtn")
         self.force_redownload_btn.clicked.connect(self.force_redownload_selected)
-        action_layout.addWidget(self.force_redownload_btn)
+        self.controls_box_layout.addWidget(self.force_redownload_btn)
 
         self.copy_log_btn = QPushButton("Copy Error Details")
         self.copy_log_btn.clicked.connect(self.copy_selected_error_log)
-        action_layout.addWidget(self.copy_log_btn)
-        
+        self.controls_box_layout.addWidget(self.copy_log_btn)
+
         self.delete_btn = QPushButton("Delete")
         self.delete_btn.clicked.connect(self.delete_selected)
-        action_layout.addWidget(self.delete_btn)
-        
-        action_layout.addStretch()
-        
+        self.controls_box_layout.addWidget(self.delete_btn)
+
+        self.controls_box_layout.addStretch()
+
         self.extract_checkbox = QCheckBox("Auto-Extract")
         self.extract_checkbox.setChecked(self.settings.get("extract_after_download", False))
-        action_layout.addWidget(self.extract_checkbox)
-        
+        self.controls_box_layout.addWidget(self.extract_checkbox)
+
         clear_btn = QPushButton("Clear Done")
         clear_btn.clicked.connect(self.clear_finished)
-        action_layout.addWidget(clear_btn)
-        
-        main_layout.addLayout(action_layout)
+        self.controls_box_layout.addWidget(clear_btn)
+
+        controls_wrap_l.addWidget(controls_card)
+
+        # Register modular QDockWidgets
+        self.docks = {}
+        self._dock_drag_handles = {}
+        for pid, content_widget in (
+            ("ingest", ingest_wrap),
+            ("telemetry", telemetry_wrap),
+            ("controls", controls_wrap),
+        ):
+            meta = layout_manager.PANEL_META[pid]
+            dock = QDockWidget(meta["title"], self)
+            dock.setObjectName(meta["object_name"])
+            dock.setWidget(content_widget)
+            dock.setAllowedAreas(Qt.DockWidgetArea.AllDockWidgetAreas)
+            dock.setFeatures(
+                QDockWidget.DockWidgetFeature.DockWidgetMovable
+                | QDockWidget.DockWidgetFeature.DockWidgetFloatable
+            )
+            dock.dockLocationChanged.connect(lambda area, p=pid: self._on_dock_changed(p, area))
+            dock.topLevelChanged.connect(lambda floating, p=pid: self._on_dock_changed(p, None))
+            dock.visibilityChanged.connect(lambda vis, p=pid: self._sync_panel_check(p, vis))
+            self.docks[pid] = dock
+
+        # Restore saved layout or apply Modern Sidebar preset
+        self._restore_initial_layout()
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
@@ -1469,16 +2187,592 @@ class MainWindow(QMainWindow):
                 return True
         return super().eventFilter(source, event)
 
+    def _rebuild_theme_menu(self):
+        self.theme_menu.clear()
+        self.theme_actions = {}
+        available = list_theme_names()
+        current_theme = self.settings.get("theme", "Dark")
+        if current_theme not in available:
+            current_theme = "Dark"
+
+        custom_themes = [name for name in available if name not in BUILTIN_THEMES]
+
+        for name in BUILTIN_THEMES:
+            action = QAction(f"{name} Theme", self, checkable=True)
+            action.setChecked(name == current_theme)
+            action.triggered.connect(lambda checked=False, t=name: self.switch_theme(t))
+            self.theme_menu.addAction(action)
+            self.theme_actions[name] = action
+
+        if custom_themes:
+            self.theme_menu.addSeparator()
+            for name in custom_themes:
+                action = QAction(name, self, checkable=True)
+                action.setChecked(name == current_theme)
+                action.triggered.connect(lambda checked=False, t=name: self.switch_theme(t))
+                self.theme_menu.addAction(action)
+                self.theme_actions[name] = action
+
+        self.theme_menu.addSeparator()
+        reload_action = QAction("Reload Themes", self)
+        reload_action.triggered.connect(self.reload_themes)
+        self.theme_menu.addAction(reload_action)
+
+        open_folder_action = QAction("Open Themes Folder...", self)
+        open_folder_action.triggered.connect(self.open_themes_folder)
+        self.theme_menu.addAction(open_folder_action)
+
+    def reload_themes(self):
+        current = self.settings.get("theme", "Dark")
+        self._rebuild_theme_menu()
+        self.switch_theme(current)
+
+    def open_themes_folder(self):
+        user_dir = get_user_themes_dir()
+        bundled_dir = get_bundled_themes_dir()
+        target = bundled_dir if os.path.isdir(bundled_dir) else user_dir
+        try:
+            os.makedirs(user_dir, exist_ok=True)
+            os.makedirs(target, exist_ok=True)
+        except OSError:
+            pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(target))
+
+    def reload_theme_background(self):
+        spec = get_active_theme()
+        bg_path = spec.get("background", {}).get("resolved_image", "")
+        if bg_path != self._bg_pixmap_path:
+            self._bg_pixmap_path = bg_path
+            self._bg_scaled_cache = None
+            self._bg_cache_key = None
+            if bg_path and os.path.isfile(bg_path):
+                pm = QPixmap(bg_path)
+                self._bg_pixmap = pm if not pm.isNull() else None
+            else:
+                self._bg_pixmap = None
+        if getattr(self, "custom_title_bar", None) is not None:
+            self.custom_title_bar.apply_theme_spec(spec)
+        self.update()
+
+    def paintEvent(self, event):
+        spec = get_active_theme()
+        bg = spec.get("background", {})
+        if self._bg_pixmap is None or not bg.get("resolved_image"):
+            super().paintEvent(event)
+            if not self.isMaximized() and not self.isFullScreen():
+                border_painter = QPainter(self)
+                border_color = _qcolor(
+                    spec["colors"].get("border_hover", spec["colors"].get("menubar_border")),
+                    "#30363d",
+                )
+                border_painter.setPen(QPen(border_color, 1))
+                border_painter.drawRect(0, 0, self.width() - 1, self.height() - 1)
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        rect = self.rect()
+
+        # Solid base fill behind the wallpaper
+        painter.fillRect(rect, _qcolor(spec["colors"]["window_bg"], "#101421"))
+
+        # Scale & cache wallpaper for smooth resizing
+        fit = bg.get("fit", "cover")
+        cache_key = (self._bg_pixmap_path, rect.width(), rect.height(), fit)
+        if self._bg_cache_key != cache_key or self._bg_scaled_cache is None:
+            if fit == "contain":
+                aspect = Qt.AspectRatioMode.KeepAspectRatio
+            elif fit == "stretch":
+                aspect = Qt.AspectRatioMode.IgnoreAspectRatio
+            else:
+                aspect = Qt.AspectRatioMode.KeepAspectRatioByExpanding
+            self._bg_scaled_cache = self._bg_pixmap.scaled(
+                rect.size(), aspect, Qt.TransformationMode.SmoothTransformation
+            )
+            self._bg_cache_key = cache_key
+
+        pm = self._bg_scaled_cache
+        x = (rect.width() - pm.width()) // 2
+        y = (rect.height() - pm.height()) // 2
+
+        opacity = float(bg.get("opacity", 0.50))
+        painter.save()
+        painter.setOpacity(max(0.0, min(1.0, opacity)))
+        painter.drawPixmap(x, y, pm)
+        painter.restore()
+
+        # Readability scrim + gentle vertical vignette so all UI text stays crisp
+        scrim_opacity = float(bg.get("scrim_opacity", 0.50))
+        scrim_base = _qcolor(bg.get("scrim_color", spec["colors"]["window_bg"]), "#0d111e")
+        top_alpha = max(0, min(255, int(round((scrim_opacity + 0.08) * 255))))
+        mid_alpha = max(0, min(255, int(round(scrim_opacity * 255))))
+        bot_alpha = max(0, min(255, int(round((scrim_opacity + 0.12) * 255))))
+
+        scrim_grad = QLinearGradient(0, 0, 0, rect.height())
+        scrim_grad.setColorAt(0.0, QColor(scrim_base.red(), scrim_base.green(), scrim_base.blue(), top_alpha))
+        scrim_grad.setColorAt(0.5, QColor(scrim_base.red(), scrim_base.green(), scrim_base.blue(), mid_alpha))
+        scrim_grad.setColorAt(1.0, QColor(scrim_base.red(), scrim_base.green(), scrim_base.blue(), bot_alpha))
+        painter.fillRect(rect, QBrush(scrim_grad))
+
+        if not self.isMaximized() and not self.isFullScreen():
+            border_color = _qcolor(
+                spec["colors"].get("border_hover", spec["colors"].get("menubar_border")),
+                "#30363d",
+            )
+            painter.setPen(QPen(border_color, 1))
+            painter.drawRect(0, 0, rect.width() - 1, rect.height() - 1)
+
     def switch_theme(self, theme_name):
-        self.settings["theme"] = theme_name
+        spec = apply_theme(QApplication.instance(), theme_name)
+        applied_name = spec.get("name", theme_name)
+        self.settings["theme"] = applied_name
         save_settings(self.settings)
-        apply_theme(QApplication.instance(), theme_name)
-        if hasattr(self, 'theme_dark_action') and hasattr(self, 'theme_light_action'):
-            self.theme_dark_action.setChecked(theme_name == "Dark")
-            self.theme_light_action.setChecked(theme_name == "Light")
+        if hasattr(self, "theme_actions"):
+            for name, action in self.theme_actions.items():
+                action.setChecked(name == applied_name)
+        self.reload_theme_background()
+        if hasattr(self, '_reorganize_completed_section'):
+            self._reorganize_completed_section(force=False)
+
+
+    # ------------------------------------------------------------------
+    # Modular Layout Presets, Click-and-Drag Customize Mode & Filtering
+    # ------------------------------------------------------------------
+    def _make_drag_handle(self, pid, parent=None):
+        handle = QFrame(parent)
+        handle.setObjectName("dockDragHandle")
+        handle.setCursor(Qt.CursorShape.OpenHandCursor)
+        hl = QHBoxLayout(handle)
+        hl.setContentsMargins(10, 4, 10, 4)
+        hl.setSpacing(6)
+        lbl = QLabel(layout_manager.PANEL_META[pid]["handle"], handle)
+        lbl.setObjectName("dockDragTitle")
+        hl.addWidget(lbl)
+        hl.addStretch()
+        return handle
+
+    def _apply_dock_chrome(self, customize_enabled):
+        if getattr(self, "_closing", False):
+            return
+        for pid, dock in self.docks.items():
+            try:
+                old = dock.titleBarWidget()
+                if customize_enabled:
+                    new_bar = self._make_drag_handle(pid, parent=dock)
+                else:
+                    # Zero-height title bar keeps the UI crisp and modern when locked
+                    new_bar = QWidget(dock)
+                    new_bar.setMinimumHeight(0)
+                    new_bar.setMaximumHeight(0)
+                dock.setTitleBarWidget(new_bar)
+                self._dock_drag_handles[pid] = new_bar
+                if old is not None and old is not new_bar:
+                    old.hide()
+                    old.setParent(None)
+                    old.deleteLater()
+            except Exception as exc:
+                logging.error("Failed to update dock chrome for %s: %s", pid, exc)
+
+    def set_customize_mode(self, enabled):
+        self._customize_mode = bool(enabled)
+        if hasattr(self, "customize_layout_action"):
+            self.customize_layout_action.blockSignals(True)
+            self.customize_layout_action.setChecked(self._customize_mode)
+            self.customize_layout_action.blockSignals(False)
+        if hasattr(self, "customize_banner"):
+            self.customize_banner.setVisible(self._customize_mode)
+        self._apply_dock_chrome(self._customize_mode)
+        if not self._customize_mode:
+            self._capture_layout_state()
+            save_settings(self.settings)
+
+    def _qt_area(self, name):
+        return {
+            "left": Qt.DockWidgetArea.LeftDockWidgetArea,
+            "right": Qt.DockWidgetArea.RightDockWidgetArea,
+            "top": Qt.DockWidgetArea.TopDockWidgetArea,
+            "bottom": Qt.DockWidgetArea.BottomDockWidgetArea,
+        }.get(name, Qt.DockWidgetArea.LeftDockWidgetArea)
+
+    def _adapt_controls_orientation(self, area):
+        if not hasattr(self, "controls_box_layout"):
+            return
+        try:
+            if area in (Qt.DockWidgetArea.LeftDockWidgetArea, Qt.DockWidgetArea.RightDockWidgetArea):
+                self.controls_box_layout.setDirection(QBoxLayout.Direction.TopToBottom)
+            else:
+                self.controls_box_layout.setDirection(QBoxLayout.Direction.LeftToRight)
+        except Exception as exc:
+            logging.error("Failed to adapt controls orientation: %s", exc)
+
+    def _on_dock_changed(self, pid, area):
+        if getattr(self, "_closing", False):
+            return
+        try:
+            if pid == "controls" and area is not None:
+                self._adapt_controls_orientation(area)
+            if self._applying_layout:
+                return
+            # User dragged a panel manually -> switch active indicator to Custom (Saved)
+            self.settings["layout_preset"] = "Custom"
+            self._update_layout_menu_checks("Custom")
+            self._capture_layout_state()
+            save_settings(self.settings)
+        except Exception as exc:
+            logging.error("Dock change handler error: %s", exc)
+
+    def _sync_panel_check(self, pid, visible):
+        if getattr(self, "_closing", False):
+            return
+        act = self.panel_toggle_actions.get(pid)
+        if act is not None:
+            act.blockSignals(True)
+            act.setChecked(bool(visible))
+            act.blockSignals(False)
+
+    def _toggle_panel_visibility(self, pid, visible):
+        dock = self.docks.get(pid)
+        if dock is not None:
+            dock.setVisible(bool(visible))
+            self._capture_layout_state()
+            save_settings(self.settings)
+
+    def _toggle_search_bar(self, visible):
+        if hasattr(self, "queue_toolbar"):
+            self.queue_toolbar.setVisible(bool(visible))
+        vis = dict(self.settings.get("panel_visibility") or {})
+        vis["search_bar"] = bool(visible)
+        self.settings["panel_visibility"] = vis
+        save_settings(self.settings)
+
+    def _update_layout_menu_checks(self, active_name):
+        for name, act in self.layout_preset_actions.items():
+            act.blockSignals(True)
+            act.setChecked(name == active_name)
+            act.blockSignals(False)
+        self.custom_layout_action.blockSignals(True)
+        self.custom_layout_action.setChecked(active_name == "Custom")
+        self.custom_layout_action.blockSignals(False)
+
+    def _capture_layout_state(self):
+        try:
+            state_b64 = self.saveState().toBase64().data().decode("ascii")
+            self.settings["qt_window_state"] = state_b64
+        except Exception:
+            pass
+        try:
+            vis = {pid: dock.isVisible() for pid, dock in self.docks.items()}
+            vis["search_bar"] = self.queue_toolbar.isVisible() if hasattr(self, "queue_toolbar") else True
+            self.settings["panel_visibility"] = vis
+        except Exception:
+            pass
+
+    def _apply_preset_sizes(self, spec):
+        if getattr(self, "_closing", False):
+            return
+        try:
+            sizes = spec.get("sizes", {})
+            if "left_width" in sizes:
+                left_docks = [self.docks[p] for p, a in spec["areas"].items() if a == "left"]
+                if left_docks:
+                    self.resizeDocks(left_docks, [int(sizes["left_width"])] * len(left_docks), Qt.Orientation.Horizontal)
+            if "right_width" in sizes:
+                right_docks = [self.docks[p] for p, a in spec["areas"].items() if a == "right"]
+                if right_docks:
+                    self.resizeDocks(right_docks, [int(sizes["right_width"])] * len(right_docks), Qt.Orientation.Horizontal)
+            if "telemetry_height" in sizes:
+                self.resizeDocks([self.docks["telemetry"]], [int(sizes["telemetry_height"])], Qt.Orientation.Vertical)
+            if "top_height" in sizes:
+                top_docks = [self.docks[p] for p, a in spec["areas"].items() if a == "top"]
+                if top_docks:
+                    self.resizeDocks(top_docks, [int(sizes["top_height"])] * len(top_docks), Qt.Orientation.Vertical)
+        except Exception as exc:
+            logging.error("Deferred resizeDocks error: %s", exc)
+
+    def apply_layout_preset(self, preset_name, save=True):
+        resolved_name, spec = layout_manager.resolve_preset(preset_name)
+        self._applying_layout = True
+        try:
+            for pid, dock in self.docks.items():
+                if dock.isFloating():
+                    dock.setFloating(False)
+                area = self._qt_area(spec["areas"][pid])
+                self.addDockWidget(area, dock)
+                dock.setVisible(bool(spec["visible"].get(pid, True)))
+
+            for first, second, orient in spec.get("splits", []):
+                qt_orient = Qt.Orientation.Vertical if orient == "vertical" else Qt.Orientation.Horizontal
+                self.splitDockWidget(self.docks[first], self.docks[second], qt_orient)
+
+            for first, second in spec.get("tabify", []):
+                self.tabifyDockWidget(self.docks[first], self.docks[second])
+                self.docks[first].raise_()
+
+            self._adapt_controls_orientation(self._qt_area(spec["areas"]["controls"]))
+
+            show_search = bool(spec["visible"].get("search_bar", True))
+            self.queue_toolbar.setVisible(show_search)
+            self.search_bar_toggle_action.blockSignals(True)
+            self.search_bar_toggle_action.setChecked(show_search)
+            self.search_bar_toggle_action.blockSignals(False)
+
+            self._apply_dock_chrome(self._customize_mode)
+            self._update_layout_menu_checks(resolved_name)
+
+            # Defer resizeDocks until Qt finishes the layout pass (prevents startup/pre-show crashes)
+            QTimer.singleShot(0, lambda s=spec: self._apply_preset_sizes(s))
+        except Exception as exc:
+            logging.error("apply_layout_preset(%s) error: %s", preset_name, exc, exc_info=True)
+        finally:
+            self._applying_layout = False
+
+        if save:
+            self.settings["layout_preset"] = resolved_name
+            self._capture_layout_state()
+            save_settings(self.settings)
+
+    def _maybe_show_first_launch_setup(self):
+        if self.settings.get("first_launch_setup_done", False) or getattr(self, "_closing", False):
+            return
+        self.open_appearance_setup_dialog(is_first_launch=True)
+
+    def open_appearance_setup_dialog(self, is_first_launch=False):
+        dlg = AppearanceSetupDialog(self, is_first_launch=is_first_launch, parent=self)
+        accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        if accepted:
+            self.switch_theme(dlg.selected_theme)
+            self.apply_layout_preset(dlg.selected_layout, save=True)
+            self.set_separate_completed_downloads(dlg.selected_separate_completed, save=True)
+        if is_first_launch or accepted:
+            self.settings["first_launch_setup_done"] = True
+            save_settings(self.settings)
+
+    def reset_current_layout(self):
+        current = self.settings.get("layout_preset", layout_manager.DEFAULT_PRESET)
+        target = current if current in layout_manager.LAYOUT_PRESETS else layout_manager.DEFAULT_PRESET
+        self.apply_layout_preset(target, save=True)
+
+    def _restore_initial_layout(self):
+        saved_preset = self.settings.get("layout_preset", layout_manager.DEFAULT_PRESET)
+        saved_state = self.settings.get("qt_window_state", "")
+
+        # Always initialize with a valid preset first so docks exist in clean areas
+        base_preset = saved_preset if saved_preset in layout_manager.LAYOUT_PRESETS else layout_manager.DEFAULT_PRESET
+        self.apply_layout_preset(base_preset, save=False)
+
+        if saved_preset == "Custom" and isinstance(saved_state, str) and saved_state:
+            self._applying_layout = True
+            try:
+                raw = QByteArray.fromBase64(saved_state.encode("ascii"))
+                if self.restoreState(raw):
+                    self._update_layout_menu_checks("Custom")
+                    ctrl_area = self.dockWidgetArea(self.docks["controls"])
+                    self._adapt_controls_orientation(ctrl_area)
+            except Exception as exc:
+                logging.error("restoreState failed, using preset fallback: %s", exc)
+            finally:
+                self._applying_layout = False
+
+        vis = self.settings.get("panel_visibility") or {}
+        if isinstance(vis, dict) and "search_bar" in vis:
+            self.queue_toolbar.setVisible(bool(vis["search_bar"]))
+            self.search_bar_toggle_action.blockSignals(True)
+            self.search_bar_toggle_action.setChecked(bool(vis["search_bar"]))
+            self.search_bar_toggle_action.blockSignals(False)
+
+    def _set_queue_filter_category(self, category):
+        self._queue_filter_category = category
+        self._apply_queue_filter()
+
+    def _is_separator_item(self, item):
+        if item is None:
+            return False
+        try:
+            return item.data(0, Qt.ItemDataRole.UserRole + 10) == "completed_separator"
+        except Exception:
+            return False
+
+    def _is_batch_completed(self, batch_item):
+        child_count = batch_item.childCount()
+        if child_count == 0:
+            return batch_item.text(2) in layout_manager.COMPLETED_STATUSES
+        for j in range(child_count):
+            st = batch_item.child(j).text(2)
+            if st not in layout_manager.COMPLETED_STATUSES:
+                return False
+        return True
+
+    def set_separate_completed_downloads(self, enabled, save=True):
+        enabled = bool(enabled)
+        self.settings["separate_completed_downloads"] = enabled
+        if hasattr(self, "separate_completed_action"):
+            self.separate_completed_action.blockSignals(True)
+            self.separate_completed_action.setChecked(enabled)
+            self.separate_completed_action.blockSignals(False)
+        self._last_completed_layout_sig = None
+        self._reorganize_completed_section(force=True)
+        if save:
+            save_settings(self.settings)
+
+    def _style_separator_item(self, sep_item, completed_count):
+        spec = get_active_theme()
+        colors = spec.get("colors", {})
+        accent = _qcolor(colors.get("accent", "#58a6ff"))
+        surface = _qcolor(colors.get("surface_solid", "#161b22"), alpha_override=160)
+        sep_item.setText(0, f"───  COMPLETED ({completed_count})  ───")
+        sep_item.setText(2, "Completed")
+        sep_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        sep_item.setFirstColumnSpanned(True)
+        sep_item.setData(0, Qt.ItemDataRole.UserRole + 10, "completed_separator")
+        font = QFont()
+        font.setBold(True)
+        font.setPointSize(9)
+        sep_item.setFont(0, font)
+        sep_item.setForeground(0, QBrush(accent))
+        sep_item.setBackground(0, QBrush(surface))
+
+    def _reorganize_completed_section(self, force=False):
+        if not hasattr(self, "tree") or getattr(self, "_closing", False):
+            return
+        separate = bool(self.settings.get("separate_completed_downloads", True))
+
+        active_items = []
+        completed_items = []
+        existing_sep = None
+
+        for i in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(i)
+            if self._is_separator_item(item):
+                existing_sep = item
+                continue
+            if self._is_batch_completed(item):
+                completed_items.append(item)
+            else:
+                active_items.append(item)
+
+        sig = (
+            separate,
+            tuple(id(x) for x in active_items),
+            tuple(id(x) for x in completed_items),
+            existing_sep is not None,
+        )
+        if not force and sig == self._last_completed_layout_sig:
+            if existing_sep is not None:
+                self._style_separator_item(existing_sep, len(completed_items))
+            return
+
+        self.tree.blockSignals(True)
+        try:
+            # Remove existing separator if present
+            if existing_sep is not None:
+                idx = self.tree.indexOfTopLevelItem(existing_sep)
+                if idx >= 0:
+                    self.tree.takeTopLevelItem(idx)
+                self._completed_separator_item = None
+
+            if separate and completed_items:
+                # Reorder only top-level items: active first, then divider, then completed
+                desired_order = list(active_items) + list(completed_items)
+                current_real = [
+                    self.tree.topLevelItem(i)
+                    for i in range(self.tree.topLevelItemCount())
+                    if not self._is_separator_item(self.tree.topLevelItem(i))
+                ]
+                if current_real != desired_order:
+                    expanded_state = {id(it): it.isExpanded() for it in desired_order}
+                    # Take all real items out without deleting them
+                    while self.tree.topLevelItemCount() > 0:
+                        self.tree.takeTopLevelItem(0)
+                    for it in active_items:
+                        self.tree.addTopLevelItem(it)
+                        it.setExpanded(expanded_state.get(id(it), True))
+                    sep = QTreeWidgetItem()
+                    self._style_separator_item(sep, len(completed_items))
+                    self.tree.addTopLevelItem(sep)
+                    self._completed_separator_item = sep
+                    for it in completed_items:
+                        self.tree.addTopLevelItem(it)
+                        it.setExpanded(False)
+                else:
+                    sep = QTreeWidgetItem()
+                    self._style_separator_item(sep, len(completed_items))
+                    self.tree.insertTopLevelItem(len(active_items), sep)
+                    self._completed_separator_item = sep
+                    for it in completed_items:
+                        if force:
+                            it.setExpanded(False)
+            self._last_completed_layout_sig = (
+                separate,
+                tuple(id(x) for x in active_items),
+                tuple(id(x) for x in completed_items),
+                self._completed_separator_item is not None,
+            )
+        finally:
+            self.tree.blockSignals(False)
+        self._apply_queue_filter()
+
+    def toggle_autostart_selected(self):
+        tasks = self.get_selected_tasks()
+        if not tasks:
+            return
+        all_enabled = all(getattr(t, "auto_start", False) for t in tasks)
+        new_val = not all_enabled
+        for t in tasks:
+            t.auto_start = new_val
+        self.trigger_history_save()
+
+    def _run_boot_auto_start(self):
+        if getattr(self, "_closing", False):
+            return
+        global_on = bool(self.settings.get("auto_start_on_boot", False))
+        to_start = layout_manager.select_boot_autostart_tasks(self.tasks, global_autostart=global_on)
+        if not to_start:
+            return
+        # Move ordered folders' tasks to the front of self.tasks so download_manager
+        # launches them strictly in smallest-folder-to-largest-folder order.
+        start_ids = {id(t) for t in to_start}
+        remaining = [t for t in self.tasks if id(t) not in start_ids]
+        self.tasks = list(to_start) + remaining
+        for t in to_start:
+            t.pause_flag = False
+            t.cancel_flag = False
+            t.status = "Pending"
+        self.trigger_history_save()
+
+    def _apply_queue_filter(self, _text=None):
+        query = self.queue_search_input.text() if hasattr(self, "queue_search_input") else ""
+        cat = getattr(self, "_queue_filter_category", "All")
+        sep_item = None
+        any_completed_visible = False
+        for i in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(i)
+            if self._is_separator_item(top):
+                sep_item = top
+                continue
+            child_count = top.childCount()
+            if child_count == 0:
+                visible = layout_manager.matches_queue_filter(top.text(0), top.text(2), query, cat)
+                top.setHidden(not visible)
+                if visible and self._is_batch_completed(top):
+                    any_completed_visible = True
+            else:
+                any_visible = False
+                for j in range(child_count):
+                    child = top.child(j)
+                    vis = layout_manager.matches_queue_filter(child.text(0), child.text(2), query, cat)
+                    child.setHidden(not vis)
+                    if vis:
+                        any_visible = True
+                top.setHidden(not any_visible)
+                if any_visible and self._is_batch_completed(top):
+                    any_completed_visible = True
+        if sep_item is not None:
+            sep_item.setHidden(not any_completed_visible)
 
     def show_tree_context_menu(self, position):
         item = self.tree.itemAt(position)
+        if self._is_separator_item(item):
+            return
         if item and not any(t.tree_item and t.tree_item.checkState(1) == Qt.CheckState.Checked for t in self.tasks):
             if not item.isSelected():
                 self.tree.clearSelection()
@@ -1499,22 +2793,37 @@ class MainWindow(QMainWindow):
         menu.addAction("[F] Force Redownload", self.force_redownload_selected)
         menu.addAction("Copy Error Details", self.copy_selected_error_log)
         menu.addSeparator()
+        selected_for_menu = self.get_selected_tasks()
+        if selected_for_menu:
+            autostart_act = QAction("Auto-Start on Launch", self)
+            autostart_act.setCheckable(True)
+            autostart_act.setChecked(all(getattr(t, "auto_start", False) for t in selected_for_menu))
+            autostart_act.triggered.connect(self.toggle_autostart_selected)
+            menu.addAction(autostart_act)
         menu.addAction("Schedule download at specific interval", self.schedule_selected_downloads)
         menu.addSeparator()
         menu.addAction("Delete", self.delete_selected)
         menu.exec(self.tree.viewport().mapToGlobal(position))
 
     def get_or_create_batch_item(self, folder_name):
+        sep_idx = None
         for i in range(self.tree.topLevelItemCount()):
             item = self.tree.topLevelItem(i)
+            if self._is_separator_item(item):
+                sep_idx = i
+                continue
             if item.text(0) == folder_name:
                 return item
 
-        batch_item = QTreeWidgetItem(self.tree)
+        batch_item = QTreeWidgetItem()
         batch_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
         batch_item.setText(0, folder_name)
         batch_item.setCheckState(1, Qt.CheckState.Unchecked)
         batch_item.setExpanded(True)
+        if sep_idx is not None:
+            self.tree.insertTopLevelItem(sep_idx, batch_item)
+        else:
+            self.tree.addTopLevelItem(batch_item)
         return batch_item
 
     def open_selected_folder(self):
@@ -1624,11 +2933,14 @@ class MainWindow(QMainWindow):
         # Collapse batches that are already completed on app startup
         for i in range(self.tree.topLevelItemCount()):
             batch_item = self.tree.topLevelItem(i)
+            if self._is_separator_item(batch_item):
+                continue
             folder_tasks = [t for t in self.tasks if t.folder_name == batch_item.text(0)]
             if folder_tasks and all(t.status in ("Completed", "Extracted", "Extract Cancelled") for t in folder_tasks):
                 batch_item.setExpanded(False)
             else:
                 batch_item.setExpanded(True)
+        self._reorganize_completed_section(force=True)
 
     def import_links_from_file(self):
         file_path, _ = QFileDialog.getOpenFileName(self, "Import Links", "", "Text Files (*.txt);;All Files (*)")
@@ -1650,12 +2962,9 @@ class MainWindow(QMainWindow):
     def open_contact_link(self):
         QDesktopServices.openUrl(QUrl("https://github.com/billysams21/SilverSpoon/issues"))
         
-    def open_donate_link(self):
-        QDesktopServices.openUrl(QUrl("https://ko-fi.com/billysm23"))
-
     def show_contributing_dialog(self):
         QMessageBox.information(self, "Contributing Guide",
-            "<h3>Contributing to SilverSpoon</h3>"
+            "<h3>Contributing to BrassFork</h3>"
             "<p>We welcome contributions! Please see the <b>CONTRIBUTING.md</b> file in the repository for full details.</p>"
             "<p><b>Quick Rules:</b></p>"
             "<ul>"
@@ -1666,34 +2975,25 @@ class MainWindow(QMainWindow):
         )
 
     def show_about_dialog(self):
-        QMessageBox.about(self, "About SilverSpoon",
-            f"<h3>SilverSpoon {CURRENT_VERSION}</h3>"
-            "<p>A simple, fast bulk downloader for FuckingFast and DataNodes links developed by billysams21.</p>"
-            "<p>Select your links, paste them in, and hit Add!</p>"
-            "<p>Licensed under the GNU GPLv3.</p>"
+        QMessageBox.about(self, "About BrassFork",
+            f"<h3>BrassFork {CURRENT_VERSION}</h3>"
+            "<p>A modern, customizable bulk downloader for FuckingFast, DataNodes, FileKeeper, BZZHR, and direct links.</p>"
+            f"<p><b>Credits:</b> Forked from the <a href='https://github.com/billysams21/SilverSpoon'>SilverSpoon</a> project "
+            f"({UPSTREAM_SILVERSPOON_VERSION}), originally created and developed by <b>billysams21</b>.</p>"
+            "<p>Licensed under the <b>GNU General Public License v3.0 (GNU GPLv3)</b>, retaining the original SilverSpoon license.</p>"
             "<hr>"
-            "<h4>Changelog (v1.6.0 - Short):</h4>"
+            "<h4>What's New in BrassFork v1.0.0:</h4>"
             "<ul>"
-            "<li><b>New:</b> Multi-connection downloads for direct links (Settings → Connections per Download).</li>"
-            "<li><b>New:</b> FileKeeper (<code>filekeeper.net</code>) and BZZHR (<code>bzzhr.to</code>) links are supported.</li>"
-            "<li><b>New:</b> Extraction progress bar, cancellable extraction, and a confirmation before re-extracting.</li>"
-            "<li><b>New:</b> Auto-extract skips archives that are already extracted.</li>"
-            "<li><b>New:</b> Any direct download link can be queued, not just FuckingFast/DataNodes.</li>"
-            "<li><b>New:</b> Updates download through the normal queue; install now or on next open.</li>"
-            "<li><b>New:</b> Only one copy of SilverSpoon runs at a time.</li>"
-            "<li><b>Fix:</b> DataNodes links work again with DataNodes' new two-step download page.</li>"
-            "<li><b>Fix:</b> A failed resolution no longer keeps re-spawning the browser.</li>"
+            "<li><b>Custom Theme Engine:</b> Drop-in JSON/QSS themes with wallpaper scrims, plus bundled <b>Sanctuary Nocturne</b> and <b>Vespers Twilight</b> themes (View → Theme).</li>"
+            "<li><b>Modular Layouts &amp; Drag-and-Drop:</b> 4 presets (Modern Sidebar, Classic Bento, Command Center, Compact Focus), live queue search/filter pills, and freeform panel docking (Ctrl+Shift+L).</li>"
+            "<li><b>First-Launch Setup:</b> Visual Appearance &amp; Layout Setup screen on first launch and anytime via View → Appearance &amp; Layout Setup.</li>"
+            "<li><b>Separate Completed Downloads:</b> Toggleable Completed divider across all layouts to keep the active queue clutter-free.</li>"
+            "<li><b>Background Tray Mode:</b> Optional Close to System Tray setting that keeps downloads running in the background while leaving Minimize normal.</li>"
+            "<li><b>Boot Auto-Start:</b> Right-click Auto-Start on Launch per download/folder, plus a Settings toggle to auto-start queued folders from smallest to largest.</li>"
+            "<li><b>Turnstile Solver Hardening:</b> Eliminates Chromium crash-restore popups, hides off-screen solver windows from the taskbar, kills orphaned browser trees, and auto-closes after idle.</li>"
             "</ul>"
             "<hr>"
-            "<h4>Changelog (v1.5.1 - Short):</h4>"
-            "<ul>"
-            "<li><b>New:</b> Added support for DataNodes (<code>datanodes.to</code>) links with auto Turnstile & countdown bypass.</li>"
-            "<li><b>New:</b> Smart URL and filename unquoting for clean batch folders and task names.</li>"
-            "<li><b>Fix:</b> Optimized executable build footprint, saving ~187 MB uncompressed.</li>"
-            "<li><b>Fix:</b> Build script safety to prevent binary lock errors during packaging.</li>"
-            "</ul>"
-            "<hr>"
-            "<p><i>See CHANGELOG.md for full details.</i></p>"
+            "<p><i>See CHANGELOG.md for the full BrassFork &amp; upstream SilverSpoon history.</i></p>"
         )
 
     def show_warning_dialog(self):
@@ -1711,7 +3011,7 @@ class MainWindow(QMainWindow):
         self.manual_checker = UpdateCheckerThread(CURRENT_VERSION, GITHUB_REPO, get_settings_path(), force=True)
         self.manual_checker.update_available.connect(self.prompt_update)
         self.manual_checker.check_finished.connect(self.update_last_check_time)
-        self.manual_checker.no_update_found.connect(lambda: QMessageBox.information(self, "Up to date", "You are already using the latest version of SilverSpoon!"))
+        self.manual_checker.no_update_found.connect(lambda: QMessageBox.information(self, "Up to date", "You are already using the latest version of BrassFork!"))
         self.manual_checker.error_checking.connect(lambda err: QMessageBox.warning(self, "Update Check Failed", f"Could not check for updates:\n{err}"))
         self.manual_checker.start()
         
@@ -1731,8 +3031,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self, "Update Available (Admin Required)",
                 f"Version {version} is available!\n\n"
-                f"However, SilverSpoon is located in a protected folder:\n{current_exe_dir}\n\n"
-                "Please run SilverSpoon as Administrator to update automatically, or move it to a normal folder like Downloads or Desktop."
+                f"However, BrassFork is located in a protected folder:\n{current_exe_dir}\n\n"
+                "Please run BrassFork as Administrator to update automatically, or move it to a normal folder like Downloads or Desktop."
             )
             return
         except Exception:
@@ -1789,7 +3089,7 @@ class MainWindow(QMainWindow):
         self.settings.pop("pending_update", None)
         save_settings(self.settings)
         if zip_path and os.path.exists(zip_path):
-            extract_dir = os.path.join(tempfile.gettempdir(), f"silverspoon_extract_{int(time.time())}")
+            extract_dir = os.path.join(tempfile.gettempdir(), f"brassfork_extract_{int(time.time())}")
             
             try:
                 with zipfile.ZipFile(zip_path, 'r') as zip_ref:
@@ -1797,12 +3097,12 @@ class MainWindow(QMainWindow):
                     
                 new_app_dir = None
                 for root, _, files in os.walk(extract_dir):
-                    if any(file.lower() == "silverspoon.exe" for file in files):
+                    if any(file.lower() in ("brassfork.exe", "silverspoon.exe") for file in files):
                         new_app_dir = root
                         break
 
                 if not new_app_dir:
-                    raise Exception("Could not find SilverSpoon.exe inside the downloaded zip.")
+                    raise Exception("Could not find BrassFork.exe inside the downloaded zip.")
 
                 internal_dir = os.path.join(new_app_dir, "_internal")
                 has_curl_metadata = os.path.isdir(internal_dir) and any(
@@ -1814,19 +3114,19 @@ class MainWindow(QMainWindow):
                 if not has_curl_metadata:
                     raise Exception(
                         "The downloaded release is incomplete: curl_cffi metadata is missing. "
-                        "Please download the complete SilverSpoon folder ZIP."
+                        "Please download the complete BrassFork folder ZIP."
                     )
                     
                 current_exe = sys.executable
                 current_exe_name = os.path.basename(current_exe)
                 current_app_dir = os.path.dirname(current_exe)
                 
-                if not current_exe_name.lower().startswith("silverspoon"):
+                if not current_exe_name.lower().startswith(("brassfork", "silverspoon")):
                     msg_box = QMessageBox(self)
                     msg_box.setWindowTitle("Update Downloaded (Manual Action Required)")
                     msg_box.setText(
                         f"The update has been downloaded and extracted to:\n{extract_dir}\n\n"
-                        "Because you are running SilverSpoon from a differently named executable or script, "
+                        "Because you are running BrassFork from a differently named executable or script, "
                         "the automatic replacement was aborted to keep you safe."
                     )
                     
@@ -1845,12 +3145,12 @@ class MainWindow(QMainWindow):
                 save_history(self.tasks)
                 save_settings(self.settings)
 
-                bat_path = os.path.join(tempfile.gettempdir(), f"silverspoon_update_{int(time.time())}.bat")
+                bat_path = os.path.join(tempfile.gettempdir(), f"brassfork_update_{int(time.time())}.bat")
                 backup_app_dir = current_app_dir + ".previous"
-                success_marker = os.path.join(tempfile.gettempdir(), f"silverspoon_update_success_{int(time.time())}.marker")
+                success_marker = os.path.join(tempfile.gettempdir(), f"brassfork_update_success_{int(time.time())}.marker")
                 with open(bat_path, 'w') as bat:
                     bat.write('@echo off\n')
-                    bat.write('echo Updating SilverSpoon...\n')
+                    bat.write('echo Updating BrassFork...\n')
                     bat.write('set PYINSTALLER_RESET_ENVIRONMENT=1\n')
                     bat.write('set _MEIPASS=\n')
                     bat.write('set _MEIPASS2=\n')
@@ -1907,7 +3207,7 @@ class MainWindow(QMainWindow):
         # Download to the visible Save-To directory, like every other download,
         # so the user can find it (and it persists for an install-on-next-open).
         base_dir = os.path.abspath(self.dir_input.text())
-        task = DownloadTask(download_url, base_dir, f"SilverSpoon Update {version}")
+        task = DownloadTask(download_url, base_dir, f"BrassFork Update {version}")
         task.is_update = True
         task.update_version = version
         task.is_selected = True
@@ -1935,13 +3235,13 @@ class MainWindow(QMainWindow):
                 return
         QMessageBox.information(
             self, "No Update Selected",
-            "Select a completed SilverSpoon update download first.")
+            "Select a completed BrassFork update download first.")
 
     def _prompt_install(self, task):
         box = QMessageBox(self)
         box.setWindowTitle("Update Downloaded")
         box.setText(
-            f"SilverSpoon {task.update_version} has finished downloading.\n\n"
+            f"BrassFork {task.update_version} has finished downloading.\n\n"
             "Install it now (the app will restart), or on the next launch?")
         now_btn = box.addButton("Install now", QMessageBox.ButtonRole.AcceptRole)
         later_btn = box.addButton("Install on next open", QMessageBox.ButtonRole.ActionRole)
@@ -1957,7 +3257,7 @@ class MainWindow(QMainWindow):
             save_settings(self.settings)
             QMessageBox.information(
                 self, "Update Scheduled",
-                f"SilverSpoon {task.update_version} will be installed the next "
+                f"BrassFork {task.update_version} will be installed the next "
                 "time you open the app.")
 
     def _check_pending_update(self):
@@ -1972,7 +3272,7 @@ class MainWindow(QMainWindow):
             return
         reply = QMessageBox.question(
             self, "Install Update",
-            f"SilverSpoon {version} was downloaded earlier and is ready to "
+            f"BrassFork {version} was downloaded earlier and is ready to "
             "install.\n\nInstall it now? The app will restart.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if reply == QMessageBox.StandardButton.Yes:
@@ -1994,6 +3294,7 @@ class MainWindow(QMainWindow):
             default_dir = self.settings.get("default_save_dir", os.path.join(os.path.expanduser("~"), "Downloads"))
             self.dir_input.setText(default_dir)
             self.extract_checkbox.setChecked(self.settings.get("extract_after_download", False))
+            self._sync_tray_behavior()
 
     # ------------------------------------------------------------------
     # Download scheduling
@@ -2270,6 +3571,8 @@ class MainWindow(QMainWindow):
 
         for i in range(self.tree.topLevelItemCount()):
             batch_item = self.tree.topLevelItem(i)
+            if self._is_separator_item(batch_item):
+                continue
             if batch_item.checkState(1) != Qt.CheckState.Checked:
                 all_checked = False
             for j in range(batch_item.childCount()):
@@ -2285,6 +3588,8 @@ class MainWindow(QMainWindow):
 
         for i in range(self.tree.topLevelItemCount()):
             batch_item = self.tree.topLevelItem(i)
+            if self._is_separator_item(batch_item):
+                continue
             batch_item.setCheckState(1, state)
             for j in range(batch_item.childCount()):
                 child_item = batch_item.child(j)
@@ -2294,6 +3599,8 @@ class MainWindow(QMainWindow):
             task.is_selected = self.is_all_selected
 
     def handle_item_clicked(self, item, col):
+        if self._is_separator_item(item):
+            return
         if col == 1:
             state = item.checkState(1)
 
@@ -2312,6 +3619,8 @@ class MainWindow(QMainWindow):
     def handle_item_selection_changed(self):
         for i in range(self.tree.topLevelItemCount()):
             top_item = self.tree.topLevelItem(i)
+            if self._is_separator_item(top_item):
+                continue
             if top_item.isSelected():
                 top_item.setCheckState(1, Qt.CheckState.Checked)
             else:
@@ -2607,6 +3916,13 @@ class MainWindow(QMainWindow):
         self.stat_done_val.setText(str(done_count))
 
         self.global_speed_label.setText(f"{global_speed:.2f} MB/s")
+        if getattr(self, '_tray_icon', None) is not None and self._tray_icon.isVisible():
+            if active_count > 0:
+                self._tray_icon.setToolTip(f"BrassFork — {active_count} active · {global_speed:.2f} MB/s")
+            elif queued_count > 0:
+                self._tray_icon.setToolTip(f"BrassFork — {queued_count} queued")
+            else:
+                self._tray_icon.setToolTip("BrassFork — Running in background")
         if hasattr(self, 'speed_graph'):
             has_active_dl = any(t.status == "Downloading" for t in self.tasks) or global_speed > 0
             if has_active_dl:
@@ -2615,6 +3931,8 @@ class MainWindow(QMainWindow):
         # Update top-level batch folders
         for i in range(self.tree.topLevelItemCount()):
             batch_item = self.tree.topLevelItem(i)
+            if self._is_separator_item(batch_item):
+                continue
             total_dl = 0
             total_size = 0
             total_speed = 0.0
@@ -2713,6 +4031,7 @@ class MainWindow(QMainWindow):
             batch_item.setData(0, Qt.ItemDataRole.UserRole, prog)
             batch_item.setData(1, Qt.ItemDataRole.UserRole, batch_status)
 
+        self._reorganize_completed_section(force=False)
         self._check_update_task_done()
 
     def download_manager(self):
@@ -3047,7 +4366,7 @@ class MainWindow(QMainWindow):
             return
 
         url = url or task.link
-        headers = {"User-Agent": f"SilverSpoon/{CURRENT_VERSION}"}
+        headers = {"User-Agent": f"BrassFork/{CURRENT_VERSION}"}
         self._adopt_server_filename(task, url, headers)
         if self._download_segmented(task, url, headers):
             return
@@ -3490,8 +4809,8 @@ if __name__ == "__main__":
             if not _background_launch:
                 from PyQt6.QtWidgets import QMessageBox
                 msg = QMessageBox()
-                msg.setWindowTitle("SilverSpoon")
-                msg.setText("SilverSpoon is already running.\nPlease use the existing instance.")
+                msg.setWindowTitle("BrassFork")
+                msg.setText("BrassFork is already running.\nPlease use the existing instance.")
                 msg.setIcon(QMessageBox.Icon.Warning)
                 msg.exec()
             sys.exit(1)
@@ -3509,7 +4828,7 @@ if __name__ == "__main__":
         base_dir = os.path.dirname(os.path.abspath(__file__))
         
     # Show splash screen
-    splash_pixmap = QPixmap(os.path.join(base_dir, "SilverSpoon.png"))
+    splash_pixmap = QPixmap(os.path.join(base_dir, "BrassFork.png"))
     
     # If the image is extremely large, scale it down for the splash screen
     if not splash_pixmap.isNull():
@@ -3523,12 +4842,17 @@ if __name__ == "__main__":
     app.processEvents()
     
     # Setup window and load things while splash is visible
-    window = MainWindow()
+    try:
+        window = MainWindow()
+    except Exception:
+        splash.close()
+        _log_unhandled_exception(*sys.exc_info(), context="Startup crash", show_dialog=True)
+        sys.exit(1)
     update_success_marker = os.environ.get("SILVERSPOON_UPDATE_SUCCESS_MARKER")
     if update_success_marker:
         try:
             with open(update_success_marker, "w", encoding="utf-8") as marker:
-                marker.write("SilverSpoon started successfully.\n")
+                marker.write("BrassFork started successfully.\n")
         except OSError:
             pass
     

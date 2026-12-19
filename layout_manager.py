@@ -1,0 +1,246 @@
+"""Modular layout presets and dock persistence helpers for BrassFork.
+
+Kept Qt-free (pure Python) so layout definitions, preset validation, and state
+serialization are unit-testable headlessly.
+"""
+
+from __future__ import annotations
+
+from typing import Dict, List, Tuple
+
+PANEL_IDS: Tuple[str, ...] = ("ingest", "telemetry", "controls")
+
+PANEL_META: Dict[str, Dict[str, str]] = {
+    "ingest": {
+        "title": "Ingest & Links",
+        "handle": "⋮⋮  DOWNLOAD QUEUE INGEST",
+        "object_name": "dockIngest",
+    },
+    "telemetry": {
+        "title": "Live Telemetry",
+        "handle": "⋮⋮  LIVE TELEMETRY",
+        "object_name": "dockTelemetry",
+    },
+    "controls": {
+        "title": "Action Controls",
+        "handle": "⋮⋮  ACTION CONTROLS",
+        "object_name": "dockControls",
+    },
+}
+
+DEFAULT_PRESET = "Modern Sidebar"
+
+# Each preset declares dock areas ("left", "right", "top", "bottom"),
+# optional vertical/horizontal split pairs, optional tabification pairs,
+# and initial panel visibility.
+LAYOUT_PRESETS: Dict[str, Dict] = {
+    "Modern Sidebar": {
+        "description": "Sleek left sidebar with Ingest & Live Telemetry, full-height Queue hero, and bottom Action Dock.",
+        "areas": {
+            "ingest": "left",
+            "telemetry": "left",
+            "controls": "bottom",
+        },
+        "splits": [
+            ("ingest", "telemetry", "vertical"),
+        ],
+        "tabify": [],
+        "sizes": {
+            "left_width": 340,
+            "telemetry_height": 175,
+        },
+        "visible": {
+            "ingest": True,
+            "telemetry": True,
+            "controls": True,
+            "search_bar": True,
+        },
+    },
+    "Classic Bento": {
+        "description": "Original horizontal top Bento header (Ingest left, Telemetry right) over the Queue and bottom Controls.",
+        "areas": {
+            "ingest": "top",
+            "telemetry": "top",
+            "controls": "bottom",
+        },
+        "splits": [
+            ("ingest", "telemetry", "horizontal"),
+        ],
+        "tabify": [],
+        "sizes": {
+            "top_height": 175,
+            "ingest_ratio": 0.65,
+        },
+        "visible": {
+            "ingest": True,
+            "telemetry": True,
+            "controls": True,
+            "search_bar": True,
+        },
+    },
+    "Command Center": {
+        "description": "Widescreen 3-column workstation: Ingest on the left, Queue center, Live Telemetry on the right.",
+        "areas": {
+            "ingest": "left",
+            "telemetry": "right",
+            "controls": "bottom",
+        },
+        "splits": [],
+        "tabify": [],
+        "sizes": {
+            "left_width": 320,
+            "right_width": 270,
+        },
+        "visible": {
+            "ingest": True,
+            "telemetry": True,
+            "controls": True,
+            "search_bar": True,
+        },
+    },
+    "Compact Focus": {
+        "description": "Queue-first minimal layout: Ingest and Telemetry stacked into a single compact tabbed side panel.",
+        "areas": {
+            "ingest": "right",
+            "telemetry": "right",
+            "controls": "bottom",
+        },
+        "splits": [],
+        "tabify": [
+            ("ingest", "telemetry"),
+        ],
+        "sizes": {
+            "right_width": 310,
+        },
+        "visible": {
+            "ingest": True,
+            "telemetry": True,
+            "controls": True,
+            "search_bar": True,
+        },
+    },
+}
+
+
+def list_preset_names() -> List[str]:
+    """Return ordered list of built-in layout preset names."""
+    return list(LAYOUT_PRESETS.keys())
+
+
+def resolve_preset(name: str) -> Tuple[str, Dict]:
+    """Resolve a layout preset name, falling back cleanly to DEFAULT_PRESET."""
+    if name in LAYOUT_PRESETS:
+        return name, LAYOUT_PRESETS[name]
+    return DEFAULT_PRESET, LAYOUT_PRESETS[DEFAULT_PRESET]
+
+
+def matches_queue_filter(filename: str, status: str, query: str, category: str) -> bool:
+    """Pure filter predicate for the modern Queue Search & Status Pill bar."""
+    cat = (category or "All").strip().lower()
+    st = (status or "").strip()
+    if cat == "active":
+        if st not in (
+            "Downloading",
+            "Active",
+            "Starting...",
+            "Extracting...",
+            "Solving CAPTCHA...",
+            "Waiting for you to solve CAPTCHA",
+            "Queued",
+            "Pending",
+            "Paused",
+        ):
+            return False
+    elif cat == "done":
+        if st not in ("Completed", "Extracted"):
+            return False
+    elif cat == "errors":
+        if not ("Error" in st or st in ("Contains Errors", "CAPTCHA Timeout", "Cancelled", "Extract Cancelled")):
+            return False
+
+    q = (query or "").strip().lower()
+    if q:
+        haystack = f"{filename or ''} {st}".lower()
+        return q in haystack
+    return True
+
+
+COMPLETED_STATUSES = ("Completed", "Extracted", "Extract Cancelled")
+AUTOSTART_ELIGIBLE_STATUSES = ("Queued", "Paused", "Pending")
+
+
+def estimate_folder_total_bytes(folder_tasks) -> int:
+    """Estimate total size of a download folder (in bytes) for smallest-folder-first ordering.
+
+    Uses known task.total_bytes, estimating unknown .rar/.zip parts from the folder's
+    largest known part (matching BrassFork's batch size calculation).
+    """
+    largest_known = 0
+    for t in folder_tasks:
+        tb = getattr(t, "total_bytes", 0) or 0
+        if tb > largest_known:
+            largest_known = tb
+
+    total = 0
+    for t in folder_tasks:
+        tb = getattr(t, "total_bytes", 0) or 0
+        if tb > 0:
+            total += tb
+        else:
+            fname = (getattr(t, "filename", "") or "").lower()
+            if largest_known > 0 and (fname.endswith(".rar") or fname.endswith(".zip")):
+                total += largest_known
+    return total
+
+
+def select_boot_autostart_tasks(all_tasks, global_autostart: bool):
+    """Return ordered list of tasks to auto-start on boot.
+
+    - Includes unfinished tasks explicitly marked `task.auto_start == True`.
+    - If `global_autostart` is True, also includes all unfinished Queued/Paused/Pending tasks.
+    - Orders folders strictly from smallest total folder size to largest total folder size
+      (explicitly marked folders first, then remaining folders), while preserving the
+      natural file order inside each folder.
+    """
+    folders_all = {}
+    folder_order = []
+    for t in all_tasks:
+        fn = getattr(t, "folder_name", "") or ""
+        if fn not in folders_all:
+            folders_all[fn] = []
+            folder_order.append(fn)
+        folders_all[fn].append(t)
+
+    eligible_by_folder = {}
+    folder_has_explicit = {}
+    for fn in folder_order:
+        ftasks = folders_all[fn]
+        picked = []
+        explicit = False
+        for t in ftasks:
+            st = getattr(t, "status", "")
+            if st not in AUTOSTART_ELIGIBLE_STATUSES:
+                continue
+            is_exp = bool(getattr(t, "auto_start", False))
+            if is_exp:
+                explicit = True
+            if is_exp or global_autostart:
+                picked.append(t)
+        if picked:
+            eligible_by_folder[fn] = picked
+            folder_has_explicit[fn] = explicit
+
+    def _folder_sort_key(fn):
+        est = estimate_folder_total_bytes(folders_all[fn])
+        # Explicitly right-click marked folders first; then known-size folders smallest->largest;
+        # folders with completely unknown size last, ordered by fewest parts first.
+        explicit_rank = 0 if folder_has_explicit.get(fn) else 1
+        unknown_rank = 0 if est > 0 else 1
+        size_metric = est if est > 0 else len(folders_all[fn])
+        return (explicit_rank, unknown_rank, size_metric, folder_order.index(fn))
+
+    ordered_folders = sorted(eligible_by_folder.keys(), key=_folder_sort_key)
+    ordered_tasks = []
+    for fn in ordered_folders:
+        ordered_tasks.extend(eligible_by_folder[fn])
+    return ordered_tasks
