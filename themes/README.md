@@ -1,8 +1,8 @@
-# SilverSpoon Custom Themes
+# BrassFork Custom Themes
 
-SilverSpoon automatically loads custom themes from two locations:
+BrassFork automatically loads custom themes from two locations:
 
-1. `themes/` inside the SilverSpoon application folder (bundled themes)
+1. `themes/` inside the BrassFork application folder (bundled themes)
 2. `~/.silverspoon_themes/` in your home directory (personal themes; overrides bundled themes with the same name)
 
 You can switch themes from **View → Theme** or **File → Settings**, and use **View → Theme → Reload Themes** to preview edits live without restarting.
