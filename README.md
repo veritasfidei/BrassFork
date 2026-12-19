@@ -1,24 +1,24 @@
-&lt;div align=&quot;center&quot;&gt;
-  &lt;img src=&quot;BrassFork.png&quot; alt=&quot;BrassFork Logo&quot; width=&quot;110&quot; /&gt;
-  &lt;h1&gt;BrassFork&lt;/h1&gt;
-  &lt;p&gt;A desktop bulk downloader for FuckingFast, DataNodes, FileKeeper, BZZHR, and direct links.&lt;/p&gt;
-  &lt;p&gt;
-    &lt;a href=&quot;https://github.com/veritasfidei/BrassFork/releases&quot;&gt;
-      &lt;img src=&quot;https://img.shields.io/badge/release-v1.0.2.1-d4a24c?style=for-the-badge&quot; alt=&quot;Release v1.0.2.1&quot; /&gt;
-    &lt;/a&gt;
-    &lt;a href=&quot;LICENSE&quot;&gt;
-      &lt;img src=&quot;https://img.shields.io/badge/license-GPL--3.0-22c55e?style=for-the-badge&quot; alt=&quot;License GPL-3.0&quot; /&gt;
-    &lt;/a&gt;
-    &lt;img src=&quot;https://img.shields.io/badge/platform-Windows%20%7C%20Linux-1f6feb?style=for-the-badge&quot; alt=&quot;Platform Windows | Linux&quot; /&gt;
-    &lt;img src=&quot;https://img.shields.io/badge/built%20with-PyQt6-8b5cf6?style=for-the-badge&quot; alt=&quot;Built with PyQt6&quot; /&gt;
-  &lt;/p&gt;
-&lt;/div&gt;
+<div align="center">
+  <img src="BrassFork.png" alt="BrassFork Logo" width="110" />
+  <h1>BrassFork</h1>
+  <p>A desktop bulk downloader for FuckingFast, DataNodes, FileKeeper, BZZHR, and direct links.</p>
+  <p>
+    <a href="https://github.com/veritasfidei/BrassFork/releases">
+      <img src="https://img.shields.io/badge/release-v1.0.2.1-d4a24c?style=for-the-badge" alt="Release v1.0.2.1" />
+    </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/license-GPL--3.0-22c55e?style=for-the-badge" alt="License GPL-3.0" />
+    </a>
+    <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-1f6feb?style=for-the-badge" alt="Platform Windows | Linux" />
+    <img src="https://img.shields.io/badge/built%20with-PyQt6-8b5cf6?style=for-the-badge" alt="Built with PyQt6" />
+  </p>
+</div>
 
-&lt;br /&gt;
+<br />
 
-&lt;div align=&quot;center&quot;&gt;
-  &lt;img src=&quot;assets/screenshots/sanctuary_nocturne_modern_sidebar.jpg&quot; alt=&quot;BrassFork main window&quot; width=&quot;100%&quot; /&gt;
-&lt;/div&gt;
+<div align="center">
+  <img src="assets/screenshots/sanctuary_nocturne_modern_sidebar.jpg" alt="BrassFork main window" width="100%" />
+</div>
 
 ---
 
@@ -29,15 +29,15 @@
 - Includes four layout presets under **View → Layout**, plus drag-and-drop panel customization (`Ctrl+Shift+L`) so you can arrange or dock panels however you prefer.
 - First-launch setup screen (also available under **View → Appearance & Layout Setup...**) lets you preview themes and layouts live before applying them.
 
-&lt;div align=&quot;center&quot;&gt;
-  &lt;img src=&quot;assets/screenshots/appearance_layout_setup.png&quot; alt=&quot;Appearance and Layout Setup&quot; width=&quot;82%&quot; /&gt;
-&lt;/div&gt;
+<div align="center">
+  <img src="assets/screenshots/appearance_layout_setup.png" alt="Appearance and Layout Setup" width="82%" />
+</div>
 
-&lt;br /&gt;
+<br />
 
-&lt;div align=&quot;center&quot;&gt;
-  &lt;img src=&quot;assets/screenshots/vespers_twilight_command_center.jpg&quot; alt=&quot;BrassFork widescreen layout&quot; width=&quot;100%&quot; /&gt;
-&lt;/div&gt;
+<div align="center">
+  <img src="assets/screenshots/vespers_twilight_command_center.jpg" alt="BrassFork widescreen layout" width="100%" />
+</div>
 
 ### Queue Organization
 - Filter large queues with a live search bar and status filters (`All`, `Active`, `Done`, `Errors`).
@@ -66,7 +66,7 @@ Download **BrassFork-1.0.2.1-Setup.exe** from the [Releases](https://github.com/
 
 ### From Source
 ```bash
-git clone https://github.com/veritasfidei/BrassFork.git
+git clone [https://github.com/veritasfidei/BrassFork.git](https://github.com/veritasfidei/BrassFork.git)
 cd BrassFork
 pip install -r requirements.txt
 playwright install chromium
@@ -78,4 +78,4 @@ python pyqt_downloader.py
 ## Credits & License
 Based on [SilverSpoon](https://github.com/billysams21/SilverSpoon) by [billysams21](https://github.com/billysams21). See [CHANGELOG.md](CHANGELOG.md) for version history.
 
-Licensed under the [GNU General Public License v3.0](https://www.google.com/search?q=LICENSE).
+Licensed under the [GNU General Public License v3.0](LICENSE).
