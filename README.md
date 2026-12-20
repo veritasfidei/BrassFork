@@ -14,11 +14,7 @@
   </p>
 </div>
 
-&lt;br /&gt;
-
-&lt;div align=&quot;center&quot;&gt;
-  &lt;img src=&quot;assets/screenshots/sanctuary_nocturne_modern_sidebar.jpg&quot; alt=&quot;BrassFork main window with Sanctuary Nocturne theme&quot; width=&quot;100%&quot; /&gt;
-&lt;/div&gt;
+[assets/screenshots/sanctuary_nocturne_modern_sidebar.jpg]
 
 ---
 
@@ -27,35 +23,21 @@
 ### Theme Studio & Live Customization
 - **Built-in Theme Studio** (**View → Theme → Theme Studio...**): Remix any built-in or custom theme with real-time live preview as you drag across the color palette—no manual JSON or QSS editing required.
 - **Basic & Advanced Controls**: Pick a **Dark** or **Light** tone and a single **Primary Accent** to auto-generate a cohesive palette, choose from four **Button Styles** (**Flat**, **Soft Gradient**, **Jewel Gradient**, **Glass Outline**), apply Dark/Light-adaptive **Quick Moods**, dial in **Background Tint / Scrim**, **Wallpaper Visibility**, and **Card Glass Opacity**, or fine-tune every individual color token in the **Advanced** tab.
-- **Bundled Neutral Wallpapers**: Includes neutral wallpapers in `themes/wallpapers/` designed to take any tint or mood cleanly, alongside custom user themes stored in `~/.silverspoon_themes/` (**View → Theme → Open Themes Folder...**), with support for `theme.json`, optional QSS overrides, and background images.
+- **Bundled Neutral Wallpapers**: Includes neutral wallpapers in `themes/wallpapers/` designed to take any tint or mood cleanly, alongside custom user themes stored in `~/.silverspoon_themes/` (**View → Theme → Open Themes Folder...**).
 - **Manage Themes**: Duplicate, rename, or batch-delete custom themes (`Shift+Click` / `Ctrl+Click` multi-select) while built-in themes (`Dark`, `Light`, `Sanctuary Nocturne`, `Vespers Twilight`) stay pinned and protected at the top.
 
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="assets/screenshots/theme_studio_basic.png" alt="Theme Studio Basic Controls" width="100%" /><br />
-      <sub><b>Theme Studio</b> — Live accent matching, Quick Moods &amp; tint/opacity controls</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="assets/screenshots/theme_studio_button_styles.png" alt="Theme Studio Button Styles" width="100%" /><br />
-      <sub><b>Button Styles</b> — Flat, Soft Gradient, Jewel Gradient &amp; Glass Outline</sub>
-    </td>
-  </tr>
-</table>
+| Theme Studio | Button Styles |
+| :---: | :---: |
+| [assets/screenshots/theme_studio_basic.png] | [assets/screenshots/theme_studio_button_styles.png] |
+| *Live accent matching, Quick Moods & tint/opacity controls* | *Flat, Soft Gradient, Jewel Gradient & Glass Outline* |
 
 ### Modular Layouts & First-Launch Setup
 - Includes four layout presets under **View → Layout**, plus click-and-drag panel customization (`Ctrl+Shift+L`) so you can arrange, dock, or pop out panels however you prefer.
 - First-launch setup screen (also available under **View → Appearance & Layout Setup...**) lets you preview themes and layouts live before applying them.
 
-&lt;div align=&quot;center&quot;&gt;
-  &lt;img src=&quot;assets/screenshots/appearance_layout_setup.png&quot; alt=&quot;Appearance and Layout Setup&quot; width=&quot;82%&quot; /&gt;
-&lt;/div&gt;
+[assets/screenshots/appearance_layout_setup.png]
 
-&lt;br /&gt;
-
-&lt;div align=&quot;center&quot;&gt;
-  &lt;img src=&quot;assets/screenshots/vespers_twilight_command_center.jpg&quot; alt=&quot;BrassFork widescreen layout with Vespers Twilight theme&quot; width=&quot;100%&quot; /&gt;
-&lt;/div&gt;
+[assets/screenshots/vespers_twilight_command_center.jpg]
 
 ### Queue Organization
 - Filter large queues with a live search bar and status filters (`All`, `Active`, `Done`, `Errors`).
@@ -98,4 +80,4 @@ No separate Playwright browser setup is required—on first launch, BrassFork ch
 ## Credits & License
 Based on [SilverSpoon](https://github.com/billysams21/SilverSpoon) by [billysams21](https://github.com/billysams21). See [CHANGELOG.md](CHANGELOG.md) for version history.
 
-Licensed under the [GNU General Public License v3.0](https://www.google.com/search?q=LICENSE).
+Licensed under the [GNU General Public License v3.0](LICENSE).
