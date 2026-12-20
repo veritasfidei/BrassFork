@@ -188,5 +188,45 @@ class TestStopSeedingRegistry(unittest.TestCase):
         self.assertEqual(tor_t.status, "Completed")
 
 
+    def test_http_pause_and_cancel_during_captcha_and_resolving_states(self):
+        launched = []
+        http_b = HttpDownloadBackend(worker_starter=lambda t: launched.append(t))
+        reg = BackendRegistry(http_backend=http_b)
+
+        for status in (
+            "Solving CAPTCHA...",
+            "Waiting for you to solve CAPTCHA",
+            "Resolving Container...",
+            "Waiting (12s)...",
+        ):
+            task = _make_task("https://fuckingfast.co/abc123#game.part1.rar", status=status, speed=1.5)
+            reg.pause_task(task)
+            self.assertTrue(task.pause_flag, f"pause_flag not set for {status}")
+            self.assertEqual(task.status, "Paused", f"status not Paused for {status}")
+            self.assertEqual(task.speed, 0.0)
+            self.assertGreaterEqual(getattr(task, "_run_token", 0), 1)
+
+            task2 = _make_task("https://fuckingfast.co/abc123#game.part2.rar", status=status, speed=1.5)
+            reg.cancel_task(task2)
+            self.assertTrue(task2.cancel_flag, f"cancel_flag not set for {status}")
+            self.assertFalse(task2.pause_flag)
+            self.assertEqual(task2.status, "Cancelled", f"status not Cancelled for {status}")
+            self.assertEqual(task2.speed, 0.0)
+
+    def test_http_start_task_skips_while_prior_worker_is_winding_down(self):
+        launched = []
+        http_b = HttpDownloadBackend(worker_starter=lambda t: launched.append(t))
+        task = _make_task("https://fuckingfast.co/abc123#game.part1.rar", status="Pending")
+        task._http_worker_active = True
+        self.assertFalse(http_b.start_task(task))
+        self.assertEqual(launched, [])
+        self.assertEqual(task.status, "Pending")
+
+        task._http_worker_active = False
+        self.assertTrue(http_b.start_task(task))
+        self.assertEqual(launched, [task])
+        self.assertEqual(task.status, "Starting...")
+
+
 if __name__ == "__main__":
     unittest.main()

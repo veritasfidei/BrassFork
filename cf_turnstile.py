@@ -204,6 +204,10 @@ def _set_taskbar_hidden_win32(hidden=True):
         pass
 
 
+class SolverAborted(Exception):
+    """Raised when a single task is paused or cancelled during CAPTCHA resolution."""
+
+
 class TurnstileSolver:
     MAX_ATTEMPTS = 2
     # Extra time the user gets once the window is shown for a check that
@@ -255,6 +259,29 @@ class TurnstileSolver:
         self._ensure_loop()
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         return future.result()
+
+    def _is_aborted(self, should_stop=None) -> bool:
+        if self._stop_requested:
+            return True
+        if should_stop is not None:
+            try:
+                return bool(should_stop())
+            except Exception:
+                return False
+        return False
+
+    def _check_aborted(self, should_stop=None) -> None:
+        if self._is_aborted(should_stop):
+            raise SolverAborted("Task paused or cancelled during CAPTCHA resolution.")
+
+    async def _sleep_interruptible(self, seconds: float, should_stop=None, step: float = 0.25) -> None:
+        remaining = float(seconds)
+        while remaining > 0:
+            self._check_aborted(should_stop)
+            chunk = min(step, remaining)
+            await asyncio.sleep(chunk)
+            remaining -= chunk
+        self._check_aborted(should_stop)
 
     def _extract_browser_pid(self, browser):
         """Extract the Chromium OS process ID across nodriver versions."""
@@ -516,7 +543,8 @@ class TurnstileSolver:
         if self._notify:
             self._notify(False)
 
-    async def _resolve_fuckingfast_async(self, link, tab):
+    async def _resolve_fuckingfast_async(self, link, tab, should_stop=None):
+        self._check_aborted(should_stop)
         file_id = link.split("/")[-1].split("#")[0]
         challenge_state = await tab.evaluate(
             "JSON.stringify({token:window.turnstileToken||"
@@ -542,8 +570,7 @@ class TurnstileSolver:
                 # time for the user to click an interactive check.
                 wait = self.TOKEN_TIMEOUT + (self.USER_SOLVE_TIME if last else 0)
                 for i in range(wait):
-                    if self._stop_requested:
-                        raise RuntimeError("Solver stopped while waiting for token.")
+                    self._check_aborted(should_stop)
                     try:
                         raw = await asyncio.wait_for(tab.evaluate(
                             "JSON.stringify(window.turnstileToken || "
@@ -563,17 +590,19 @@ class TurnstileSolver:
                             break
                     if i % 5 == 0:
                         logger.info("TurnstileSolver (FuckingFast): waiting for token; attempt=%s elapsed=%ss", attempt + 1, i)
-                    await asyncio.sleep(1)
+                    await self._sleep_interruptible(1.0, should_stop)
                     
                 if isinstance(token, str) and len(token) > 20:
                     break
                     
                 if not last:
+                    self._check_aborted(should_stop)
                     logger.warning("TurnstileSolver (FuckingFast): no token yet; reloading with the window shown")
                     self._tab = None
                     tab = await self._navigate(link)
+                    self._check_aborted(should_stop)
                     await self._ask_user(tab)
-                    await asyncio.sleep(3)
+                    await self._sleep_interruptible(3.0, should_stop)
 
             if not isinstance(token, str) or len(token) <= 20:
                 waited = self.TOKEN_TIMEOUT * self.MAX_ATTEMPTS + self.USER_SOLVE_TIME
@@ -595,7 +624,9 @@ class TurnstileSolver:
             "bodyLen:t.length,bodyHead:t.substring(0,200)});})()"
         )
 
+        self._check_aborted(should_stop)
         raw = await tab.evaluate(fetch_js, await_promise=True, return_by_value=True)
+        self._check_aborted(should_stop)
 
         if isinstance(raw, dict):
             result = raw
@@ -672,7 +703,8 @@ class TurnstileSolver:
         })())
     """
 
-    async def _resolve_datanodes_async(self, link, tab):
+    async def _resolve_datanodes_async(self, link, tab, should_stop=None):
+        self._check_aborted(should_stop)
         direct_url = None
 
         def on_network_response(event: cdp.network.ResponseReceived):
@@ -696,12 +728,11 @@ class TurnstileSolver:
         captcha_since = None
         state = {}
         while not direct_url:
-            if self._stop_requested:
-                raise RuntimeError("Solver stopped while waiting for DataNodes download link.")
+            self._check_aborted(should_stop)
             now = asyncio.get_running_loop().time()
             if now > deadline:
                 break
-            await asyncio.sleep(1)
+            await self._sleep_interruptible(1.0, should_stop)
             try:
                 state = json.loads(await tab.evaluate(self._DATANODES_STEP_JS)) or {}
             except Exception:
@@ -754,7 +785,8 @@ class TurnstileSolver:
         })())
     """
 
-    async def _resolve_bzzhr_async(self, link, tab):
+    async def _resolve_bzzhr_async(self, link, tab, should_stop=None):
+        self._check_aborted(should_stop)
         # Cloudflare gets reveal_after seconds to clear on its own, then the
         # window is shown and the user gets USER_SOLVE_TIME more.
         reveal_after = max(10, self.TOKEN_TIMEOUT)
@@ -767,9 +799,8 @@ class TurnstileSolver:
         parsed = urllib.parse.urlparse(link)
         link_origin = f"{parsed.scheme}://{parsed.netloc}"
         while href is None:
-            if self._stop_requested:
-                raise RuntimeError("Solver stopped while waiting for the bzzhr.to page.")
-            await asyncio.sleep(1)
+            self._check_aborted(should_stop)
+            await self._sleep_interruptible(1.0, should_stop)
             now = loop.time()
             try:
                 state = json.loads(await tab.evaluate(self._BZZHR_STATE_JS)) or {}
@@ -804,6 +835,7 @@ class TurnstileSolver:
                     "The bzzhr.to page has no download button. The file may have been removed, "
                     "or the page layout changed.")
         await self._user_done(tab)
+        self._check_aborted(should_stop)
         logger.info("TurnstileSolver (bzzhr): page ready; requesting download link")
 
         raw = await tab.evaluate(
@@ -819,35 +851,53 @@ class TurnstileSolver:
                 "The link may have expired or the file is unavailable.")
         return urllib.parse.urljoin(link, result["hx"])
 
-    async def _resolve_direct_link_async(self, link, notify=None):
+    async def _resolve_direct_link_async(self, link, notify=None, should_stop=None):
+        # Bail out immediately before waiting for the browser lock if paused/cancelled.
+        self._check_aborted(should_stop)
         async with self._browser_lock:
+            self._check_aborted(should_stop)
             self._cancel_idle_close()
             self._notify, self._revealed = notify, False
             await self._ensure_browser()
+            self._check_aborted(should_stop)
             try:
                 logger.info("TurnstileSolver: resolving %s", link)
                 tab = await self._navigate(link)
+            except SolverAborted:
+                raise
             except Exception as e:
+                self._check_aborted(should_stop)
                 logger.error("TurnstileSolver: initial navigation failed: %s", e)
                 await self._close_browser()
                 await self._ensure_browser()
+                self._check_aborted(should_stop)
                 tab = await self._navigate(link)
 
-            await asyncio.sleep(2)
-
             try:
+                await self._sleep_interruptible(2.0, should_stop)
                 if "datanodes.to" in link.lower():
-                    direct_url = await self._resolve_datanodes_async(link, tab)
+                    direct_url = await self._resolve_datanodes_async(link, tab, should_stop=should_stop)
                 elif "bzzhr.to" in link.lower():
-                    direct_url = await self._resolve_bzzhr_async(link, tab)
+                    direct_url = await self._resolve_bzzhr_async(link, tab, should_stop=should_stop)
                 else:
-                    direct_url = await self._resolve_fuckingfast_async(link, tab)
+                    direct_url = await self._resolve_fuckingfast_async(link, tab, should_stop=should_stop)
+            except SolverAborted:
+                logger.info("TurnstileSolver: aborted resolution for paused/cancelled task: %s", link)
+                await self._close_extra_targets()
+                if self._tab is not None:
+                    try:
+                        await self._tab.get("about:blank")
+                    except Exception:
+                        pass
+                self._schedule_idle_close(15.0)
+                raise
             finally:
                 # Never leave the window on screen (a failure closes the browser).
                 if self._revealed and self._tab is not None:
                     await self._user_done(self._tab)
                 self._notify, self._revealed = None, False
 
+            self._check_aborted(should_stop)
             ua_raw = await tab.evaluate("JSON.stringify(navigator.userAgent)", return_by_value=True)
             user_agent = json.loads(ua_raw) if isinstance(ua_raw, str) else str(ua_raw)
 
@@ -867,16 +917,22 @@ class TurnstileSolver:
             except Exception as e:
                 logger.warning("TurnstileSolver: could not clear tab after solve: %s", e)
             self._schedule_idle_close(15.0)
+            self._check_aborted(should_stop)
             return {"direct_url": direct_url, "cookies": cookies, "user_agent": user_agent}
 
-    def get_direct_link(self, link, notify=None):
+    def get_direct_link(self, link, notify=None, should_stop=None):
         """notify(True) is called when the window is shown because the user
         must complete the check, notify(False) once it's hidden again."""
-        return self._submit(self._resolve_with_cleanup(link, notify))
+        if self._is_aborted(should_stop):
+            raise SolverAborted("Task paused or cancelled before CAPTCHA resolution.")
+        return self._submit(self._resolve_with_cleanup(link, notify, should_stop=should_stop))
 
-    async def _resolve_with_cleanup(self, link, notify=None):
+    async def _resolve_with_cleanup(self, link, notify=None, should_stop=None):
         try:
-            return await self._resolve_direct_link_async(link, notify)
+            return await self._resolve_direct_link_async(link, notify, should_stop=should_stop)
+        except SolverAborted:
+            # Clean user pause/cancel: keep the healthy shared browser warm for other tasks.
+            raise
         except Exception:
             # Any failed resolution tears the browser down so a broken instance
             # is never reused — reuse was causing repeated browser re-spawns that

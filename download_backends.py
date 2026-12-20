@@ -138,26 +138,50 @@ class HttpDownloadBackend(DownloadBackend):
     def can_handle(self, source: str) -> bool:
         return detect_backend_type(source) == BackendType.HTTP
 
+    _PAUSABLE_STATUSES = frozenset({
+        "Downloading",
+        "Pending",
+        "Starting...",
+        "Solving CAPTCHA...",
+        "Waiting for you to solve CAPTCHA",
+        "Resolving Container...",
+    })
+
+    @classmethod
+    def _is_pausable_status(cls, status: Any) -> bool:
+        return status in cls._PAUSABLE_STATUSES or (
+            isinstance(status, str) and status.startswith("Waiting (")
+        )
+
     def start_task(self, task: Any) -> bool:
+        if getattr(task, "_http_worker_active", False):
+            return False
         task.pause_flag = False
         task.cancel_flag = False
         task.error_message = ""
+        task._run_token = getattr(task, "_run_token", 0) + 1
         task.status = "Starting..."
         if self._worker_starter is not None:
             self._worker_starter(task)
         return True
 
     def pause_task(self, task: Any) -> None:
-        if task.status in ("Downloading", "Pending", "Starting..."):
+        status = getattr(task, "status", "")
+        if self._is_pausable_status(status):
             task.pause_flag = True
-            task.status = "Pausing..." if task.status == "Downloading" else "Paused"
+            task._run_token = getattr(task, "_run_token", 0) + 1
+            task.speed = 0.0
+            task.status = "Pausing..." if status == "Downloading" else "Paused"
 
     def cancel_task(self, task: Any) -> None:
-        if task.status == "Extracting...":
+        status = getattr(task, "status", "")
+        if status == "Extracting...":
             task.cancel_flag = True
-        elif task.status in ("Downloading", "Pending", "Paused", "Starting...", "Queued"):
+        elif self._is_pausable_status(status) or status in ("Paused", "Pausing...", "Queued", "CAPTCHA Timeout"):
             task.cancel_flag = True
             task.pause_flag = False
+            task._run_token = getattr(task, "_run_token", 0) + 1
+            task.speed = 0.0
             task.status = "Cancelled"
 
     def remove_task(self, task: Any, delete_files: bool = False) -> None:

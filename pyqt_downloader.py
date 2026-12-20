@@ -758,7 +758,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.3"
-INTERNAL_BUILD_NUMBER = 55
+INTERNAL_BUILD_NUMBER = 57
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -3788,7 +3788,14 @@ class MainWindow(QMainWindow):
     def _pause_all_from_tray(self):
         changed = False
         for task in self.tasks:
-            if task.status in ("Downloading", "Starting...", "Fetching Metadata...", "Seeding", "Queued", "Pending"):
+            if (
+                task.status in (
+                    "Downloading", "Starting...", "Fetching Metadata...", "Seeding",
+                    "Queued", "Pending", "Solving CAPTCHA...",
+                    "Waiting for you to solve CAPTCHA", "Resolving Container...",
+                )
+                or (isinstance(task.status, str) and task.status.startswith("Waiting ("))
+            ):
                 if hasattr(self, "backend_registry"):
                     self.backend_registry.pause_task(task)
                 else:
@@ -5973,19 +5980,19 @@ class MainWindow(QMainWindow):
                     continue
                 placed_batches.add(folder_name)
 
-                # Reorder child tree items inside this folder
+                # Reorder child tree items inside this folder (use id() because PyQt6 QTreeWidgetItem is unhashable)
                 existing_children = []
                 while batch_item.childCount() > 0:
                     existing_children.append(batch_item.takeChild(0))
-                existing_set = set(existing_children)
-                added = set()
+                existing_ids = {id(ch) for ch in existing_children}
+                added_ids = set()
                 for t in ftasks:
                     ti = getattr(t, "tree_item", None)
-                    if ti is not None and ti in existing_set and ti not in added:
+                    if ti is not None and id(ti) in existing_ids and id(ti) not in added_ids:
                         batch_item.addChild(ti)
-                        added.add(ti)
+                        added_ids.add(id(ti))
                 for ch in existing_children:
-                    if ch not in added:
+                    if id(ch) not in added_ids:
                         batch_item.addChild(ch)
 
                 self.tree.addTopLevelItem(batch_item)
@@ -6002,6 +6009,7 @@ class MainWindow(QMainWindow):
         self.settings["queue_sort_mode"] = sort_mode
         save_settings(self.settings)
         self._reorganize_completed_section(force=True)
+        self._apply_queue_filter()
         self.trigger_history_save()
 
     def get_or_create_batch_item(self, folder_name):
@@ -6927,7 +6935,14 @@ class MainWindow(QMainWindow):
         for task in self.tasks:
             if uids is not None and task.uid not in uids:
                 continue
-            if task.status in ("Downloading", "Pending", "Starting...", "Fetching Metadata...", "Seeding"):
+            if (
+                task.status in (
+                    "Downloading", "Pending", "Starting...", "Fetching Metadata...",
+                    "Seeding", "Solving CAPTCHA...",
+                    "Waiting for you to solve CAPTCHA", "Resolving Container...",
+                )
+                or (isinstance(task.status, str) and task.status.startswith("Waiting ("))
+            ):
                 if hasattr(self, "backend_registry"):
                     self.backend_registry.pause_task(task)
                 else:
@@ -7489,7 +7504,7 @@ class MainWindow(QMainWindow):
 
     def start_downloads(self):
         for task in self.get_selected_tasks():
-            if task.status in ("Queued", "Cancelled", "Error", "Paused", "Pausing...", "CAPTCHA Timeout", "Solving CAPTCHA...", "Waiting for you to solve CAPTCHA"):
+            if task.status in ("Queued", "Cancelled", "Error", "Paused", "Pausing...", "CAPTCHA Timeout"):
                 task.error_message = ""
                 task.cancel_flag = False
                 task.pause_flag = False
@@ -8685,15 +8700,26 @@ class MainWindow(QMainWindow):
                 self.extracted_folders.remove(folder_name)
             self.trigger_history_save()
 
-    def get_direct_link(self, task):
+    def get_direct_link(self, task, should_stop=None):
+        stop_fn = should_stop or (lambda: bool(task.pause_flag or task.cancel_flag))
+        if stop_fn():
+            task.error_message = ""
+            return None
         try:
             task.status = "Solving CAPTCHA..."
 
             def notify(waiting):
+                if stop_fn():
+                    return
                 # The solver shows its window when a check needs a human click.
                 task.status = "Waiting for you to solve CAPTCHA" if waiting else "Solving CAPTCHA..."
 
-            result = self.turnstile_solver.get_direct_link(task.link, notify=notify)
+            result = self.turnstile_solver.get_direct_link(
+                task.link, notify=notify, should_stop=stop_fn
+            )
+            if stop_fn():
+                task.error_message = ""
+                return None
             direct_link = result.get("direct_url")
             if direct_link:
                 # Stash cookies/UA on the task for the download transport
@@ -8703,12 +8729,19 @@ class MainWindow(QMainWindow):
             task.status = "CAPTCHA Timeout"
             task.error_message = "The file host did not return a direct download link. The link may be expired or unavailable."
         except Exception as e:
+            if type(e).__name__ == "SolverAborted" or stop_fn():
+                logging.info("Direct link resolution aborted for paused/cancelled task: %s", task.link)
+                task.error_message = ""
+                return None
             logging.error(f"Error getting direct link for {task.link}: {e}", exc_info=True)
             if "after " in str(e) and " seconds" in str(e):
                 task.status = "CAPTCHA Timeout"
             else:
                 task.status = "Error"
             task.error_message = f"Could not get the direct download link. {format_error_message(e)}"
+            return None
+        if stop_fn():
+            task.error_message = ""
             return None
         if not task.error_message:
             task.status = "Error"
@@ -8939,6 +8972,36 @@ class MainWindow(QMainWindow):
         return url
 
     def download_worker(self, task):
+        my_token = getattr(task, "_run_token", 0)
+        task._http_worker_active = True
+        try:
+            self._download_worker_body(task, my_token)
+        finally:
+            if getattr(task, "_run_token", 0) == my_token or getattr(task, "_http_worker_active", False):
+                task._http_worker_active = False
+
+    def _download_worker_body(self, task, my_token):
+        def _stopped():
+            return bool(
+                task.pause_flag
+                or task.cancel_flag
+                or getattr(task, "_run_token", 0) != my_token
+            )
+
+        def _finalize_stopped():
+            if getattr(task, "_run_token", 0) != my_token:
+                return
+            task.speed = 0.0
+            task.error_message = ""
+            if task.cancel_flag:
+                task.status = "Cancelled"
+            elif task.pause_flag:
+                task.status = "Paused"
+
+        if _stopped():
+            _finalize_stopped()
+            return
+
         # App updates and any non-resolver (general direct) URL download straight
         # over HTTP via urllib; form hosts (FileKeeper) first trade the page for
         # a direct link over plain HTTP. Only FuckingFast/DataNodes-style links
@@ -8947,12 +9010,20 @@ class MainWindow(QMainWindow):
             url = None
             if not getattr(task, "is_update", False) and needs_form_resolution(task.link):
                 url = self._resolve_form_link(task)
-                if not url:
+                if not url or _stopped():
+                    if _stopped():
+                        _finalize_stopped()
                     return
+            if _stopped():
+                _finalize_stopped()
+                return
             self._download_direct_file(task, url)
             return
 
-        dl_url = self.get_direct_link(task)
+        dl_url = self.get_direct_link(task, should_stop=_stopped)
+        if _stopped():
+            _finalize_stopped()
+            return
         if not dl_url:
             if not task.cancel_flag and not task.pause_flag:
                 # Don't auto-retry a CAPTCHA timeout: re-solving immediately just
@@ -8971,18 +9042,18 @@ class MainWindow(QMainWindow):
                         task.error_message = "Could not get the direct download link."
             return
             
-        if task.cancel_flag:
-            task.status = "Cancelled"
-            return
-            
-        if task.pause_flag:
-            task.status = "Paused"
+        if _stopped():
+            _finalize_stopped()
             return
 
         if download_resolved_directly(task.link):
             # bzzhr.to: the resolved link needs no browser cookies, so use the
             # direct downloader (resume, multiple connections, server file name).
             self._download_direct_file(task, dl_url)
+            return
+
+        if _stopped():
+            _finalize_stopped()
             return
 
         task.status = "Downloading"
