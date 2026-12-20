@@ -306,6 +306,19 @@ def build_libtorrent_settings_pack(
         "active_seeds": -1,
         "active_limit": -1,
         "stop_tracker_timeout": 1,
+        # Cap libtorrent 2.x disk/mmap RAM usage on Windows so multi-GB torrents
+        # do not balloon BrassFork's process working set.
+        "disk_io_read_mode": 0,   # disable_os_cache (no mmap read bloat)
+        "disk_io_write_mode": 0,  # disable_os_cache (normal writes, no mmap write bloat)
+        "max_queued_disk_bytes": 8 * 1024 * 1024,
+        "checking_mem_usage": 128,
+        "send_buffer_watermark": 512 * 1024,
+        "send_buffer_low_watermark": 10 * 1024,
+        "send_buffer_watermark_factor": 50,
+        "max_out_request_queue": 500,
+        "file_pool_size": 40,
+        "aio_threads": 4,
+        "hashing_threads": 2,
     }
 
     # Proxy configuration (DNS leak prevention enabled by default)
@@ -878,7 +891,17 @@ class TorrentEngine:
                 lt_module=lt,
                 download_limit_mb_s=self._bandwidth_limit_mb_s,
             )
-            self._session = lt.session(pack)
+            # Prefer standard POSIX/file disk I/O over mmap_disk_io on libtorrent 2.x
+            # when exposed by the Python binding so multi-GB torrents stay low-RAM.
+            _sess = None
+            if hasattr(lt, "session_params") and hasattr(lt, "posix_disk_io_constructor"):
+                try:
+                    _sp = lt.session_params(pack)
+                    _sp.disk_io_constructor = lt.posix_disk_io_constructor
+                    _sess = lt.session(_sp)
+                except Exception:
+                    _sess = None
+            self._session = _sess if _sess is not None else lt.session(pack)
             self._stop_event.clear()
             self._worker_thread = threading.Thread(
                 target=self._session_loop,

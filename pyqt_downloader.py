@@ -827,7 +827,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.3"
-INTERNAL_BUILD_NUMBER = 62
+INTERNAL_BUILD_NUMBER = 63
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -1119,19 +1119,11 @@ class _ThemeTransitionOverlay(QWidget):
     """Zero-capture cross-fade veil using the outgoing cached backdrop or window_bg color.
     Avoids blocking QWidget.grab() / DWM grabWindow() stalls while keeping a silky transition."""
 
-    def __init__(
-        self,
-        target_window,
-        backdrop_pixmap=None,
-        fill_color=None,
-        duration_ms: int = 140,
-        auto_start: bool = True,
-    ):
+    def __init__(self, target_window, backdrop_pixmap=None, fill_color=None, duration_ms: int = 140):
         super().__init__(target_window)
         self._pixmap = backdrop_pixmap
         self._fill_color = fill_color or QColor(13, 17, 23)
         self._opacity = 0.78 if backdrop_pixmap is None else 0.88
-        self._duration_ms = max(1, int(duration_ms))
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
@@ -1140,18 +1132,12 @@ class _ThemeTransitionOverlay(QWidget):
         self.raise_()
 
         self._anim = QPropertyAnimation(self, b"opacity", self)
-        self._anim.setDuration(self._duration_ms)
+        self._anim.setDuration(max(1, int(duration_ms)))
         self._anim.setStartValue(self._opacity)
         self._anim.setEndValue(0.0)
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anim.finished.connect(self._cleanup)
-        if auto_start:
-            self._anim.start()
-
-    def start_fade(self):
-        if self._anim is not None and self._anim.state() != QPropertyAnimation.State.Running:
-            self.raise_()
-            self._anim.start()
+        self._anim.start()
 
     def _get_opacity(self) -> float:
         return self._opacity
@@ -4876,7 +4862,7 @@ class MainWindow(QMainWindow):
                     fit = bg.get("fit", "cover")
                     if bg_path and os.path.isfile(bg_path):
                         skey = (bg_path, target_w, target_h, fit)
-                        if skey not in _PREWARMED_SCALED_BG and len(_PREWARMED_SCALED_BG) < 3:
+                        if skey not in _PREWARMED_SCALED_BG and len(_PREWARMED_SCALED_BG) < 1:
                             img = QImage(bg_path)
                             if not img.isNull():
                                 if fit == "contain":
@@ -4971,8 +4957,7 @@ class MainWindow(QMainWindow):
             return None
         if pm.isNull():
             return None
-        while len(self._bg_raw_cache) >= 2:
-            self._bg_raw_cache.pop(next(iter(self._bg_raw_cache)))
+        self._bg_raw_cache.clear()
         self._bg_raw_cache[bg_path] = pm
         return pm
 
@@ -4982,8 +4967,7 @@ class MainWindow(QMainWindow):
         if raw_img is not None and not raw_img.isNull():
             pm = QPixmap.fromImage(raw_img)
             if not pm.isNull():
-                while len(self._bg_raw_cache) >= 2:
-                    self._bg_raw_cache.pop(next(iter(self._bg_raw_cache)))
+                self._bg_raw_cache.clear()
                 self._bg_raw_cache[bg_path] = pm
                 self._bg_pixmap = pm
                 if scaled_img is not None and not scaled_img.isNull():
@@ -4992,9 +4976,9 @@ class MainWindow(QMainWindow):
                         spec = get_active_theme()
                         fit = spec.get("background", {}).get("fit", "cover")
                         skey = (bg_path, sp.width(), sp.height(), fit)
-                        while len(self._bg_scaled_cache) >= 2:
-                            self._bg_scaled_cache.pop(next(iter(self._bg_scaled_cache)))
+                        self._bg_scaled_cache.clear()
                         self._bg_scaled_cache[skey] = sp
+                self._bg_composited_cache.clear()
                 self.update()
 
     def reload_theme_background(self, async_load: bool = False, apply_title_bar: bool = True):
@@ -5053,8 +5037,7 @@ class MainWindow(QMainWindow):
             scaled = self._bg_pixmap.scaled(
                 size, aspect, Qt.TransformationMode.SmoothTransformation
             )
-        while len(self._bg_scaled_cache) >= 2:
-            self._bg_scaled_cache.pop(next(iter(self._bg_scaled_cache)))
+        self._bg_scaled_cache.clear()
         self._bg_scaled_cache[skey] = scaled
         return scaled
 
@@ -5109,9 +5092,9 @@ class MainWindow(QMainWindow):
         cp.end()
 
         if not _LIVE_DRAG_ACTIVE:
-            while len(self._bg_composited_cache) >= 3:
-                self._bg_composited_cache.pop(next(iter(self._bg_composited_cache)))
+            self._bg_composited_cache.clear()
             self._bg_composited_cache[cache_key] = composed
+            self._bg_scaled_cache.clear()  # Never hold duplicate scaled + composited copies
         self._last_painted_bg = composed
         return composed
 
@@ -5148,63 +5131,17 @@ class MainWindow(QMainWindow):
         if not force and _LAST_APPLIED_THEME_NAME == theme_name:
             self._sync_theme_menu_checks(theme_name)
             return
-
-        # Monotonic token cancels any stale queued switch if the user clicks rapidly
-        token = getattr(self, "_theme_switch_token", 0) + 1
-        self._theme_switch_token = token
-
+        # Zero-capture cross-fade veil: reuse outgoing cached backdrop or window_bg color (0 ms DWM stall)
         prev_spec = get_active_theme()
         prev_bg_pixmap = getattr(self, "_last_painted_bg", None) if (self._bg_pixmap is not None) else None
         prev_fill = _qcolor(prev_spec.get("colors", {}).get("window_bg", "#0d1117"), "#0d1117")
-        show_veil = (
-            self.isVisible()
-            and self.width() > 0
-            and self.height() > 0
-            and prev_spec.get("name") != theme_name
-        )
-        if getattr(self, "_theme_transition_overlay", None) is not None:
+        show_veil = self.isVisible() and self.width() > 0 and self.height() > 0
+        if show_veil and getattr(self, "_theme_transition_overlay", None) is not None:
             try:
                 self._theme_transition_overlay.cancel()
             except Exception:
                 pass
             self._theme_transition_overlay = None
-
-        if hasattr(self, "theme_actions"):
-            for name, action in self.theme_actions.items():
-                action.setChecked(name == theme_name)
-
-        # Veil-first perceived zero latency: paint the opaque transition veil IMMEDIATELY
-        # on the very next frame, then commit QSS/palette underneath before starting the fade.
-        if show_veil and not force:
-            overlay = _ThemeTransitionOverlay(
-                self,
-                backdrop_pixmap=prev_bg_pixmap,
-                fill_color=prev_fill,
-                duration_ms=140,
-                auto_start=False,
-            )
-            self._theme_transition_overlay = overlay
-            overlay.repaint()
-            QTimer.singleShot(
-                0,
-                lambda tk=token, tn=theme_name, ov=overlay: self._commit_theme_switch(tk, tn, force=False, overlay=ov),
-            )
-            return
-
-        self._commit_theme_switch(token, theme_name, force=force, overlay=None)
-        if show_veil:
-            self._theme_transition_overlay = _ThemeTransitionOverlay(
-                self, backdrop_pixmap=prev_bg_pixmap, fill_color=prev_fill, duration_ms=140, auto_start=True
-            )
-
-    def _commit_theme_switch(self, token: int, theme_name: str, force: bool = False, overlay=None):
-        if token != getattr(self, "_theme_switch_token", 0) or getattr(self, "_closing", False):
-            if overlay is not None:
-                try:
-                    overlay.cancel()
-                except Exception:
-                    pass
-            return
 
         spec = apply_theme(QApplication.instance(), theme_name, force=force)
         applied_name = spec.get("name", theme_name)
@@ -5217,8 +5154,10 @@ class MainWindow(QMainWindow):
             for name, action in self.theme_actions.items():
                 action.setChecked(name == applied_name)
 
-        if overlay is not None and overlay is getattr(self, "_theme_transition_overlay", None):
-            overlay.start_fade()
+        if show_veil:
+            self._theme_transition_overlay = _ThemeTransitionOverlay(
+                self, backdrop_pixmap=prev_bg_pixmap, fill_color=prev_fill, duration_ms=140
+            )
 
 
     # ------------------------------------------------------------------
@@ -8153,6 +8092,13 @@ class MainWindow(QMainWindow):
     def update_ui(self):
         if hasattr(self, "backend_registry"):
             self.backend_registry.poll_all(self.tasks)
+        # Periodic gentle working-set trim (~every 45s) while downloading so transient
+        # disk/network/Python buffers never accumulate in Windows Task Manager RAM.
+        _now_mono = time.monotonic()
+        _last_trim = getattr(self, "_last_mem_trim_ts", 0.0)
+        if _now_mono - _last_trim >= 45.0:
+            self._last_mem_trim_ts = _now_mono
+            _trim_process_memory(clear_pixmap_cache=False)
         global_speed = 0.0
         
         # Update individual tasks
