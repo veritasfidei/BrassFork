@@ -144,5 +144,74 @@ class TestIntegrityVerification(unittest.TestCase):
             self.assertEqual(report["corrupt"][0]["filename"], "set.part02.rar")
 
 
+
+
+class TestTask8TorrentIntegrity(unittest.TestCase):
+    def test_verify_torrent_payload_single_multi_incomplete_and_missing(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            # Single-file OK
+            f_ok = os.path.join(tmp, "game.iso")
+            with open(f_ok, "wb") as fh:
+                fh.write(b"x" * 1024)
+            res = integrity.verify_torrent_payload(
+                SimpleNamespace(filepath=f_ok, save_dir=tmp, filename="game.iso", total_bytes=1024, progress=100.0, status="Completed")
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["status"], "ok")
+            self.assertIn("BitTorrent piece hashes", res["tooltip"])
+
+            # Single-file size mismatch
+            res_bad = integrity.verify_torrent_payload(
+                {"filepath": f_ok, "total_bytes": 2048, "progress": 100.0, "status": "Completed"}
+            )
+            self.assertFalse(res_bad["ok"])
+            self.assertEqual(res_bad["status"], "corrupt")
+            self.assertIn("Size mismatch", res_bad["reason"])
+
+            # Incomplete (<100%)
+            res_inc = integrity.verify_torrent_payload(
+                {"filepath": f_ok, "total_bytes": 1024, "progress": 85.5, "status": "Paused"}
+            )
+            self.assertFalse(res_inc["ok"])
+            self.assertEqual(res_inc["status"], "incomplete")
+
+            # Multi-file folder OK (with Seeding prefix & padding tolerance)
+            folder = os.path.join(tmp, "Pack")
+            os.makedirs(folder)
+            with open(os.path.join(folder, "a.bin"), "wb") as fh:
+                fh.write(b"hello")
+            res_dir = integrity.verify_torrent_payload(
+                {"filepath": folder, "total_bytes": 999999, "progress": 100.0, "status": "Seeding"}
+            )
+            self.assertTrue(res_dir["ok"])
+            self.assertTrue(res_dir["is_dir"])
+            self.assertEqual(res_dir["file_count"], 1)
+            self.assertTrue(res_dir["tooltip"].startswith("Seeding — "))
+
+            # Empty directory -> corrupt
+            empty_dir = os.path.join(tmp, "EmptyPack")
+            os.makedirs(empty_dir)
+            res_empty = integrity.verify_torrent_payload(
+                {"filepath": empty_dir, "progress": 100.0, "status": "Completed"}
+            )
+            self.assertFalse(res_empty["ok"])
+            self.assertEqual(res_empty["status"], "corrupt")
+
+            # Missing path -> corrupt
+            res_miss = integrity.verify_torrent_payload(
+                {"filepath": os.path.join(tmp, "gone.iso"), "progress": 100.0, "status": "Completed"}
+            )
+            self.assertFalse(res_miss["ok"])
+            self.assertEqual(res_miss["status"], "corrupt")
+
+    def test_verify_torrent_batch_cancellation(self):
+        with self.assertRaises(integrity.VerificationCancelled):
+            integrity.verify_torrent_batch(
+                [{"filepath": "/nope", "progress": 100.0}],
+                should_stop=lambda: True,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

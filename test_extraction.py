@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unittest
 
 import extraction as X
 
@@ -119,6 +120,49 @@ def test_run_with_progress_reports_failure():
     code, output = X.run_with_progress([SEVEN_ZIP, "x", "does-not-exist.7z", "-y", "-bsp1", "-bso0"],
                                        lambda p: None)
     assert code != 0 and output.strip(), (code, output)
+
+
+
+
+class TestTask8ArchiveDiscovery(unittest.TestCase):
+    def test_discover_archive_volumes_nested_7z_multipart_and_no_fallback(self):
+        import extraction
+        with tempfile.TemporaryDirectory() as tmp:
+            # Non-archive torrent files -> MUST return [] (no fallback!)
+            media = os.path.join(tmp, "movie.mkv")
+            with open(media, "wb") as fh:
+                fh.write(b"mkv")
+            self.assertEqual(extraction.discover_archive_volumes(tmp, recursive=True), [])
+
+            # Nested torrent subfolder with .7z, .7z.001, .part01.rar + .part02.rar + .part1.rar + .r00
+            sub = os.path.join(tmp, "ReleasePack")
+            os.makedirs(sub)
+            for name in (
+                "game.part01.rar", "game.part02.rar", "game.part1.rar", "game.part00.rar",
+                "bonus.7z", "split.7z.001", "split.7z.002", "old.rar", "old.r00", "notes.txt",
+            ):
+                with open(os.path.join(sub, name), "wb") as fh:
+                    fh.write(b"x")
+            # Hidden / skipped dir should be ignored
+            mac = os.path.join(tmp, "__MACOSX")
+            os.makedirs(mac)
+            with open(os.path.join(mac, "junk.zip"), "wb") as fh:
+                fh.write(b"x")
+
+            # Non-recursive ignores nested ReleasePack
+            self.assertEqual(extraction.discover_archive_volumes(tmp, recursive=False), [])
+
+            vols = extraction.discover_archive_volumes(tmp, recursive=True, max_depth=3)
+            basenames = sorted(os.path.basename(v) for v in vols)
+            self.assertEqual(basenames, ["bonus.7z", "game.part01.rar", "old.rar", "split.7z.001"])
+
+    def test_validate_entry_paths_blocks_zip_slip(self):
+        import extraction
+        with tempfile.TemporaryDirectory() as tmp:
+            safe = extraction.validate_entry_paths([("sub/file.bin", 10), ("readme.txt", 5)], tmp)
+            self.assertEqual(safe, [])
+            bad = extraction.validate_entry_paths([("../evil.exe", 10), ("/etc/passwd", 5)], tmp)
+            self.assertEqual(len(bad), 2)
 
 
 if __name__ == "__main__":

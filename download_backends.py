@@ -93,8 +93,17 @@ class DownloadBackend(ABC):
     def remove_task(self, task: Any, delete_files: bool = False) -> None:
         """Detach a task from this backend (and optionally remove local files)."""
 
+    def is_task_seeding(self, task: Any) -> bool:
+        if self._engine is not None and hasattr(self._engine, "is_task_seeding"):
+            return bool(self._engine.is_task_seeding(task))
+        return False
+
     def stop_seeding(self, task: Any) -> bool:
         """Stop seeding a completed task while keeping local files (no-op for HTTP)."""
+        return False
+
+    def is_task_seeding(self, task: Any) -> bool:
+        """Return True iff task has an active seeding handle (always False for HTTP)."""
         return False
 
     @abstractmethod
@@ -247,7 +256,7 @@ class TorrentDownloadBackend(DownloadBackend):
             task.status = "Paused"
 
     def cancel_task(self, task: Any) -> None:
-        if task.status == "Extracting...":
+        if task.status in ("Extracting...", "Verifying..."):
             task.cancel_flag = True
             return
         if task.status in ("Downloading", "Pending", "Paused", "Starting...", "Fetching Metadata...", "Queued", "Seeding"):
@@ -346,6 +355,9 @@ class BackendRegistry:
 
     def cancel_task(self, task: Any) -> None:
         self.for_task(task).cancel_task(task)
+
+    def is_task_seeding(self, task: Any) -> bool:
+        return bool(self.for_task(task).is_task_seeding(task))
 
     def stop_seeding(self, task: Any) -> bool:
         return bool(self.for_task(task).stop_seeding(task))

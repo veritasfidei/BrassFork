@@ -772,5 +772,72 @@ class TestTask7VpnIndicator(unittest.TestCase):
         self.assertIn("HTTP (10.0.0.1:8080)", s_long["tooltip"])
 
 
+
+
+class TestTask8StateHarmony(unittest.TestCase):
+    def test_poll_tasks_never_clobbers_extracting_or_verifying_while_seeding(self):
+        from types import SimpleNamespace
+        from torrent_engine import format_torrent_tooltip, resolve_post_process_status
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_lt = _FakeLibtorrent()
+            engine = TorrentEngine(
+                state_dir=tmp,
+                lt_module=fake_lt,
+                torrent_config={"seed_ratio_limit": 5.0},
+            )
+            task = SimpleNamespace(
+                uid="harmony-1",
+                backend_type="torrent",
+                link="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                save_dir=tmp,
+                filename="Pack",
+                status="Downloading",
+                progress=100.0,
+                speed=0.0,
+                upload_speed=0.0,
+                downloaded_bytes=1000,
+                total_bytes=1000,
+                peers=0,
+                seeds=0,
+                ratio=0.2,
+                info_hash="",
+                selected_files=None,
+                torrent_verified=False,
+                torrent_extracted=False,
+                post_process_note="",
+            )
+            self.assertTrue(engine.start_task(task))
+            h = engine._handles[task.uid]
+            h._status.progress = 1.0
+            h._status.is_seeding = True
+            h._status.upload_payload_rate = 2 * 1024 * 1024
+
+            # Simulate extraction in progress while seeding -> poll_tasks MUST NOT clobber status
+            task.status = "Extracting..."
+            engine.poll_tasks([task])
+            self.assertEqual(task.status, "Extracting...")
+            self.assertAlmostEqual(task.upload_speed, 2.0, places=2)
+            self.assertTrue(engine.is_task_seeding(task))
+
+            # Simulate verification in progress while seeding -> poll_tasks MUST NOT clobber status
+            task.status = "Verifying..."
+            engine.poll_tasks([task])
+            self.assertEqual(task.status, "Verifying...")
+
+            # Finish verification + extraction while seeding -> tooltip shows badges, Stop Seeding promotes to Extracted
+            task.torrent_verified = True
+            task.torrent_extracted = True
+            task.status = resolve_post_process_status(task, is_seeding=True)
+            self.assertEqual(task.status, "Seeding")
+            tip = format_torrent_tooltip(task)
+            self.assertIn("Piece-verified", tip)
+            self.assertIn("Extracted", tip)
+
+            self.assertTrue(engine.stop_seeding(task))
+            self.assertEqual(task.status, "Extracted")
+            engine.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()

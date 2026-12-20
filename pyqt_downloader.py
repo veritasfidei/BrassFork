@@ -729,6 +729,7 @@ from torrent_engine import (
     open_windows_default_apps_settings,
     parse_torrent_display_name,
     register_windows_torrent_associations,
+    resolve_post_process_status,
     sanitize_torrent_settings,
 )
 import datetime as _dt
@@ -742,7 +743,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.2.3_01"
-INTERNAL_BUILD_NUMBER = 41
+INTERNAL_BUILD_NUMBER = 42
 
 
 def format_build_label(version: str = CURRENT_VERSION, build_number: int = INTERNAL_BUILD_NUMBER) -> str:
@@ -2836,6 +2837,9 @@ class DownloadTask:
         self.ratio = 0.0
         self.info_hash = ""
         self.selected_files = None
+        self.torrent_verified = False
+        self.torrent_extracted = False
+        self.post_process_note = ""
 
         # Extraction progress (0-100) while status is "Extracting...", or None
         # when the extractor doesn't report one. Not persisted.
@@ -2859,7 +2863,10 @@ class DownloadTask:
             "auto_start": self.auto_start,
             "backend_type": self.backend_type,
             "info_hash": self.info_hash,
-            "selected_files": self.selected_files
+            "selected_files": self.selected_files,
+            "torrent_verified": self.torrent_verified,
+            "torrent_extracted": self.torrent_extracted,
+            "post_process_note": self.post_process_note,
         }
         
     @classmethod
@@ -2887,6 +2894,11 @@ class DownloadTask:
         task.backend_type = data.get("backend_type") or detect_backend_type(task.link)
         task.info_hash = data.get("info_hash", "") or ""
         task.selected_files = data.get("selected_files")
+        task.torrent_verified = bool(data.get("torrent_verified", False))
+        task.torrent_extracted = bool(data.get("torrent_extracted", False))
+        task.post_process_note = data.get("post_process_note", "") or ""
+        if task.status in ("Extracting...", "Verifying..."):
+            task.status = resolve_post_process_status(task, is_seeding=False)
         # A name taken from the server (links like bzzhr.to/<id> carry none).
         if data.get("filename") and data["filename"] != task.filename:
             task.filename = data["filename"]
@@ -7286,7 +7298,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "No Selection", "Select one or more completed files or folders to verify.")
             return
 
-        verifiable_statuses = {"Completed", "Completed ✓", "Extracted", "Extract Cancelled", "Verified", "Corrupt"}
+        verifiable_statuses = {"Completed", "Completed ✓", "Extracted", "Extract Cancelled", "Verified", "Corrupt", "Seeding"}
         targets = [t for t in selected_tasks if t.status in verifiable_statuses]
         if not targets:
             QMessageBox.information(
@@ -7314,7 +7326,12 @@ class MainWindow(QMainWindow):
                 continue
             if any(t.status == "Verifying..." for t in tasks_in_folder):
                 continue
-            if all(t.status in ("Completed", "Extracted") for t in tasks_in_folder):
+            if all(t.status in ("Completed", "Extracted", "Seeding") for t in tasks_in_folder):
+                if all(getattr(t, "torrent_verified", False) for t in tasks_in_folder if getattr(t, "backend_type", "http") == "torrent") and all(
+                    getattr(t, "backend_type", "http") == "torrent" for t in tasks_in_folder
+                ):
+                    self.verified_folders.add(folder_name)
+                    continue
                 self.verified_folders.add(folder_name)
                 threading.Thread(
                     target=self.verify_tasks,
@@ -7339,54 +7356,106 @@ class MainWindow(QMainWindow):
                     t.extract_progress = float(pct)
 
         try:
-            extractor_type, base_cmd, seven_zip = self._find_extractor()
-            tool_cmd = seven_zip or base_cmd
-            tool_type = "7z" if seven_zip else extractor_type
+            torrent_tasks = [t for t in tasks_to_verify if getattr(t, "backend_type", "http") == "torrent"]
+            http_tasks = [t for t in tasks_to_verify if getattr(t, "backend_type", "http") != "torrent"]
 
-            entries = [
-                {
-                    "filepath": getattr(t, "filepath", "") or os.path.join(t.save_dir, t.filename),
-                    "expected_size": getattr(t, "total_bytes", 0) or 0,
+            combined_passed = []
+            combined_corrupt = []
+
+            # 1. BitTorrent tasks: trust SHA-1/SHA-256 piece verification + confirm local payload on disk
+            if torrent_tasks:
+                t_report = integrity.verify_torrent_batch(
+                    torrent_tasks,
+                    on_progress=on_progress if not http_tasks else None,
+                    should_stop=should_stop,
+                )
+                combined_passed.extend(t_report["passed"])
+                combined_corrupt.extend(t_report["corrupt"])
+
+                res_by_fp = {}
+                for item in t_report["passed"] + t_report["corrupt"] + t_report.get("incomplete", []):
+                    fp_key = os.path.normcase(os.path.abspath(item["filepath"])) if item.get("filepath") else ""
+                    if fp_key:
+                        res_by_fp[fp_key] = item
+
+                for t in torrent_tasks:
+                    t.extract_progress = None
+                    fp = getattr(t, "filepath", "") or os.path.join(t.save_dir, t.filename)
+                    norm_fp = os.path.normcase(os.path.abspath(fp)) if fp else ""
+                    res = res_by_fp.get(norm_fp)
+                    still_seeding = (
+                        hasattr(self, "backend_registry") and self.backend_registry.is_task_seeding(t)
+                    ) or prev_status.get(t) == "Seeding"
+                    if res and res["status"] == "ok":
+                        t.torrent_verified = True
+                        t.post_process_note = ""
+                        t.error_message = ""
+                        t.status = resolve_post_process_status(t, is_seeding=still_seeding)
+                    elif res and res["status"] == "incomplete":
+                        t.status = prev_status.get(t, "Paused")
+                    else:
+                        reason = res["reason"] if res else "Payload not found on disk"
+                        t.torrent_verified = False
+                        t.post_process_note = "Corrupt"
+                        t.error_message = f"Integrity check failed: {reason}"
+                        if hasattr(self, "backend_registry") and still_seeding:
+                            self.backend_registry.pause_task(t)
+                        t.status = "Corrupt"
+
+            # 2. HTTP tasks: preserve existing 2-stage structural + 7z/unrar CRC check 100% unchanged
+            if http_tasks:
+                extractor_type, base_cmd, seven_zip = self._find_extractor()
+                tool_cmd = seven_zip or base_cmd
+                tool_type = "7z" if seven_zip else extractor_type
+
+                entries = [
+                    {
+                        "filepath": getattr(t, "filepath", "") or os.path.join(t.save_dir, t.filename),
+                        "expected_size": getattr(t, "total_bytes", 0) or 0,
+                    }
+                    for t in http_tasks
+                ]
+
+                h_report = integrity.verify_file_batch(
+                    entries,
+                    tool_cmd=tool_cmd,
+                    tool_type=tool_type,
+                    on_progress=on_progress,
+                    should_stop=should_stop,
+                )
+                combined_passed.extend(h_report["passed"])
+                combined_corrupt.extend(h_report["corrupt"])
+
+                corrupt_by_path = {
+                    os.path.normcase(os.path.abspath(c["filepath"])): c["reason"]
+                    for c in h_report["corrupt"]
+                    if c.get("filepath")
                 }
-                for t in tasks_to_verify
-            ]
+                corrupt_by_name = {
+                    c["filename"].lower(): c["reason"]
+                    for c in h_report["corrupt"]
+                    if c.get("filename")
+                }
 
-            report = integrity.verify_file_batch(
-                entries,
-                tool_cmd=tool_cmd,
-                tool_type=tool_type,
-                on_progress=on_progress,
-                should_stop=should_stop,
-            )
+                for t in http_tasks:
+                    t.extract_progress = None
+                    fp = getattr(t, "filepath", "") or os.path.join(t.save_dir, t.filename)
+                    norm_fp = os.path.normcase(os.path.abspath(fp)) if fp else ""
+                    reason = corrupt_by_path.get(norm_fp) or corrupt_by_name.get(t.filename.lower())
+                    if reason:
+                        t.status = "Corrupt"
+                        t.error_message = f"Integrity check failed: {reason}"
+                    else:
+                        t.status = "Completed ✓"
+                        t.error_message = ""
 
-            corrupt_by_path = {
-                os.path.normcase(os.path.abspath(c["filepath"])): c["reason"]
-                for c in report["corrupt"]
-                if c.get("filepath")
-            }
-            corrupt_by_name = {
-                c["filename"].lower(): c["reason"]
-                for c in report["corrupt"]
-                if c.get("filename")
-            }
-
-            for t in tasks_to_verify:
-                t.extract_progress = None
-                fp = getattr(t, "filepath", "") or os.path.join(t.save_dir, t.filename)
-                norm_fp = os.path.normcase(os.path.abspath(fp)) if fp else ""
-                reason = corrupt_by_path.get(norm_fp) or corrupt_by_name.get(t.filename.lower())
-                if reason:
-                    t.status = "Corrupt"
-                    t.error_message = f"Integrity check failed: {reason}"
-                else:
-                    t.status = "Completed ✓"
-                    t.error_message = ""
-
+            report = {"passed": combined_passed, "corrupt": combined_corrupt}
             self.trigger_history_save()
             self._verify_finished.emit(label, list(tasks_to_verify), report, bool(is_manual))
         except integrity.VerificationCancelled:
             for t in tasks_to_verify:
                 t.extract_progress = None
+                t.cancel_flag = False
                 t.status = prev_status.get(t, "Completed")
         except Exception as exc:
             logging.error("Integrity verification failed for %s: %s", label, exc)
@@ -7434,12 +7503,18 @@ class MainWindow(QMainWindow):
         if box.clickedButton() == redownload_btn:
             corrupt_tasks = [t for t in tasks_checked if t.status == "Corrupt"]
             for t in corrupt_tasks:
-                fp = getattr(t, "filepath", "") or os.path.join(t.save_dir, t.filename)
-                try:
-                    if fp and os.path.isfile(fp):
-                        os.remove(fp)
-                except OSError:
-                    pass
+                if getattr(t, "backend_type", "http") == "torrent" and hasattr(self, "backend_registry"):
+                    self.backend_registry.remove_task(t, delete_files=False)
+                    t.torrent_verified = False
+                    t.torrent_extracted = False
+                    t.post_process_note = ""
+                else:
+                    fp = getattr(t, "filepath", "") or os.path.join(t.save_dir, t.filename)
+                    try:
+                        if fp and os.path.isfile(fp):
+                            os.remove(fp)
+                    except OSError:
+                        pass
                 t.downloaded_bytes = 0
                 t.progress = 0.0
                 t.speed = 0.0
@@ -7513,9 +7588,9 @@ class MainWindow(QMainWindow):
             if any(getattr(t, "is_update", False) for t in tasks_in_folder):
                 continue
 
-            valid_extraction_statuses = {"Completed", "Completed ✓", "Extracted", "Extracting...", "Verified"}
+            valid_extraction_statuses = {"Completed", "Completed ✓", "Extracted", "Extracting...", "Verified", "Seeding"}
             if tasks_in_folder and all(t.status in valid_extraction_statuses for t in tasks_in_folder):
-                if all(t.status == "Extracted" for t in tasks_in_folder):
+                if all(t.status == "Extracted" or getattr(t, "torrent_extracted", False) for t in tasks_in_folder):
                     self.extracted_folders.add(folder_name)
                     continue
                     
@@ -7527,24 +7602,10 @@ class MainWindow(QMainWindow):
                 threading.Thread(target=self.extract_folder, args=(tasks_in_folder,), daemon=True).start()
 
     @staticmethod
-    def _archive_volumes(save_dir):
-        """First volume of each archive in save_dir, i.e. what the extractor is given."""
-        files = sorted(os.listdir(save_dir))
-        vols = []
-        for f in files:
-            # 1. Main multipart start (.part01.rar, .part1.rar)
-            if re.search(r'\.part0*1\.rar$', f, re.IGNORECASE):
-                vols.append(os.path.join(save_dir, f))
-            # 2. Sequential start (.001)
-            elif re.search(r'\.001$', f):
-                vols.append(os.path.join(save_dir, f))
-            # 3. Standalone .rar or .zip (not part of a sequence)
-            elif f.lower().endswith(('.rar', '.zip')) and not re.search(r'\.part\d+\.rar$', f, re.IGNORECASE):
-                vols.append(os.path.join(save_dir, f))
-        if not vols and files:
-            # Fallback to just the first file alphabetically
-            vols.append(os.path.join(save_dir, files[0]))
-        return vols
+    def _archive_volumes(save_dir, recursive=False):
+        """First volume of each extractable archive in save_dir (recursive for nested torrents)."""
+        from extraction import discover_archive_volumes
+        return discover_archive_volumes(save_dir, recursive=recursive, max_depth=3)
 
     @staticmethod
     def _find_extractor():
@@ -7592,27 +7653,57 @@ class MainWindow(QMainWindow):
     def _already_extracted(self, tasks_in_folder):
         """True if the folder is marked Extracted, or every file in its
         archives is already on disk with the right size."""
-        from extraction import list_archive, is_extracted, run_with_progress, ExtractionCancelled
-        if all(t.status == "Extracted" for t in tasks_in_folder):
+        from extraction import list_archive, is_extracted
+        if all(t.status == "Extracted" or getattr(t, "torrent_extracted", False) for t in tasks_in_folder):
             return True
         save_dir = tasks_in_folder[0].save_dir
+        is_torrent_folder = any(getattr(t, "backend_type", "http") == "torrent" for t in tasks_in_folder)
         try:
-            vols = self._archive_volumes(save_dir)
+            vols = self._archive_volumes(save_dir, recursive=is_torrent_folder)
         except OSError:
             return False
         seven_zip = self._find_extractor()[2]
         if not vols or not seven_zip:
             return False
         for vol in vols:
+            dest_dir = os.path.dirname(vol) or save_dir
             entries = list_archive(seven_zip, vol)
-            if not (entries and is_extracted(entries, save_dir)):
+            if not (entries and is_extracted(entries, dest_dir)):
                 return False
         return True
 
     def extract_folder(self, tasks_in_folder, force=False):
-        from extraction import list_archive, is_extracted, run_with_progress, ExtractionCancelled
+        from extraction import list_archive, is_extracted, run_with_progress, ExtractionCancelled, validate_entry_paths
         save_dir = tasks_in_folder[0].save_dir
         folder_name = tasks_in_folder[0].folder_name
+        is_torrent_folder = any(getattr(t, "backend_type", "http") == "torrent" for t in tasks_in_folder)
+        prev_status = {t: t.status for t in tasks_in_folder}
+
+        def _is_seeding_now(task):
+            if getattr(task, "backend_type", "http") != "torrent":
+                return False
+            if hasattr(self, "backend_registry") and self.backend_registry.is_task_seeding(task):
+                return True
+            return prev_status.get(task) == "Seeding"
+
+        # Discover extractable archives BEFORE changing task statuses so non-archive
+        # torrents never flash "Extracting..." or fail with false Extract Errors.
+        try:
+            vols_to_extract = self._archive_volumes(save_dir, recursive=is_torrent_folder)
+        except OSError:
+            vols_to_extract = []
+
+        if not vols_to_extract:
+            if is_torrent_folder:
+                # Most torrents are unpacked folders, ISOs, or media — skip silently without error.
+                self.extracted_folders.add(folder_name)
+                return
+            for t in tasks_in_folder:
+                t.status = "Extract Error (No File)"
+                t.error_message = f"No archive file was found in {save_dir}."
+            if folder_name in self.extracted_folders:
+                self.extracted_folders.remove(folder_name)
+            return
 
         for t in tasks_in_folder:
             t.status = "Extracting..."
@@ -7624,15 +7715,6 @@ class MainWindow(QMainWindow):
             return any(t.cancel_flag for t in tasks_in_folder)
 
         try:
-            vols_to_extract = self._archive_volumes(save_dir)
-            if not vols_to_extract:
-                for t in tasks_in_folder:
-                    t.status = "Extract Error (No File)"
-                    t.error_message = f"No archive file was found in {save_dir}."
-                if folder_name in self.extracted_folders:
-                    self.extracted_folders.remove(folder_name)
-                return
-
             extractor_type, base_cmd, seven_zip = self._find_extractor()
             if not extractor_type:
                 for t in tasks_in_folder:
@@ -7647,13 +7729,29 @@ class MainWindow(QMainWindow):
             # Auto-extract skips archives whose files are already all on disk
             # with matching sizes (e.g. extracted earlier, outside the app or
             # before the history was reset).
-            if not force and all(entries and is_extracted(entries, save_dir) for entries in listings):
+            if not force and all(
+                entries and is_extracted(entries, os.path.dirname(vol) or save_dir)
+                for vol, entries in zip(vols_to_extract, listings)
+            ):
                 for t in tasks_in_folder:
-                    t.status = "Extracted"
                     t.error_message = ""
                     t.extract_progress = None
+                    if getattr(t, "backend_type", "http") == "torrent":
+                        t.torrent_extracted = True
+                        t.post_process_note = ""
+                        t.status = resolve_post_process_status(t, is_seeding=_is_seeding_now(t))
+                    else:
+                        t.status = "Extracted"
                 self.trigger_history_save()
                 return
+
+            # Zip Slip / path traversal guard on archive listings before extracting
+            for vol, entries in zip(vols_to_extract, listings):
+                if entries:
+                    dest_dir = os.path.dirname(vol) or save_dir
+                    unsafe = validate_entry_paths(entries, dest_dir)
+                    if unsafe:
+                        raise ValueError(f"Blocked unsafe archive path in {os.path.basename(vol)}: {unsafe[0]}")
 
             # Weight each archive by its unpacked size so the bar moves evenly
             # across a folder with several archives.
@@ -7663,16 +7761,20 @@ class MainWindow(QMainWindow):
             total_weight = sum(weights)
             done_weight = 0
 
-            # Extract each base volume found
+            # Extract each base volume into its own directory (preserves seeded files)
+            any_seeding = any(_is_seeding_now(t) for t in tasks_in_folder)
             for vol, weight in zip(vols_to_extract, weights):
                 if should_stop():
                     raise ExtractionCancelled()
+                dest_dir = os.path.dirname(vol) or save_dir
                 if extractor_type == '7z':
-                    cmd = [base_cmd, 'x', vol, f'-o{save_dir}', '-y', '-bsp1', '-bso0']
+                    # For seeding torrents, -aos skips overwriting existing seeded files
+                    overwrite_flag = '-aos' if (any_seeding and not force) else '-y'
+                    cmd = [base_cmd, 'x', vol, f'-o{dest_dir}', overwrite_flag, '-bsp1', '-bso0']
                 elif extractor_type == 'winrar':
-                    cmd = [base_cmd, 'x', '-y', vol, f'{save_dir}\\']
+                    cmd = [base_cmd, 'x', '-y', vol, f'{dest_dir}\\']
                 elif extractor_type == 'unrar':
-                    cmd = [base_cmd, 'x', vol, f'{save_dir}/', '-y']
+                    cmd = [base_cmd, 'x', vol, f'{dest_dir}/', '-y']
 
                 def report(percent, base=done_weight, weight=weight):
                     value = (base + weight * percent / 100) / total_weight * 100
@@ -7685,9 +7787,14 @@ class MainWindow(QMainWindow):
                 done_weight += weight
 
             for t in tasks_in_folder:
-                t.status = "Extracted"
                 t.error_message = ""
                 t.extract_progress = None
+                if getattr(t, "backend_type", "http") == "torrent":
+                    t.torrent_extracted = True
+                    t.post_process_note = ""
+                    t.status = resolve_post_process_status(t, is_seeding=_is_seeding_now(t))
+                else:
+                    t.status = "Extracted"
             self.trigger_history_save()
 
         except ExtractionCancelled:
@@ -7696,7 +7803,11 @@ class MainWindow(QMainWindow):
             # check_extraction picks up, so auto-extract won't restart it.
             for t in tasks_in_folder:
                 if t.status == "Extracting...":  # a deleted task is already "Cancelled"
-                    t.status = "Extract Cancelled"
+                    if getattr(t, "backend_type", "http") == "torrent":
+                        t.post_process_note = "Extract Cancelled"
+                        t.status = resolve_post_process_status(t, is_seeding=_is_seeding_now(t))
+                    else:
+                        t.status = "Extract Cancelled"
                 t.extract_progress = None
                 t.cancel_flag = False
             self.trigger_history_save()

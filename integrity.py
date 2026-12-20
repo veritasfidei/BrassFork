@@ -591,3 +591,244 @@ def verify_file_batch(
         "corrupt": corrupt,
         "tested_archives": len(filtered_targets),
     }
+
+
+def _get_field(obj, key, default=None):
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def verify_torrent_payload(task_or_dict) -> dict:
+    """Verify a completed/seeding BitTorrent download without redundant archive CRC passes.
+
+    BitTorrent (libtorrent) cryptographically verifies SHA-1/SHA-256 piece hashes during
+    download. This helper trusts piece verification once progress >= 100% and confirms
+    the local file or multi-file directory payload is intact and non-empty on disk.
+    """
+    filepath = (_get_field(task_or_dict, "filepath", "") or "").strip()
+    save_dir = (_get_field(task_or_dict, "save_dir", "") or "").strip()
+    filename = (_get_field(task_or_dict, "filename", "") or "").strip()
+    status_in = (_get_field(task_or_dict, "status", "") or "").strip()
+    target = filepath or (os.path.join(save_dir, filename) if save_dir and filename else "")
+    display_name = filename or (os.path.basename(target) if target else "Torrent")
+
+    raw_progress = _get_field(task_or_dict, "progress", 100.0)
+    try:
+        progress = float(raw_progress) if raw_progress is not None else 100.0
+    except (TypeError, ValueError):
+        progress = 0.0
+
+    try:
+        expected_size = int(_get_field(task_or_dict, "total_bytes", 0) or 0)
+    except (TypeError, ValueError):
+        expected_size = 0
+
+    if not target:
+        reason = "Missing payload path on disk"
+        return {
+            "ok": False,
+            "status": "corrupt",
+            "method": "bittorrent_piece_hash",
+            "filepath": "",
+            "filename": display_name,
+            "is_dir": False,
+            "file_count": 0,
+            "actual_size": 0,
+            "expected_size": expected_size,
+            "reason": reason,
+            "tooltip": f"Integrity check failed: {reason}",
+        }
+
+    if progress < 100.0:
+        reason = f"Torrent is incomplete ({progress:.1f}% < 100%)"
+        return {
+            "ok": False,
+            "status": "incomplete",
+            "method": "bittorrent_piece_hash",
+            "filepath": target,
+            "filename": display_name,
+            "is_dir": False,
+            "file_count": 0,
+            "actual_size": 0,
+            "expected_size": expected_size,
+            "reason": reason,
+            "tooltip": f"Verification skipped: {reason}",
+        }
+
+    try:
+        if not os.path.exists(target):
+            reason = f"Payload not found on disk: {target}"
+            return {
+                "ok": False,
+                "status": "corrupt",
+                "method": "bittorrent_piece_hash",
+                "filepath": target,
+                "filename": display_name,
+                "is_dir": False,
+                "file_count": 0,
+                "actual_size": 0,
+                "expected_size": expected_size,
+                "reason": reason,
+                "tooltip": f"Integrity check failed: {reason}",
+            }
+
+        if os.path.isfile(target):
+            actual_size = os.path.getsize(target)
+            if actual_size <= 0:
+                reason = "File payload is empty (0 bytes)"
+                return {
+                    "ok": False,
+                    "status": "corrupt",
+                    "method": "bittorrent_piece_hash",
+                    "filepath": target,
+                    "filename": display_name,
+                    "is_dir": False,
+                    "file_count": 1,
+                    "actual_size": 0,
+                    "expected_size": expected_size,
+                    "reason": reason,
+                    "tooltip": f"Integrity check failed: {reason}",
+                }
+            if expected_size > 0 and actual_size != expected_size:
+                reason = f"Size mismatch ({actual_size:,} bytes on disk vs expected {expected_size:,} bytes)"
+                return {
+                    "ok": False,
+                    "status": "corrupt",
+                    "method": "bittorrent_piece_hash",
+                    "filepath": target,
+                    "filename": display_name,
+                    "is_dir": False,
+                    "file_count": 1,
+                    "actual_size": actual_size,
+                    "expected_size": expected_size,
+                    "reason": reason,
+                    "tooltip": f"Integrity check failed: {reason}",
+                }
+            prefix = "Seeding — " if status_in == "Seeding" else ""
+            tip = (
+                f"{prefix}Integrity verified via BitTorrent piece hashes (SHA-1/SHA-256). "
+                f"Local file confirmed on disk ({actual_size:,} bytes)."
+            )
+            return {
+                "ok": True,
+                "status": "ok",
+                "method": "bittorrent_piece_hash",
+                "filepath": target,
+                "filename": display_name,
+                "is_dir": False,
+                "file_count": 1,
+                "actual_size": actual_size,
+                "expected_size": expected_size,
+                "reason": "",
+                "tooltip": tip,
+            }
+
+        if os.path.isdir(target):
+            file_count = 0
+            total_disk_bytes = 0
+            for dirpath, _dirnames, filenames in os.walk(target, followlinks=False):
+                for fname in filenames:
+                    fpath = os.path.join(dirpath, fname)
+                    if os.path.islink(fpath):
+                        continue
+                    try:
+                        sz = os.path.getsize(fpath)
+                    except OSError:
+                        continue
+                    file_count += 1
+                    total_disk_bytes += sz
+
+            if file_count == 0 or total_disk_bytes <= 0:
+                reason = "Directory payload is empty (0 files or 0 bytes)"
+                return {
+                    "ok": False,
+                    "status": "corrupt",
+                    "method": "bittorrent_piece_hash",
+                    "filepath": target,
+                    "filename": display_name,
+                    "is_dir": True,
+                    "file_count": file_count,
+                    "actual_size": total_disk_bytes,
+                    "expected_size": expected_size,
+                    "reason": reason,
+                    "tooltip": f"Integrity check failed: {reason}",
+                }
+
+            prefix = "Seeding — " if status_in == "Seeding" else ""
+            tip = (
+                f"{prefix}Integrity verified via BitTorrent piece hashes (SHA-1/SHA-256). "
+                f"Local folder confirmed on disk ({file_count} files, {total_disk_bytes:,} bytes)."
+            )
+            return {
+                "ok": True,
+                "status": "ok",
+                "method": "bittorrent_piece_hash",
+                "filepath": target,
+                "filename": display_name,
+                "is_dir": True,
+                "file_count": file_count,
+                "actual_size": total_disk_bytes,
+                "expected_size": expected_size,
+                "reason": "",
+                "tooltip": tip,
+            }
+
+        reason = f"Payload path is neither a regular file nor a directory: {target}"
+        return {
+            "ok": False,
+            "status": "corrupt",
+            "method": "bittorrent_piece_hash",
+            "filepath": target,
+            "filename": display_name,
+            "is_dir": False,
+            "file_count": 0,
+            "actual_size": 0,
+            "expected_size": expected_size,
+            "reason": reason,
+            "tooltip": f"Integrity check failed: {reason}",
+        }
+    except OSError as exc:
+        reason = f"Cannot access payload on disk: {exc}"
+        return {
+            "ok": False,
+            "status": "corrupt",
+            "method": "bittorrent_piece_hash",
+            "filepath": target,
+            "filename": display_name,
+            "is_dir": False,
+            "file_count": 0,
+            "actual_size": 0,
+            "expected_size": expected_size,
+            "reason": reason,
+            "tooltip": f"Integrity check failed: {reason}",
+        }
+
+
+def verify_torrent_batch(entries, on_progress=None, should_stop=None) -> dict:
+    """Verify a batch of torrent tasks/dicts via BitTorrent piece-hash trust + disk check."""
+    items = list(entries or [])
+    total = len(items)
+    passed = []
+    corrupt = []
+    incomplete = []
+
+    for idx, entry in enumerate(items):
+        if should_stop and should_stop():
+            raise VerificationCancelled()
+        res = verify_torrent_payload(entry)
+        if res["ok"]:
+            passed.append(res)
+        elif res["status"] == "incomplete":
+            incomplete.append(res)
+        else:
+            corrupt.append(res)
+        if on_progress and total > 0:
+            on_progress(int(((idx + 1) / total) * 100))
+
+    return {
+        "passed": passed,
+        "corrupt": corrupt,
+        "incomplete": incomplete,
+        "total": total,
+    }

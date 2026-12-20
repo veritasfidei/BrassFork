@@ -402,6 +402,36 @@ BATCH_COMPLETED_STATUSES = (
     "Seeding",
 )
 
+ACTIVE_POST_PROCESS_STATUSES = frozenset({"Extracting...", "Verifying..."})
+
+TERMINAL_POST_PROCESS_STATUSES = frozenset({
+    "Completed ✓",
+    "Extracted",
+    "Corrupt",
+    "Extract Cancelled",
+    "Extract Error",
+})
+
+PROTECTED_TORRENT_STATUSES = (
+    ACTIVE_POST_PROCESS_STATUSES
+    | TERMINAL_POST_PROCESS_STATUSES
+    | frozenset({"Cancelled", "Error", "Completed"})
+)
+
+
+def resolve_post_process_status(task: Any, *, is_seeding: bool) -> str:
+    """Resolve the proper task status after verification/extraction or when seeding ends."""
+    if is_seeding:
+        return "Seeding"
+    note = (getattr(task, "post_process_note", "") or "").strip()
+    if note in ("Corrupt", "Extract Cancelled", "Extract Error"):
+        return note
+    if bool(getattr(task, "torrent_extracted", False)):
+        return "Extracted"
+    if bool(getattr(task, "torrent_verified", False)):
+        return "Completed ✓"
+    return "Completed"
+
 
 def _safe_speed(val: Any) -> float:
     try:
@@ -482,6 +512,13 @@ def format_torrent_tooltip(task: Any) -> Optional[str]:
         f"Ratio: {ratio:.2f}",
         f"Speed: ↓ {dl:.2f} MB/s · ↑ {ul:.2f} MB/s",
     ]
+    badges = []
+    if bool(getattr(task, "torrent_verified", False)):
+        badges.append("Piece-verified")
+    if bool(getattr(task, "torrent_extracted", False)):
+        badges.append("Extracted")
+    if badges:
+        lines.append(f"Status: {' · '.join(badges)}")
     err = (getattr(task, "error_message", "") or "").strip()
     if err:
         lines.append(f"Error: {err}")
@@ -921,10 +958,23 @@ class TorrentEngine:
             task.progress = 100.0
             task.speed = 0.0
             task.upload_speed = 0.0
-            if getattr(task, "status", "") not in ("Completed ✓", "Extracted", "Extracting..."):
-                task.status = "Completed"
+            if getattr(task, "status", "") not in ACTIVE_POST_PROCESS_STATUSES:
+                task.status = resolve_post_process_status(task, is_seeding=False)
             return True
         return False
+
+    def is_task_seeding(self, task: Any) -> bool:
+        """Return True iff task has an active, non-paused seeding handle in libtorrent."""
+        uid = getattr(task, "uid", "")
+        with self._lock:
+            handle = self._handles.get(uid)
+            if handle is None or not handle.is_valid():
+                return False
+            try:
+                st = handle.status()
+                return bool(getattr(st, "is_seeding", False)) and not bool(getattr(st, "paused", False))
+            except Exception:
+                return False
 
     def remove_task(self, task: Any, delete_files: bool = False) -> None:
         uid = getattr(task, "uid", "")
@@ -1011,8 +1061,8 @@ class TorrentEngine:
             task.progress = 100.0
             task.speed = 0.0
             task.upload_speed = 0.0
-            if task.status not in ("Completed ✓", "Extracted", "Extracting..."):
-                task.status = "Completed"
+            if task.status not in ACTIVE_POST_PROCESS_STATUSES:
+                task.status = resolve_post_process_status(task, is_seeding=False)
             return True
         return False
 
@@ -1063,7 +1113,8 @@ class TorrentEngine:
                         if not self._check_seeding_limit(task, handle):
                             task.progress = 100.0
                             task.speed = 0.0
-                            task.status = "Seeding"
+                            if task.status not in ACTIVE_POST_PROCESS_STATUSES and task.status not in TERMINAL_POST_PROCESS_STATUSES:
+                                task.status = "Seeding"
                     if handle is not None:
                         self._request_resume_save(handle)
                 elif cls_name == "torrent_error_alert":
@@ -1128,17 +1179,20 @@ class TorrentEngine:
                         task.filename = name
 
                     if getattr(st, "paused", False):
-                        if task.status not in ("Cancelled", "Error", "Completed", "Completed ✓", "Extracted"):
+                        if task.status not in PROTECTED_TORRENT_STATUSES:
                             task.status = "Paused"
                     elif getattr(st, "is_seeding", False) or task.progress >= 100.0:
                         if not self._check_seeding_limit(task, handle):
                             task.progress = 100.0
                             task.speed = 0.0
-                            task.status = "Seeding"
+                            if task.status not in ACTIVE_POST_PROCESS_STATUSES and task.status not in TERMINAL_POST_PROCESS_STATUSES:
+                                task.status = "Seeding"
                     elif not getattr(st, "has_metadata", True):
-                        task.status = "Fetching Metadata..."
+                        if task.status not in ACTIVE_POST_PROCESS_STATUSES:
+                            task.status = "Fetching Metadata..."
                     else:
-                        task.status = "Downloading"
+                        if task.status not in ACTIVE_POST_PROCESS_STATUSES:
+                            task.status = "Downloading"
                 except Exception as exc:
                     logging.debug("Failed polling torrent %s: %s", uid, exc)
 
