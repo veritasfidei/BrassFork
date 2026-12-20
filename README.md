@@ -4,7 +4,7 @@
   <p>A desktop bulk downloader for FuckingFast, DataNodes, FileKeeper, BZZHR, and direct links.</p>
   <p>
     <a href="https://github.com/veritasfidei/BrassFork/releases">
-      <img src="https://img.shields.io/badge/release-v1.0.2.2-d4a24c?style=for-the-badge" alt="Release v1.0.2.2" />
+      <img src="https://img.shields.io/badge/release-v1.0.2.2__01-d4a24c?style=for-the-badge" alt="Release v1.0.2.2_01" />
     </a>
     <a href="LICENSE">
       <img src="https://img.shields.io/badge/license-GPL--3.0-22c55e?style=for-the-badge" alt="License GPL-3.0" />
@@ -26,7 +26,7 @@
 
 ### Customizable Themes & Layouts
 - Ships with multiple built-in themes and supports custom user themes (`theme.json`, optional QSS overrides, and background images) via **View → Theme → Open Themes Folder...**.
-- Includes four layout presets under **View → Layout**, plus drag-and-drop panel customization (`Ctrl+Shift+L`) so you can arrange or dock panels however you prefer.
+- Includes four layout presets under **View → Layout**, plus drag-and-drop panel customization (`Ctrl+Shift+L`) so you can arrange, dock, or pop out panels however you prefer.
 - First-launch setup screen (also available under **View → Appearance & Layout Setup...**) lets you preview themes and layouts live before applying them.
 
 <div align="center">
@@ -41,6 +41,7 @@
 
 ### Queue Organization
 - Filter large queues with a live search bar and status filters (`All`, `Active`, `Done`, `Errors`).
+- Built-in **Download Queue Manager** (**Manage Queue** or **File → Manage Queue Order...**) lets you drag-and-drop folders and individual parts into any order, or auto-sort them.
 - Toggleable **Completed** divider keeps finished downloads tucked below active ones instead of cluttering the queue.
 
 ### Archive Integrity Verification
@@ -51,7 +52,7 @@
 ### Background Mode, Auto-Start & Updates
 - **Close to System Tray**: Optional setting in **File → Settings** so closing the window hides BrassFork to the tray and keeps downloads running in the background, while minimizing still minimizes to the taskbar normally.
 - **Auto-Start on Launch**: Right-click individual downloads or folders to auto-start them on boot, or enable global auto-start in Settings to work through unfinished folders from smallest to largest.
-- **Silent Updates**: **Help → Check for Updates...** checks the latest GitHub release and downloads and installs updates in the background.
+- **Silent Updates**: **Help → Check for Updates...** checks for new GitHub releases and downloads and installs updates in the background. BrassFork also checks for and silently updates its managed Chromium build without interrupting active downloads.
 
 ### Core Downloading
 - Multi-threaded queue with pause/resume, multi-connection segmented downloads, bandwidth limiting, off-peak scheduling, and automatic or manual archive extraction (7-Zip / WinRAR / bundled `7z.exe`).
@@ -62,16 +63,17 @@
 ## Installation
 
 ### Windows Installer
-Download **BrassFork-1.0.2.2-Setup.exe** from the [Releases](https://github.com/veritasfidei/BrassFork/releases) page and run it.
+Download **BrassFork-1.0.2.2_01-Setup.exe** from the [Releases](https://github.com/veritasfidei/BrassFork/releases) page and run it. On first launch, BrassFork prompts to download the latest Chromium build automatically into your user folder.
 
 ### From Source
 ```bash
-git clone https://github.com/veritasfidei/BrassFork.git
+git clone [https://github.com/veritasfidei/BrassFork.git](https://github.com/veritasfidei/BrassFork.git)
 cd BrassFork
 pip install -r requirements.txt
-playwright install chromium
 python pyqt_downloader.py
 ```
+
+No separate Playwright browser setup is required—on first launch, BrassFork checks for Chromium and prompts to download the latest official Chrome for Testing build automatically (and keeps it patched in the background).
 
 ---
 
