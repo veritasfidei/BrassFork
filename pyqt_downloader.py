@@ -3113,6 +3113,23 @@ class MainWindow(QMainWindow):
                 logging.error("Close-to-tray failed, exiting normally: %s", exc)
 
         self._closing = True
+        # Capture layout & column widths while window is still valid, then hide immediately
+        # so File -> Exit feels instantaneous with zero visible UI freeze.
+        col_widths = {}
+        for i in range(self.tree.columnCount()):
+            col_widths[str(i)] = self.tree.columnWidth(i)
+        self.settings["column_widths"] = col_widths
+        if hasattr(self, "_capture_layout_state"):
+            self._capture_layout_state()
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.hide()
+            except Exception:
+                pass
+        self.hide()
+        _app_pre = QApplication.instance()
+        if _app_pre is not None:
+            _app_pre.processEvents()
         if getattr(self, "_ipc_server", None) is not None:
             try:
                 self._ipc_server.stop()
@@ -3125,18 +3142,7 @@ class MainWindow(QMainWindow):
                     _app_inst.removeEventFilter(self._resize_helper)
             except Exception:
                 pass
-        if self._tray_icon is not None:
-            try:
-                self._tray_icon.hide()
-            except Exception:
-                pass
         save_history(self.tasks)
-        col_widths = {}
-        for i in range(self.tree.columnCount()):
-            col_widths[str(i)] = self.tree.columnWidth(i)
-        self.settings["column_widths"] = col_widths
-        if hasattr(self, "_capture_layout_state"):
-            self._capture_layout_state()
         save_settings(self.settings)
         offpeak.allow_sleep()
         if hasattr(self, "backend_registry"):

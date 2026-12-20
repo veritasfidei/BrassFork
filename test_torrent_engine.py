@@ -506,5 +506,32 @@ class TestTorrentEngine(unittest.TestCase):
                 srv.stop()
             self.assertFalse(os.path.exists(state_path))
 
+    def test_shutdown_and_ipc_stop_are_non_blocking(self):
+        import time
+
+        lt = _FakeLibtorrent()
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = TorrentEngine(state_dir=tmp, lt_module=lt)
+            task = _make_task(tmp)
+            self.assertTrue(engine.start_task(task))
+            engine.remove_task(task, delete_files=False)
+
+            # Simulate a slow libtorrent C++ session abort/destructor
+            engine._session.abort = lambda: time.sleep(2.0)
+
+            t0 = time.monotonic()
+            engine.shutdown()
+            elapsed_engine = time.monotonic() - t0
+            self.assertLess(elapsed_engine, 0.4)
+
+            state_path = os.path.join(tmp, "ipc_fast.json")
+            srv = LoopbackIpcServer(on_sources=lambda items: None, state_path=state_path)
+            self.assertTrue(srv.start())
+            t1 = time.monotonic()
+            srv.stop()
+            elapsed_ipc = time.monotonic() - t1
+            self.assertLess(elapsed_ipc, 0.15)
+            self.assertFalse(os.path.exists(state_path))
+
 if __name__ == "__main__":
     unittest.main()

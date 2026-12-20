@@ -801,15 +801,16 @@ class TorrentEngine:
                         pass
             return max(0.0, total)
 
-    def shutdown(self, timeout_sec: float = 5.0) -> None:
-        """Pause session, flush all fastresume files atomically, and stop worker cleanly."""
+    def shutdown(self, timeout_sec: float = 1.5) -> None:
+        """Pause session, flush active fastresume files atomically, and tear down non-blockingly."""
         self._stop_event.set()
         worker = self._worker_thread
         if worker is not None and worker.is_alive() and worker is not threading.current_thread():
-            worker.join(timeout=2.0)
+            worker.join(timeout=0.35)
 
         with self._lock:
             if self._session is None:
+                self._worker_thread = None
                 return
             try:
                 self._session.pause()
@@ -821,19 +822,40 @@ class TorrentEngine:
                 if self._request_resume_save(handle):
                     outstanding += 1
 
-        deadline = time.monotonic() + max(0.2, float(timeout_sec))
-        while outstanding > 0 and time.monotonic() < deadline:
-            handled = self._drain_alerts_once()
-            outstanding -= handled
-            if outstanding > 0:
-                time.sleep(0.05)
+        if outstanding > 0:
+            deadline = time.monotonic() + max(0.15, min(float(timeout_sec), 1.5))
+            while outstanding > 0 and time.monotonic() < deadline:
+                handled = self._drain_alerts_once()
+                outstanding -= handled
+                if outstanding > 0:
+                    time.sleep(0.02)
 
         with self._lock:
+            session_to_close = self._session
             self._handles.clear()
             self._tasks_by_uid.clear()
             self._uid_by_handle_key.clear()
             self._session = None
             self._worker_thread = None
+
+        # Destroying libtorrent's C++ session synchronously can block 2-5+ seconds
+        # waiting for DHT/tracker/socket teardown; abort & drop it on a daemon thread.
+        if session_to_close is not None:
+            def _bg_teardown(sess: Any) -> None:
+                try:
+                    if hasattr(sess, "abort"):
+                        _proxy = sess.abort()
+                        del _proxy
+                except Exception:
+                    pass
+                del sess
+
+            threading.Thread(
+                target=_bg_teardown,
+                args=(session_to_close,),
+                name="BrassFork-TorrentTeardown",
+                daemon=True,
+            ).start()
 
 
 def parse_torrent_display_name(source: str) -> str:
@@ -1137,14 +1159,14 @@ class LoopbackIpcServer:
 
     def stop(self) -> None:
         self._stop_event.set()
-        if self._sock is not None:
+        sock = self._sock
+        self._sock = None
+        if sock is not None:
             try:
-                self._sock.close()
+                sock.close()
             except Exception:
                 pass
-            self._sock = None
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=1.0)
+        # Listener thread is a daemon thread; do not block the UI thread waiting for accept() timeout.
         self._thread = None
         try:
             if os.path.isfile(self.state_path):
