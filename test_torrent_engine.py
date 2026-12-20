@@ -1321,7 +1321,150 @@ class TestBuild50PauseHardeningFolderCleanupAndGraph(unittest.TestCase):
         for name, spec in lm.LAYOUT_PRESETS.items():
             self.assertEqual(spec["areas"]["torrent_details"], "bottom", f"{name} missing bottom torrent_details")
             self.assertIn(("controls", "torrent_details", "vertical"), spec["splits"], f"{name} missing controls/torrent_details split")
-            self.assertTrue(spec["visible"]["torrent_details"])
+            self.assertFalse(spec["visible"]["torrent_details"])
+
+
+
+
+class TestBuild53LongPauseResumeFix(unittest.TestCase):
+    def test_pending_resume_after_long_pause_is_not_clobbered_and_wakes_trackers(self):
+        """Regression for Build #53: pausing a torrent, polling repeatedly, then queuing
+        status='Pending' & pause_flag=False must NOT be stomped back to 'Paused' by poll_tasks
+        before download_manager calls start_task(), and start_task() must clear errors, unset
+        paused/stop_when_ready flags, resume, and force tracker/DHT reannounce."""
+        class _FlagsObj:
+            def __init__(self, v):
+                self._v = int(v)
+            def __and__(self, other):
+                ov = other._v if isinstance(other, _FlagsObj) else int(other)
+                return _FlagsObj(self._v & ov)
+            def __or__(self, other):
+                ov = other._v if isinstance(other, _FlagsObj) else int(other)
+                return _FlagsObj(self._v | ov)
+            def __invert__(self):
+                return _FlagsObj(~self._v & 0xFFFF)
+            def __bool__(self):
+                return self._v != 0
+
+        class _FakeTFlags:
+            auto_managed = _FlagsObj(0x20)
+            paused = _FlagsObj(0x01)
+            stop_when_ready = _FlagsObj(0x40)
+            upload_mode = _FlagsObj(0x80)
+
+        class _FakeLT:
+            torrent_flags = _FakeTFlags
+
+        class _FakeHandle:
+            def __init__(self):
+                self.flags = _FlagsObj(0)
+                self.paused_bool = False
+                self.cleared_error = 0
+                self.resumed = 0
+                self.reannounced = 0
+                self.dht_announced = 0
+            def is_valid(self):
+                return True
+            def set_flags(self, f):
+                self.flags = self.flags | f
+            def unset_flags(self, f):
+                self.flags = self.flags & (~f)
+            def auto_managed(self, on):
+                if on:
+                    self.set_flags(_FakeTFlags.auto_managed)
+                else:
+                    self.unset_flags(_FakeTFlags.auto_managed)
+            def pause(self):
+                self.paused_bool = True
+                self.set_flags(_FakeTFlags.paused)
+            def clear_error(self):
+                self.cleared_error += 1
+            def resume(self):
+                self.paused_bool = False
+                self.unset_flags(_FakeTFlags.paused)
+                self.resumed += 1
+            def force_reannounce(self):
+                self.reannounced += 1
+            def force_dht_announce(self):
+                self.dht_announced += 1
+            def save_resume_data(self):
+                pass
+            def status(self):
+                return SimpleNamespace(
+                    progress=0.42,
+                    download_payload_rate=0.0 if self.paused_bool else 2_000_000.0,
+                    upload_payload_rate=0.0,
+                    total_wanted_done=420,
+                    total_wanted=1000,
+                    num_peers=0 if self.paused_bool else 12,
+                    num_seeds=0 if self.paused_bool else 5,
+                    all_time_download=420,
+                    all_time_upload=0,
+                    info_hash="a" * 40,
+                    name="Ubuntu.iso",
+                    paused=self.paused_bool,
+                    flags=self.flags,
+                    is_seeding=False,
+                    has_metadata=True,
+                )
+
+        eng = TorrentEngine()
+        eng._lt = _FakeLT
+        eng._session = object()
+        eng.ensure_started = lambda: None
+        h = _FakeHandle()
+        task = SimpleNamespace(
+            uid="tor-long-pause",
+            backend_type="torrent",
+            status="Downloading",
+            pause_flag=False,
+            cancel_flag=False,
+            speed=2.0,
+            upload_speed=0.0,
+            progress=42.0,
+            downloaded_bytes=420,
+            total_bytes=1000,
+            peers=12,
+            seeds=5,
+            ratio=0.0,
+            info_hash="a" * 40,
+            filename="Ubuntu.iso",
+            error_message="",
+        )
+        eng._handles[task.uid] = h
+        eng._tasks_by_uid[task.uid] = task
+
+        # 1. Pause and simulate being paused for a long time (many polls + stale stop_when_ready)
+        eng.pause_task(task)
+        h.set_flags(_FakeTFlags.stop_when_ready)
+        for _ in range(10):
+            eng.poll_tasks([task])
+            self.assertEqual(task.status, "Paused")
+            self.assertTrue(h.paused_bool)
+
+        # 2. User clicks Start / Resume -> UI sets pause_flag=False and status="Pending"
+        task.pause_flag = False
+        task.status = "Pending"
+
+        # 3. download_manager() ALWAYS calls poll_tasks() BEFORE start_task()!
+        eng.poll_tasks([task])
+        self.assertEqual(task.status, "Pending", "poll_tasks must NOT stomp Pending back to Paused")
+        self.assertNotIn(task.uid, eng._paused_uids)
+
+        # 4. download_manager() now dispatches start_task(task)
+        ok = eng.start_task(task)
+        self.assertTrue(ok)
+        self.assertEqual(task.status, "Downloading")
+        self.assertFalse(h.paused_bool)
+        self.assertEqual(h.cleared_error, 1)
+        self.assertEqual(h.resumed, 1)
+        self.assertEqual(h.reannounced, 1)
+        self.assertEqual(h.dht_announced, 1)
+        self.assertFalse(bool(h.flags & _FakeTFlags.stop_when_ready))
+
+        # 5. Subsequent poll keeps it Downloading
+        eng.poll_tasks([task])
+        self.assertEqual(task.status, "Downloading")
 
 
 if __name__ == "__main__":

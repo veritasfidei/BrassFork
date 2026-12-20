@@ -436,7 +436,10 @@ if _HAS_PYQT6:
             self.chk_sequential.toggled.connect(self._on_toggle_sequential)
             ctrl_row.addWidget(self.chk_sequential)
 
-            self.chk_first_last = QCheckBox("First & Last Pieces First")
+            self.chk_first_last = QCheckBox("Prioritize Start and End (Media Preview)")
+            self.chk_first_last.setToolTip(
+                "Download the beginning and end of each file first so video or audio files can be previewed while still downloading."
+            )
             self.chk_first_last.toggled.connect(self._on_toggle_first_last)
             ctrl_row.addWidget(self.chk_first_last)
 
@@ -507,7 +510,7 @@ if _HAS_PYQT6:
             self.swarm_graph = SwarmActivityGraph(tab)
             lay.addWidget(self.swarm_graph, stretch=1)
 
-            self.tabs.addTab(tab, "Speed & Peers")
+            self.tabs.addTab(tab, "Graph")
 
         def _on_clear_graph(self):
             if self._task is not None:

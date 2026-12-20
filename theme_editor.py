@@ -921,7 +921,7 @@ if _HAS_PYQT6:
             self.accent_swatch.clicked.connect(self._on_accent_picked)
             core_grid.addWidget(self.accent_swatch, 1, 1)
 
-            self.smart_match_cb = QCheckBox("Auto-match background & surfaces")
+            self.smart_match_cb = QCheckBox("Auto-match background && surfaces")
             self.smart_match_cb.setChecked(True)
             self.smart_match_cb.setToolTip(
                 "Automatically harmonizes window background, cards, and tint from your Primary Accent"

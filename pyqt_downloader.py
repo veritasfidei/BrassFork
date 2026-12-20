@@ -758,7 +758,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.3"
-INTERNAL_BUILD_NUMBER = 51
+INTERNAL_BUILD_NUMBER = 53
 
 
 def format_build_label(version: str = CURRENT_VERSION, build_number: int = INTERNAL_BUILD_NUMBER) -> str:
@@ -851,7 +851,7 @@ def load_settings():
         "last_update_check": 0.0,
         "layout_preset": layout_manager.DEFAULT_PRESET,
         "qt_window_state": "",
-        "panel_visibility": {"ingest": True, "telemetry": True, "controls": True, "search_bar": True},
+        "panel_visibility": {"ingest": True, "telemetry": True, "controls": True, "torrent_details": False, "search_bar": True},
         "suppress_error_popups": False,
         "close_to_tray": False,
         "start_minimized_on_login": False,
@@ -863,6 +863,7 @@ def load_settings():
         "auto_verify_archives": False,
         "auto_check_updates": True,
         "hide_bittorrent_prompt": False,
+        "include_torrent_details_in_layouts": False,
         "torrent_settings": default_torrent_settings(),
         "floating_panel_geometries": {},
         "queue_sort_mode": "auto:smart_default"
@@ -1714,7 +1715,7 @@ class DeveloperOptionsDialog(ThemedModalDialog):
             grid.addWidget(btn, idx // 2, idx % 2)
         dl_layout.addLayout(grid)
         dl_layout.addStretch()
-        tabs.addTab(dialogs_tab, "Hidden & Triggered Dialogs")
+        tabs.addTab(dialogs_tab, "Hidden && Triggered Dialogs")
 
         # --- Tab 2: Build & Runtime Toolkit ---
         tools_tab = QWidget()
@@ -1750,7 +1751,7 @@ class DeveloperOptionsDialog(ThemedModalDialog):
             btn.clicked.connect(handler)
             actions_grid.addWidget(btn, idx // 2, idx % 2)
         tl_layout.addLayout(actions_grid)
-        tabs.addTab(tools_tab, "Build & Runtime Toolkit")
+        tabs.addTab(tools_tab, "Build && Runtime Toolkit")
 
         # Footer feedback + Close button
         footer = QHBoxLayout()
@@ -2199,6 +2200,18 @@ class SettingsDialog(ThemedModalDialog):
         self.show_bt_prompt_checkbox.setChecked(not self.current_settings.get("hide_bittorrent_prompt", False))
         addon_layout.addWidget(self.show_bt_prompt_checkbox)
 
+        self.include_td_in_layouts_checkbox = QCheckBox(
+            "Include Torrent Details panel in built-in layouts by default"
+        )
+        self.include_td_in_layouts_checkbox.setToolTip(
+            "When checked (with BitTorrent support installed), built-in layouts show the Torrent Details panel at the bottom by default. "
+            "You can always show or hide Torrent Details manually from View -> Layout -> Panels."
+        )
+        self.include_td_in_layouts_checkbox.setChecked(
+            bool(self.current_settings.get("include_torrent_details_in_layouts", False))
+        )
+        addon_layout.addWidget(self.include_td_in_layouts_checkbox)
+
         # Windows Default App registration for .torrent files and magnet: links
         self.bt_assoc_status_label = QLabel("")
         self.bt_assoc_status_label.setWordWrap(True)
@@ -2437,6 +2450,7 @@ class SettingsDialog(ThemedModalDialog):
             self.auto_verify_checkbox.setChecked(False)
             self.auto_check_updates_checkbox.setChecked(True)
             self.show_bt_prompt_checkbox.setChecked(True)
+            self.include_td_in_layouts_checkbox.setChecked(False)
             self._load_bt_settings(default_torrent_settings())
             
             # Reset background invisible settings as well
@@ -2471,6 +2485,7 @@ class SettingsDialog(ThemedModalDialog):
             "auto_verify_archives": self.auto_verify_checkbox.isChecked(),
             "auto_check_updates": self.auto_check_updates_checkbox.isChecked(),
             "hide_bittorrent_prompt": not self.show_bt_prompt_checkbox.isChecked(),
+            "include_torrent_details_in_layouts": self.include_td_in_layouts_checkbox.isChecked(),
             "torrent_settings": self._collect_bt_settings(),
             "floating_panel_geometries": self.current_settings.get("floating_panel_geometries", {}),
             "queue_sort_mode": self.current_settings.get("queue_sort_mode", "auto:smart_default"),
@@ -2598,6 +2613,8 @@ class SettingsDialog(ThemedModalDialog):
         self.bt_install_btn.setEnabled(True)
         self.bt_uninstall_btn.setEnabled(True)
         self.bt_cancel_btn.setVisible(False)
+        if hasattr(self, "include_td_in_layouts_checkbox"):
+            self.include_td_in_layouts_checkbox.setEnabled(bool(installed))
         self._refresh_bt_assoc_status()
 
     def _refresh_bt_assoc_status(self):
@@ -3941,9 +3958,9 @@ class MainWindow(QMainWindow):
 
         self.panels_menu = self.layout_menu.addMenu("Panels")
         for pid in layout_manager.PANEL_IDS:
-            p_act = QAction(layout_manager.PANEL_META[pid]["title"], self)
+            p_act = QAction(layout_manager.PANEL_META[pid]["title"].replace("&", "&&"), self)
             p_act.setCheckable(True)
-            p_act.setChecked(True)
+            p_act.setChecked(pid != "torrent_details")
             p_act.triggered.connect(lambda checked=False, p=pid: self._toggle_panel_visibility(p, checked))
             self.panels_menu.addAction(p_act)
             self.panel_toggle_actions[pid] = p_act
@@ -4092,7 +4109,7 @@ class MainWindow(QMainWindow):
         self.inspector_toggle_btn.setObjectName("filterPill")
         self.inspector_toggle_btn.setCheckable(True)
         self.inspector_toggle_btn.setChecked(True)
-        self.inspector_toggle_btn.setToolTip("Show or hide the dockable Torrent Details panel (General, Speed & Peers Graph, Trackers, Peers, Content, HTTP Sources)")
+        self.inspector_toggle_btn.setToolTip("Show or hide the dockable Torrent Details panel (General, Graph, Trackers, Peers, Content, HTTP Sources)")
         self.inspector_toggle_btn.toggled.connect(self._toggle_torrent_inspector)
         qt_layout.addWidget(self.inspector_toggle_btn)
 
@@ -5156,6 +5173,12 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             logging.error("Deferred resizeDocks error: %s", exc)
 
+    def _should_default_show_torrent_details(self) -> bool:
+        return bool(
+            self.settings.get("include_torrent_details_in_layouts", False)
+            and is_libtorrent_installed()
+        )
+
     def apply_layout_preset(self, preset_name, save=True):
         resolved_name, spec = layout_manager.resolve_preset(preset_name)
         self._applying_layout = True
@@ -5165,7 +5188,11 @@ class MainWindow(QMainWindow):
                     dock.setFloating(False)
                 area = self._qt_area(spec["areas"][pid])
                 self.addDockWidget(area, dock)
-                dock.setVisible(bool(spec["visible"].get(pid, True)))
+                if pid == "torrent_details":
+                    visible_flag = self._should_default_show_torrent_details()
+                else:
+                    visible_flag = bool(spec["visible"].get(pid, True))
+                dock.setVisible(visible_flag)
 
             for first, second, orient in spec.get("splits", []):
                 qt_orient = Qt.Orientation.Vertical if orient == "vertical" else Qt.Orientation.Horizontal
@@ -5355,16 +5382,19 @@ class MainWindow(QMainWindow):
             self.settings["panel_visibility"] = vis
             self.settings["queue_toolbar_v1022_restored"] = True
             save_settings(self.settings)
-        if not self.settings.get("torrent_details_panel_b50_init", False) and "torrent_details" in self.docks:
+        if not self.settings.get("torrent_details_panel_b52_init", False) and "torrent_details" in self.docks:
             td_dock = self.docks["torrent_details"]
             ctrl_dock = self.docks.get("controls")
-            self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, td_dock)
-            if ctrl_dock is not None and not ctrl_dock.isFloating() and self.dockWidgetArea(ctrl_dock) == Qt.DockWidgetArea.BottomDockWidgetArea:
-                self.splitDockWidget(ctrl_dock, td_dock, Qt.Orientation.Vertical)
-            td_dock.setVisible(True)
-            vis["torrent_details"] = True
+            if not td_dock.isFloating():
+                self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, td_dock)
+                if ctrl_dock is not None and not ctrl_dock.isFloating() and self.dockWidgetArea(ctrl_dock) == Qt.DockWidgetArea.BottomDockWidgetArea:
+                    self.splitDockWidget(ctrl_dock, td_dock, Qt.Orientation.Vertical)
+            show_td = self._should_default_show_torrent_details()
+            if saved_preset != "Custom":
+                td_dock.setVisible(show_td)
+                vis["torrent_details"] = show_td
             self.settings["panel_visibility"] = vis
-            self.settings["torrent_details_panel_b50_init"] = True
+            self.settings["torrent_details_panel_b52_init"] = True
             self._capture_layout_state()
             save_settings(self.settings)
         show_bar = bool(vis.get("search_bar", True))
@@ -5623,7 +5653,7 @@ class MainWindow(QMainWindow):
             seq_act.triggered.connect(self.toggle_sequential_selected_torrents)
             menu.addAction(seq_act)
 
-            fl_act = QAction("Download First && Last Pieces First", menu)
+            fl_act = QAction("Prioritize Start and End (Media Preview)", menu)
             fl_act.setCheckable(True)
             fl_act.setChecked(bool(first_det.get("first_last_piece_prio", False)))
             fl_act.triggered.connect(self.toggle_first_last_selected_torrents)
@@ -5996,7 +6026,7 @@ class MainWindow(QMainWindow):
                     if QApplication.clipboard() is not None else None
                 )
                 menu.addAction(copy_sel)
-            copy_ver = QAction("Copy Version & Build Info", menu)
+            copy_ver = QAction("Copy Version && Build Info", menu)
             copy_ver.triggered.connect(
                 lambda: QApplication.clipboard().setText(f"BrassFork {format_build_label()}")
                 if QApplication.clipboard() is not None else None
@@ -6410,10 +6440,14 @@ class MainWindow(QMainWindow):
         finally:
             dispose_dialog(dialog)
         if accepted and updated is not None:
+            old_inc_td = bool(self.settings.get("include_torrent_details_in_layouts", False))
             # Merge (not replace) so keys the dialog doesn't manage — e.g. the
             # off-peak "schedule" — are preserved.
             self.settings.update(updated)
             save_settings(self.settings)
+            new_inc_td = bool(self.settings.get("include_torrent_details_in_layouts", False))
+            if new_inc_td != old_inc_td and self.settings.get("layout_preset", layout_manager.DEFAULT_PRESET) != "Custom":
+                self._toggle_panel_visibility("torrent_details", self._should_default_show_torrent_details())
             self.switch_theme(self.settings.get("theme", "Dark"))
             self.max_workers = self.settings.get("max_workers", 3)
             new_timeout = self.settings.get("captcha_timeout", 10)
@@ -6650,10 +6684,10 @@ class MainWindow(QMainWindow):
         for task in scheduled:
             if task.status in ("Queued", "Paused", "Cancelled", "Error",
                                "CAPTCHA Timeout"):
-                task.status = "Pending"
                 task.error_message = ""
                 task.cancel_flag = False
                 task.pause_flag = False
+                task.status = "Pending"
                 started += 1
         logging.info("Download window opened; queued %d task(s).", started)
 
@@ -7227,10 +7261,10 @@ class MainWindow(QMainWindow):
     def start_downloads(self):
         for task in self.get_selected_tasks():
             if task.status in ("Queued", "Cancelled", "Error", "Paused", "Pausing...", "CAPTCHA Timeout", "Solving CAPTCHA...", "Waiting for you to solve CAPTCHA"):
-                task.status = "Pending"
                 task.error_message = ""
                 task.cancel_flag = False
                 task.pause_flag = False
+                task.status = "Pending"
 
     def pause_selected(self):
         for task in self.get_selected_tasks():

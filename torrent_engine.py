@@ -1012,17 +1012,39 @@ class TorrentEngine:
                 try:
                     task.pause_flag = False
                     self._paused_uids.discard(uid)
-                    self._disable_auto_managed(existing)
-                    tflags = getattr(self._lt, "torrent_flags", None)
-                    paused_flag = getattr(tflags, "paused", 0)
-                    if paused_flag and hasattr(existing, "unset_flags"):
+                    if hasattr(existing, "clear_error"):
                         try:
-                            existing.unset_flags(paused_flag)
+                            existing.clear_error()
                         except Exception:
                             pass
+                    self._disable_auto_managed(existing)
+                    tflags = getattr(self._lt, "torrent_flags", None)
+                    for flag_name in ("paused", "stop_when_ready", "upload_mode"):
+                        fl = getattr(tflags, flag_name, 0)
+                        if fl and hasattr(existing, "unset_flags"):
+                            try:
+                                existing.unset_flags(fl)
+                            except Exception:
+                                pass
                     existing.resume()
+                    # Wake trackers & DHT immediately after long pauses so peers reconnect right away
+                    if hasattr(existing, "force_reannounce"):
+                        try:
+                            existing.force_reannounce()
+                        except Exception:
+                            pass
+                    if hasattr(existing, "force_dht_announce"):
+                        try:
+                            existing.force_dht_announce()
+                        except Exception:
+                            pass
                     self._request_resume_save(existing)
-                    task.status = "Downloading"
+                    try:
+                        st_now = existing.status()
+                        has_meta = bool(getattr(st_now, "has_metadata", True))
+                    except Exception:
+                        has_meta = True
+                    task.status = "Downloading" if has_meta else "Fetching Metadata..."
                     return True
                 except Exception as exc:
                     task.status = "Error"
@@ -1385,6 +1407,13 @@ class TorrentEngine:
                     name = getattr(st, "name", "")
                     if name and (not task.filename or task.filename.startswith("magnet:")):
                         task.filename = name
+
+                    # Respect explicit resume/start intent: when the UI or scheduler queues a
+                    # paused torrent back to "Pending" with pause_flag=False, never clobber
+                    # "Pending" back to "Paused" before download_manager dispatches start_task().
+                    if task.status == "Pending" and not getattr(task, "pause_flag", False):
+                        self._paused_uids.discard(uid)
+                        continue
 
                     tflags = getattr(self._lt, "torrent_flags", None)
                     auto_managed_flag = getattr(tflags, "auto_managed", 0)
