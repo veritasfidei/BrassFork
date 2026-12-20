@@ -826,6 +826,7 @@ def load_settings():
         "suppress_error_popups": False,
         "close_to_tray": False,
         "start_minimized_on_login": False,
+        "experimental_window_animations": False,
         "first_launch_setup_done": False,
         "separate_completed_downloads": True,
         "auto_start_on_boot": False,
@@ -870,6 +871,32 @@ _LAST_APPLIED_BASE_TONE = None
 _LAST_APPLIED_QSS = None
 _APP_BASE_FONT_SET = False
 _FAST_QSS_CACHE = {}
+def _trim_process_memory(clear_pixmap_cache: bool = False):
+    """Release unused Python/Qt objects and trim idle Windows working set pages safely."""
+    try:
+        gc.collect()
+    except Exception:
+        pass
+    if clear_pixmap_cache:
+        try:
+            QPixmapCache.clear()
+        except Exception:
+            pass
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            k32.SetProcessWorkingSetSize.argtypes = [
+                ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t
+            ]
+            k32.SetProcessWorkingSetSize.restype = ctypes.c_bool
+            handle = k32.GetCurrentProcess()
+            k32.SetProcessWorkingSetSize(handle, ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+        except Exception:
+            pass
+
+
 _PREWARMED_BG_IMAGES = {}
 _PREWARMED_SCALED_BG = {}
 _LIVE_QSS_APPLY_COUNT = 0
@@ -1931,6 +1958,37 @@ class SettingsDialog(ThemedModalDialog):
         self._load_bt_settings(self.current_settings.get("torrent_settings"))
         self._refresh_bt_tab_state()
 
+        # Experimental Features Tab
+        exp_tab = QWidget()
+        exp_layout = QVBoxLayout(exp_tab)
+        exp_layout.setContentsMargins(12, 12, 12, 12)
+        exp_layout.setSpacing(10)
+
+        exp_note = QLabel(
+            "Opt-in features currently in development. These are disabled by default for maximum speed and stability."
+        )
+        exp_note.setWordWrap(True)
+        exp_note.setStyleSheet("background: transparent; opacity: 0.85;")
+        exp_layout.addWidget(exp_note)
+
+        exp_group = QGroupBox("Interface")
+        exp_form = QFormLayout(exp_group)
+        exp_form.setSpacing(8)
+
+        self.exp_window_anim_checkbox = QCheckBox()
+        self.exp_window_anim_checkbox.setChecked(
+            bool(self.current_settings.get("experimental_window_animations", False))
+        )
+        self.exp_window_anim_checkbox.setToolTip(
+            "Enable custom pure-Qt animations for window launch, minimize, restore, maximize, and close. "
+            "Disabled by default for instant native transitions."
+        )
+        exp_form.addRow("Window animations (open, minimize, maximize, restore, close):", self.exp_window_anim_checkbox)
+        exp_layout.addWidget(exp_group)
+        exp_layout.addStretch()
+
+        self.tabs.addTab(exp_tab, "Experimental Features")
+
         # Buttons (shared below tabs)
         button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         self.reset_btn = button_box.addButton("Reset Defaults", QDialogButtonBox.ButtonRole.ResetRole)
@@ -1967,6 +2025,7 @@ class SettingsDialog(ThemedModalDialog):
             self.skip_delete_checkbox.setChecked(False)
             self.close_to_tray_checkbox.setChecked(False)
             self.start_on_login_checkbox.setChecked(False)
+            self.exp_window_anim_checkbox.setChecked(False)
             self.auto_start_boot_checkbox.setChecked(False)
             self.auto_verify_checkbox.setChecked(False)
             self.auto_check_updates_checkbox.setChecked(True)
@@ -1998,6 +2057,7 @@ class SettingsDialog(ThemedModalDialog):
             "suppress_error_popups": self.current_settings.get("suppress_error_popups", False),
             "close_to_tray": self.close_to_tray_checkbox.isChecked(),
             "start_minimized_on_login": self.start_on_login_checkbox.isChecked(),
+            "experimental_window_animations": self.exp_window_anim_checkbox.isChecked(),
             "first_launch_setup_done": self.current_settings.get("first_launch_setup_done", False),
             "separate_completed_downloads": self.current_settings.get("separate_completed_downloads", True),
             "auto_start_on_boot": self.auto_start_boot_checkbox.isChecked(),
@@ -3108,6 +3168,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(350, self._run_boot_auto_start)
         QTimer.singleShot(800, self._check_pending_update)
         QTimer.singleShot(1200, self.scheduler_tick)
+        QTimer.singleShot(2500, lambda: _trim_process_memory(clear_pixmap_cache=True))
 
         # First-launch Appearance & Layout Setup is chained after Welcome in _run_first_boot_sequence
 
@@ -3185,8 +3246,10 @@ class MainWindow(QMainWindow):
             self._tray_icon.hide()
         self.showNormal()
         animator = getattr(self, "_window_animator", None)
-        if animator is not None:
+        if animator is not None and self._window_animations_enabled():
             animator.animate_restore()
+        elif self.windowOpacity() < 0.99:
+            self.setWindowOpacity(1.0)
         self.raise_()
         self.activateWindow()
 
@@ -3205,16 +3268,19 @@ class MainWindow(QMainWindow):
         self._force_quit = True
         self.close()
 
+    def _window_animations_enabled(self) -> bool:
+        return bool(self.settings.get("experimental_window_animations", False))
+
     def animate_minimize(self):
         animator = getattr(self, "_window_animator", None)
-        if animator is not None:
+        if animator is not None and self._window_animations_enabled():
             animator.animate_minimize()
         else:
             self.showMinimized()
 
     def animate_toggle_maximize(self):
         animator = getattr(self, "_window_animator", None)
-        if animator is not None:
+        if animator is not None and self._window_animations_enabled():
             animator.animate_toggle_maximize()
         elif self.isMaximized():
             self.showNormal()
@@ -3235,8 +3301,9 @@ class MainWindow(QMainWindow):
                 def _do_hide_to_tray():
                     self._tray_icon.show()
                     self.hide()
+                    QTimer.singleShot(50, lambda: _trim_process_memory(clear_pixmap_cache=True))
                 animator = getattr(self, "_window_animator", None)
-                if animator is not None:
+                if animator is not None and self._window_animations_enabled():
                     animator.animate_hide_to_tray(_do_hide_to_tray)
                 else:
                     _do_hide_to_tray()
@@ -3254,7 +3321,7 @@ class MainWindow(QMainWindow):
                 logging.error("Close-to-tray failed, exiting normally: %s", exc)
 
         animator = getattr(self, "_window_animator", None)
-        if not self._closing and animator is not None and animator.intercept_close():
+        if not self._closing and animator is not None and self._window_animations_enabled() and animator.intercept_close():
             event.ignore()
             return
         self._closing = True
@@ -3301,7 +3368,12 @@ class MainWindow(QMainWindow):
             animator = getattr(self, "_window_animator", None)
             was_minimized = bool(event.oldState() & Qt.WindowState.WindowMinimized)
             if animator is not None and not animator.is_suppressing_state_change and not self.isMinimized() and (was_minimized or self.windowOpacity() < 0.99):
-                animator.animate_restore()
+                if self._window_animations_enabled():
+                    animator.animate_restore()
+                else:
+                    self.setWindowOpacity(1.0)
+            if self.isMinimized():
+                QTimer.singleShot(50, lambda: _trim_process_memory(clear_pixmap_cache=True))
             if getattr(self, "custom_title_bar", None) is not None:
                 self.custom_title_bar.sync_maximized_state(self.isMaximized())
             self.update()
@@ -3359,7 +3431,6 @@ class MainWindow(QMainWindow):
         self._settings_save_timer.timeout.connect(lambda: save_settings(self.settings))
         self._rebuild_theme_menu()
         self.reload_theme_background(async_load=True, apply_title_bar=False)
-        QTimer.singleShot(1600, self._start_theme_prewarm)
 
         self.layout_menu = view_menu.addMenu("&Layout")
         self.layout_preset_actions = {}
@@ -3952,7 +4023,6 @@ class MainWindow(QMainWindow):
         current = self.settings.get("theme", "Dark")
         self._rebuild_theme_menu()
         self.switch_theme(current, force=True)
-        QTimer.singleShot(200, self._start_theme_prewarm)
 
     def open_themes_folder(self):
         user_dir = get_user_themes_dir()
@@ -3994,7 +4064,6 @@ class MainWindow(QMainWindow):
         self.settings["theme"] = saved_name
         self._rebuild_theme_menu()
         self.switch_theme(saved_name, force=True)
-        QTimer.singleShot(200, self._start_theme_prewarm)
 
     def _on_theme_studio_changed(self, active_override: str = None):
         invalidate_theme_cache()
@@ -4011,7 +4080,6 @@ class MainWindow(QMainWindow):
         elif self.settings.get("theme", "Dark") not in available:
             self.settings["theme"] = "Dark"
         self._rebuild_theme_menu()
-        QTimer.singleShot(200, self._start_theme_prewarm)
 
     def _get_raw_bg_pixmap(self, bg_path: str):
         if not bg_path:
@@ -4028,8 +4096,7 @@ class MainWindow(QMainWindow):
             return None
         if pm.isNull():
             return None
-        if len(self._bg_raw_cache) >= 8:
-            self._bg_raw_cache.pop(next(iter(self._bg_raw_cache)))
+        self._bg_raw_cache.clear()
         self._bg_raw_cache[bg_path] = pm
         return pm
 
@@ -4039,6 +4106,7 @@ class MainWindow(QMainWindow):
         if raw_img is not None and not raw_img.isNull():
             pm = QPixmap.fromImage(raw_img)
             if not pm.isNull():
+                self._bg_raw_cache.clear()
                 self._bg_raw_cache[bg_path] = pm
                 self._bg_pixmap = pm
                 if scaled_img is not None and not scaled_img.isNull():
@@ -4107,8 +4175,7 @@ class MainWindow(QMainWindow):
             scaled = self._bg_pixmap.scaled(
                 size, aspect, Qt.TransformationMode.SmoothTransformation
             )
-        if len(self._bg_scaled_cache) >= 8:
-            self._bg_scaled_cache.pop(next(iter(self._bg_scaled_cache)))
+        self._bg_scaled_cache.clear()
         self._bg_scaled_cache[skey] = scaled
         return scaled
 
@@ -4163,9 +4230,9 @@ class MainWindow(QMainWindow):
         cp.end()
 
         if not _LIVE_DRAG_ACTIVE:
-            if len(self._bg_composited_cache) >= 8:
-                self._bg_composited_cache.pop(next(iter(self._bg_composited_cache)))
+            self._bg_composited_cache.clear()
             self._bg_composited_cache[cache_key] = composed
+            self._bg_scaled_cache.clear()  # Avoid holding duplicate scaled + composited copies
         self._last_painted_bg = composed
         return composed
 
@@ -4628,7 +4695,7 @@ class MainWindow(QMainWindow):
         if not getattr(self, "_first_show_animated", False):
             self._first_show_animated = True
             animator = getattr(self, "_window_animator", None)
-            if animator is not None:
+            if animator is not None and self._window_animations_enabled():
                 animator.animate_open()
         if not getattr(self, "_boot_sequence_scheduled", False):
             self._boot_sequence_scheduled = True
@@ -5906,8 +5973,10 @@ class MainWindow(QMainWindow):
         if was_hidden:
             self.show()
             animator = getattr(self, "_window_animator", None)
-            if animator is not None:
+            if animator is not None and self._window_animations_enabled():
                 animator.animate_restore()
+            elif self.windowOpacity() < 0.99:
+                self.setWindowOpacity(1.0)
         if self.isMinimized():
             self.showNormal()
         self.raise_()
@@ -7536,6 +7605,7 @@ class MainWindow(QMainWindow):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    QPixmapCache.setCacheLimit(2048)  # 2 MB cap instead of Qt's 10-30 MB default
 
     # Single-instance guard: prevent two copies from corrupting shared state
     _background_launch = "--background" in sys.argv
