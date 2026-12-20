@@ -66,7 +66,7 @@ Download **BrassFork-1.0.2.2-Setup.exe** from the [Releases](https://github.com/
 
 ### From Source
 ```bash
-git clone https://github.com/veritasfidei/BrassFork.git
+git clone [https://github.com/veritasfidei/BrassFork.git](https://github.com/veritasfidei/BrassFork.git)
 cd BrassFork
 pip install -r requirements.txt
 playwright install chromium
