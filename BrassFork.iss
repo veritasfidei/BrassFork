@@ -1,4 +1,4 @@
-#define MyAppVersion "1.0.2.3_01"
+#define MyAppVersion "1.0.3"
 
 [Setup]
 AppId={{9E5B7C3F-4A2D-4F8B-B3E2-6D0F4C8E2B51}
@@ -50,7 +50,7 @@ Root: HKCU; Subkey: "Software\Classes\magnet"; ValueType: string; ValueName: "UR
 Root: HKCU; Subkey: "Software\Classes\magnet\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\BrassFork.exe"",0"; Tasks: torrentassoc
 Root: HKCU; Subkey: "Software\Classes\magnet\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\BrassFork.exe"" ""%1"""; Tasks: torrentassoc
 Root: HKCU; Subkey: "Software\BrassFork\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "BrassFork"; Flags: uninsdeletekey; Tasks: torrentassoc
-Root: HKCU; Subkey: "Software\BrassFork\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "BrassFork Download Manager and BitTorrent Client"; Tasks: torrentassoc
+Root: HKCU; Subkey: "Software\BrassFork\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "BrassFork All-in-One Download Manager and BitTorrent Client"; Tasks: torrentassoc
 Root: HKCU; Subkey: "Software\BrassFork\Capabilities\FileAssociations"; ValueType: string; ValueName: ".torrent"; ValueData: "BrassFork.Torrent"; Tasks: torrentassoc
 Root: HKCU; Subkey: "Software\BrassFork\Capabilities\URLAssociations"; ValueType: string; ValueName: "magnet"; ValueData: "BrassFork.Magnet"; Tasks: torrentassoc
 Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "BrassFork"; ValueData: "Software\BrassFork\Capabilities"; Flags: uninsdeletevalue; Tasks: torrentassoc

@@ -68,6 +68,12 @@ logging.basicConfig(
 )
 
 try:
+    if os.path.isfile(CRASH_LOG_PATH) and os.path.getsize(CRASH_LOG_PATH) > 2 * 1024 * 1024:
+        with open(CRASH_LOG_PATH, "rb") as _rf:
+            _rf.seek(-256 * 1024, os.SEEK_END)
+            _tail = _rf.read()
+        with open(CRASH_LOG_PATH, "wb") as _wf:
+            _wf.write(_tail)
     _crash_fh = open(CRASH_LOG_PATH, "a", encoding="utf-8")
     faulthandler.enable(file=_crash_fh, all_threads=True)
 except Exception:
@@ -750,8 +756,8 @@ from providers import (
 )
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
-CURRENT_VERSION = "v1.0.2.3_01"
-INTERNAL_BUILD_NUMBER = 47
+CURRENT_VERSION = "v1.0.3"
+INTERNAL_BUILD_NUMBER = 48
 
 
 def format_build_label(version: str = CURRENT_VERSION, build_number: int = INTERNAL_BUILD_NUMBER) -> str:
@@ -1726,6 +1732,10 @@ class DeveloperOptionsDialog(ThemedModalDialog):
         actions_grid.setVerticalSpacing(8)
         tool_buttons = [
             ("Copy Diagnostics", self._copy_diagnostics),
+            ("Copy Full Support Bundle", self._copy_support_bundle),
+            ("Copy Crash Log", self._copy_crash_log),
+            ("Copy App Log (Last 200 Lines)", self._copy_app_log),
+            ("Open Crash Log", self._open_crash_log),
             ("Refresh Diagnostics", self._refresh_diagnostics),
             ("Trim Process Memory Now", self._trim_memory_now),
             ("Refresh VPN / Proxy Pill", self._refresh_vpn_pill),
@@ -1820,6 +1830,8 @@ class DeveloperOptionsDialog(ThemedModalDialog):
             f"VPN/Proxy Pill:  {vpn_state.get('level')} ({vpn_state.get('text') or 'hidden'})",
             f"Settings Path:   {get_settings_path()}",
             f"Torrent State:   {get_torrent_state_dir()}",
+            f"Crash Log:       {CRASH_LOG_PATH} ({os.path.getsize(CRASH_LOG_PATH):,} bytes)" if os.path.isfile(CRASH_LOG_PATH) else f"Crash Log:       {CRASH_LOG_PATH} (none)",
+            f"App Log:         {LOG_PATH} ({os.path.getsize(LOG_PATH):,} bytes)" if os.path.isfile(LOG_PATH) else f"App Log:         {LOG_PATH} (none)",
         ]
         return "\n".join(lines)
 
@@ -1827,11 +1839,71 @@ class DeveloperOptionsDialog(ThemedModalDialog):
         self._diag_box.setPlainText(self._collect_diagnostics_text())
         self._set_feedback("Diagnostics refreshed.")
 
+    def _read_log_tail(self, path: str, max_lines: int = 200) -> str:
+        if not path or not os.path.isfile(path):
+            return ""
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+            return "".join(lines[-max_lines:]).strip()
+        except Exception as exc:
+            return f"[Failed to read {path}: {exc}]"
+
     def _copy_diagnostics(self):
         cb = QApplication.clipboard()
         if cb is not None:
             cb.setText(self._diag_box.toPlainText())
             self._set_feedback("Diagnostics copied to clipboard.")
+
+    def _copy_crash_log(self):
+        content = self._read_log_tail(CRASH_LOG_PATH, max_lines=400)
+        if not content:
+            self._set_feedback("No crash log entries found yet.")
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(content)
+            self._set_feedback("Crash log copied to clipboard.")
+
+    def _copy_app_log(self):
+        content = self._read_log_tail(LOG_PATH, max_lines=200)
+        if not content:
+            self._set_feedback("No app error log entries found yet.")
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(content)
+            self._set_feedback("Recent app log copied to clipboard.")
+
+    def _copy_support_bundle(self):
+        diag = self._collect_diagnostics_text()
+        crash = self._read_log_tail(CRASH_LOG_PATH, max_lines=250) or "(no crash log entries)"
+        applog = self._read_log_tail(LOG_PATH, max_lines=150) or "(no app error log entries)"
+        bundle = (
+            "=== BRASSFORK DIAGNOSTICS ===\n"
+            f"{diag}\n\n"
+            "=== CRASH LOG (RECENT) ===\n"
+            f"{crash}\n\n"
+            "=== APP LOG (RECENT) ===\n"
+            f"{applog}\n"
+        )
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(bundle)
+            self._set_feedback("Full support bundle (diagnostics + logs) copied to clipboard.")
+
+    def _open_crash_log(self):
+        if not os.path.isfile(CRASH_LOG_PATH):
+            self._set_feedback("No crash log file exists yet.")
+            return
+        try:
+            if sys.platform == "win32":
+                os.startfile(CRASH_LOG_PATH)
+            else:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(CRASH_LOG_PATH))
+            self._set_feedback(f"Opened crash log: {CRASH_LOG_PATH}")
+        except Exception as exc:
+            self._set_feedback(f"Failed to open crash log: {exc}")
 
     def _trim_memory_now(self):
         _trim_process_memory(clear_pixmap_cache=True)
@@ -5790,32 +5862,28 @@ class MainWindow(QMainWindow):
     def show_about_dialog(self):
         html = (
             f"<h3>BrassFork {CURRENT_VERSION} &nbsp;<span style='font-size:12px; font-weight:normal; opacity:0.8;'>Build #{INTERNAL_BUILD_NUMBER}</span></h3>"
-            "<p>A modern, customizable bulk downloader for FuckingFast, DataNodes, FileKeeper, BZZHR, direct links, and optional BitTorrent (<code>.torrent</code> / <code>magnet:</code>).</p>"
-            f"<p><b>Credits:</b> Forked from the <a href='https://github.com/billysams21/SilverSpoon'>SilverSpoon</a> project "
-            f"({UPSTREAM_SILVERSPOON_VERSION}), originally created and developed by <b>billysams21</b>.</p>"
-            "<p>Licensed under the <b>GNU General Public License v3.0 (GNU GPLv3)</b>, retaining the original SilverSpoon license.</p>"
+            "<p>An all-in-one, all-purpose desktop download manager and BitTorrent client—combining native BitTorrent "
+            "(<code>magnet:</code> &amp; <code>.torrent</code>), multi-connection direct HTTP/HTTPS downloads, and bulk file-host "
+            "support (DataNodes, FileKeeper, FuckingFast, BZZHR, and more) in one customizable interface.</p>"
+            f"<p><b>Credits:</b> Evolved from the <a href='https://github.com/billysams21/SilverSpoon'>SilverSpoon</a> project "
+            f"({UPSTREAM_SILVERSPOON_VERSION}), originally created by <b>billysams21</b>.</p>"
+            "<p>Licensed under the <b>GNU General Public License v3.0 (GNU GPLv3)</b>.</p>"
             "<hr>"
             f"<h4>What's New in BrassFork {CURRENT_VERSION}:</h4>"
             "<ul>"
-            "<li><b>Optional BitTorrent Integration (libtorrent &gt;= 2.1.3):</b> Slim on-demand PyPI install, VPN/network interface kill-switch binding, MSE/PE encryption, SOCKS5/HTTP proxy with DNS-leak protection, 1.00 fair-share default seeding ratio, inline swarm stats &amp; tooltips, file picker, single-instance <code>.torrent</code>/<code>magnet:</code> handling, piece-verified integrity checks, and symlink-safe nested 7-Zip extraction.</li>"
+            "<li><b>All-in-One Download Manager &amp; BitTorrent Client Rebrand:</b> BrassFork has grown beyond a single-purpose host downloader into a unified download manager supporting BitTorrent, direct links, and specialized file hosts side by side.</li>"
+            "<li><b>Native BitTorrent Engine (On-Demand libtorrent &gt;= 2.1.3):</b> Installed on demand from PyPI into your user folder so the installer stays slim. Supports <code>magnet:</code> links, <code>.torrent</code> files, per-file selection dialogs, Windows default-app registration, and single-instance loopback IPC handoff.</li>"
+            "<li><b>BitTorrent Privacy &amp; Security Hardening:</b> VPN / network interface kill-switch binding with live status pill, forced MSE/PE encryption, SOCKS5/HTTP proxy with DNS-leak protection, anonymous mode, and strict path-traversal, symlink, and NTFS ADS guards.</li>"
+            "<li><b>Fair-Share Seeding &amp; Post-Processing Harmony:</b> Defaults to a <b>1.00 (1:1)</b> seeding ratio (customizable in Settings), displays inline swarm stats &amp; tooltips with zero extra columns, adds right-click <b>Stop Seeding</b>, <b>Copy Info Hash</b>, and safe <b>Remove &amp; Delete Files…</b>, and connects torrents to <b>Verify Integrity</b> and symlink-safe nested 7-Zip extraction.</li>"
+            "<li><b>Security &amp; Crash-Recovery Hardening:</b> HTTPS/GitHub host &amp; redirect allowlists and Zip-Slip/symlink guards on auto-updates and wheel installs, constant-time digest &amp; IPC token checks, resilient history/settings loading, and clean shutdown/crash recovery.</li>"
             "<li><b>Dialog &amp; Menu Memory Hygiene:</b> Automatic C++ widget and backing-store disposal on modal/menu close plus cached dialog icons to keep RAM flat across repeated opens.</li>"
-            "<li><b>Developer Options Toolkit:</b> Right-click inside <b>About BrassFork</b> for on-demand dialog launchers, live runtime diagnostics, and internal build tracking.</li>"
-            "<li><b>Theme Studio (View → Theme → Theme Studio...):</b> Build or remix themes live with a simplified Dark/Light tone toggle, single Primary Accent auto-harmony, adaptive Quick Moods, selectable Button Styles (Flat, Soft Gradient, Jewel Gradient, Glass Outline), 3 bundled neutral wallpapers, real-time color picker preview across Basic and Advanced tabs, and a Manage Themes tab with Ctrl/Shift multi-select.</li>"
-            "<li><b>Instant Theme Switching:</b> Eliminated theme-switch UI hangs by removing global font-layout invalidation, skipping redundant palette cascades, pre-scaling wallpapers off the UI thread, and replacing blocking window screenshots with a zero-capture cross-fade veil.</li>"
-            "<li><b>Playwright Chromium Security Auto-Updater &amp; Boot Integrity Check:</b> Automatically checks for and silently installs the latest official Google Chrome for Testing Stable builds into your user folder (with HTTPS/host verification and zip-slip protection), verifies core browser files on every boot, prompts with a themed Setup/Repair wizard if Chromium is missing or damaged, defers swaps to next boot whenever downloads are active, and removes the need to bundle Chromium in the installer.</li>"
-            "<li><b>Download Queue Manager:</b> Reorder entire archive folders (macro) and individual parts inside each folder (micro) via drag-and-drop or nudge controls, with resizable columns, Default (Active + Smallest First) auto-sort, and one-click Revert / Reset to Auto-Sort (Queue toolbar, Queue right-click, or File → Manage Queue Order).</li>"
-            "<li><b>Pop-Out Modular Windows &amp; Interactive Resize:</b> Right-click any panel (or double-click its handle in Customize Mode) to pop it out into a themed, resizable floating window, with right-click Resize Window mode and automatic dock-back on close.</li>"
-            "<li><b>Unified Themed Modals &amp; Menu Effects:</b> Welcome, Appearance &amp; Layout Setup, Settings, Download Scheduler, Queue Manager, Contributing, and About dialogs now share BrassFork's themed title bar, dimmed backdrop overlay, and smooth slow fade-out; top dropdown menus feature subtle translucency, fade-in, and a lighter window dim.</li>"
-            "<li><b>Chained First-Boot Flow:</b> First launch now presents Welcome first and smoothly transitions into Appearance &amp; Layout Setup once dismissed.</li>"
-            "<li><b>Custom Theme Engine:</b> Drop-in JSON/QSS themes with wallpaper scrims, plus bundled <b>Sanctuary Nocturne</b> and <b>Vespers Twilight</b> themes (View → Theme).</li>"
-            "<li><b>Modular Layouts &amp; Drag-and-Drop:</b> 4 presets (Modern Sidebar, Classic Bento, Command Center, Compact Focus), live queue search/filter pills, and freeform panel docking (Ctrl+Shift+L).</li>"
-            "<li><b>First-Launch Setup:</b> Visual Appearance &amp; Layout Setup screen on first launch and anytime via View → Appearance &amp; Layout Setup.</li>"
-            "<li><b>Separate Completed Downloads:</b> Toggleable Completed divider across all layouts to keep the active queue clutter-free.</li>"
-            "<li><b>Background Tray Mode:</b> Optional Close to System Tray setting that keeps downloads running in the background while leaving Minimize normal.</li>"
-            "<li><b>Boot Auto-Start:</b> Right-click Auto-Start on Launch per download/folder, plus a Settings toggle to auto-start queued folders from smallest to largest.</li>"
-            "<li><b>Custom Integrated Title Bar:</b> Frameless GitHub Desktop-style top bar integrating the BrassFork icon, menus, and window controls over a soft theme-matched gradient.</li>"
-            "<li><b>Archive Integrity Verification:</b> Right-click Verify Integrity (plus optional auto-verify in Settings) checks size, RAR4/RAR5/ZIP/7z headers, and full CRC via 7-Zip without extracting—marking clean files <b>Completed ✓</b> and offering one-click re-download of corrupt parts.</li>"
-            "<li><b>Turnstile Solver Hardening:</b> Eliminates Chromium crash-restore popups, hides off-screen solver windows from the taskbar, kills orphaned browser trees, and auto-closes after idle.</li>"
+            "<li><b>Developer Options Toolkit:</b> Right-click inside <b>About BrassFork</b> for on-demand dialog launchers, live runtime/RAM diagnostics, one-click <b>Copy Crash Log</b> / <b>Copy Full Support Bundle</b>, and internal build tracking.</li>"
+            "<li><b>One-Click Windows Source Builder:</b> Double-click <code>build_exe.bat</code> on a fresh Windows checkout to automatically bootstrap <code>.venv</code>, install dependencies, and compile <code>dist\BrassFork</code>.</li>"
+            "<li><b>Theme Studio &amp; Instant Theme Switching:</b> Live Dark/Light tone and Primary Accent palette builder, adaptive Quick Moods, 4 Button Styles, 3 bundled neutral wallpapers, Manage Themes multi-select, and zero-hang theme transitions.</li>"
+            "<li><b>Playwright Chromium Auto-Updater &amp; Boot Integrity Check:</b> Automatically downloads and silently updates Google Chrome for Testing Stable builds on demand without bloating the installer.</li>"
+            "<li><b>Download Queue Manager &amp; Modular Pop-Out Layouts:</b> Macro/micro drag-and-drop queue ordering, 4 layout presets, resizable floating panel pop-outs, Completed divider, Close to System Tray, and Boot Auto-Start.</li>"
+            "<li><b>Archive Integrity Verification:</b> Two-stage structural + full 7-Zip CRC verification without extracting—marking clean files <b>Completed ✓</b> and offering one-click re-download of corrupt parts.</li>"
+            "<li><b>Live Telemetry Seasonal Runner (Easter Egg):</b> When downloads are idle, click the Live Telemetry speed graph and press any arrow key to launch a hidden retro runner right inside the telemetry card—featuring a Snowman and falling snow in December, and a Medieval Knight under clouds and stars the rest of the year (<code>Up</code> jump, <code>Down</code> duck/fast-fall, <code>Left</code>/<code>Right</code> move, <code>M</code> mute, <code>Esc</code> exit).</li>"
             "</ul>"
             "<hr>"
             "<p><i>See CHANGELOG.md for the full BrassFork &amp; upstream SilverSpoon history.</i></p>"

@@ -260,27 +260,34 @@ class TestTask9EndToEndRelease(unittest.TestCase):
         self.assertIn("--optimize 2", wf)
         self.assertIn('--exclude-module "libtorrent"', wf)
 
-        # Secret Easter egg must never appear in user-facing docs or About dialog
+        # README.md & CONTRIBUTING.md stay focused on core features; CHANGELOG.md & About carry full v1.0.3 notes
         secret_re = re.compile(r"telemetry_runner|snowman|knight|minigame|mini-game|easter.?egg|dino", re.I)
-        for doc_name in ("README.md", "CHANGELOG.md", "CONTRIBUTING.md"):
+        for doc_name in ("README.md", "CONTRIBUTING.md"):
             with open(os.path.join(HERE, doc_name), "r", encoding="utf-8") as f:
                 content = f.read()
-            self.assertIsNone(secret_re.search(content), f"Secret Easter egg leaked in {doc_name}")
-            if doc_name in ("README.md", "CHANGELOG.md"):
+            self.assertIsNone(secret_re.search(content), f"Easter egg should stay out of {doc_name}")
+            if doc_name == "README.md":
                 self.assertIn(ver, content, f"Version {ver} missing in {doc_name}")
+                self.assertIn("all-in-one", content.lower())
+
+        with open(os.path.join(HERE, "CHANGELOG.md"), "r", encoding="utf-8") as f:
+            cl_content = f.read()
+        self.assertIn(ver, cl_content, f"Version {ver} missing in CHANGELOG.md")
+        self.assertIn("Live Telemetry Seasonal Runner", cl_content)
 
         about_start = pq.index("def show_about_dialog(self):")
         about_end = pq.index("def show_warning_dialog(self):", about_start)
-        self.assertIsNone(secret_re.search(pq[about_start:about_end]), "Secret Easter egg leaked in About dialog")
+        about_block = pq[about_start:about_end]
+        self.assertIn("all-in-one", about_block.lower())
 
 
 
 class TestStep10HardeningRegressions(unittest.TestCase):
     def test_update_url_allowlist(self):
         import update_logic
-        self.assertTrue(update_logic.is_allowed_update_url("https://github.com/veritasfidei/BrassFork/releases/download/v1.0.2.3_01/BrassFork.zip"))
+        self.assertTrue(update_logic.is_allowed_update_url("https://github.com/veritasfidei/BrassFork/releases/download/v1.0.3/BrassFork.zip"))
         self.assertTrue(update_logic.is_allowed_update_url("https://objects.githubusercontent.com/github-production-release-asset/foo.zip"))
-        self.assertFalse(update_logic.is_allowed_update_url("http://github.com/veritasfidei/BrassFork/releases/download/v1.0.2.3_01/BrassFork.zip"))
+        self.assertFalse(update_logic.is_allowed_update_url("http://github.com/veritasfidei/BrassFork/releases/download/v1.0.3/BrassFork.zip"))
         self.assertFalse(update_logic.is_allowed_update_url("https://evil.example.com/BrassFork.zip"))
         self.assertFalse(update_logic.is_allowed_update_url("https://user:pass@github.com/foo.zip"))
 
@@ -336,7 +343,10 @@ class TestStep10HardeningRegressions(unittest.TestCase):
             pq = f.read()
         m_bld = re.search(r"^INTERNAL_BUILD_NUMBER\s*=\s*(\d+)", pq, re.M)
         self.assertIsNotNone(m_bld)
-        self.assertGreaterEqual(int(m_bld.group(1)), 45)
+        self.assertGreaterEqual(int(m_bld.group(1)), 48)
+        self.assertIn('CURRENT_VERSION = "v1.0.3"', pq)
+        self.assertIn("def _copy_crash_log(self):", pq)
+        self.assertIn("def _copy_support_bundle(self):", pq)
         self.assertIn('self.main_window.settings["first_launch_setup_done"] = False', pq)
         self.assertIn('self.main_window.settings["theme_studio_intro_seen"] = False', pq)
         self.assertNotIn("appearance_setup_completed", pq)
