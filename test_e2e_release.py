@@ -343,7 +343,11 @@ class TestStep10HardeningRegressions(unittest.TestCase):
             pq = f.read()
         m_bld = re.search(r"^INTERNAL_BUILD_NUMBER\s*=\s*(\d+)", pq, re.M)
         self.assertIsNotNone(m_bld)
-        self.assertGreaterEqual(int(m_bld.group(1)), 57)
+        self.assertGreaterEqual(int(m_bld.group(1)), 58)
+        self.assertIn("def clamp_progress(value) -> float:", pq)
+        self.assertIn("def is_indeterminate_progress_status(", pq)
+        self.assertIn("class _LibtorrentUninstallWorker(QThread):", pq)
+        self.assertIn("self._progress_anim_timer = QTimer(self)", pq)
         self.assertIn("def _download_worker_body(self, task, my_token):", pq)
         self.assertIn("should_stop=stop_fn", pq)
         with open(os.path.join(HERE, "cf_turnstile.py"), "r", encoding="utf-8") as cf:

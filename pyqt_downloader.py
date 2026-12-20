@@ -519,6 +519,37 @@ class ScheduleDot(QWidget):
             painter.drawEllipse(QRectF(cx - 0.6, cy - 0.8, 1.0, 1.0))
 
 
+_INDETERMINATE_PROGRESS_STATUSES = frozenset({
+    "Starting...",
+    "Solving CAPTCHA...",
+    "Waiting for you to solve CAPTCHA",
+    "Resolving Container...",
+    "Fetching Metadata...",
+})
+
+
+def clamp_progress(value) -> float:
+    """Clamp any percentage value strictly into [0.0, 100.0]."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if v != v:  # NaN guard
+        return 0.0
+    return min(100.0, max(0.0, v))
+
+
+def is_indeterminate_progress_status(status, progress: float = 0.0) -> bool:
+    """Return True when the progress cell should display an animated sweeping bar."""
+    if not isinstance(status, str):
+        return False
+    if status in _INDETERMINATE_PROGRESS_STATUSES or status.startswith("Waiting ("):
+        return True
+    if status in ("Extracting...", "Verifying...") and clamp_progress(progress) <= 0.0:
+        return True
+    return False
+
+
 class ModernTaskDelegate(QStyledItemDelegate):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -649,8 +680,11 @@ class ModernTaskDelegate(QStyledItemDelegate):
                 painter.setBrush(QBrush(trough_color))
                 painter.drawRoundedRect(bar_rect, 2, 2)
 
+                clamped_progress = clamp_progress(progress)
+                indeterminate = is_indeterminate_progress_status(status, clamped_progress)
+
                 # Active progress fill
-                fill_w = max(0, bar_w * (min(100.0, max(0.0, float(progress))) / 100.0))
+                fill_w = max(0.0, bar_w * (clamped_progress / 100.0))
                 if fill_w > 0:
                     fill_rect = QRectF(rect.x() + 4, bar_y, fill_w, bar_h)
                     
@@ -681,12 +715,47 @@ class ModernTaskDelegate(QStyledItemDelegate):
                     painter.setBrush(QBrush(p_grad))
                     painter.drawRoundedRect(fill_rect, 2, 2)
 
-                # Progress text
+                # Animated sweeping loading bar for Turnstile/CAPTCHA/startup/metadata states
+                if indeterminate and bar_w > 8:
+                    painter.save()
+                    painter.setClipRect(bar_rect)
+                    sweep_w = max(24.0, bar_w * 0.34)
+                    phase = (time.monotonic() * 0.95) % 1.0
+                    sweep_x = bar_rect.x() - sweep_w + phase * (bar_w + sweep_w)
+                    sweep_rect = QRectF(sweep_x, bar_y, sweep_w, bar_h)
+                    if status in ("Extracting...", "Verifying..."):
+                        s_mid = _qcolor(w_tokens.get("progress_extract_start"), "#a78bfa" if is_dark else "#7c3aed")
+                    else:
+                        s_mid = _qcolor(w_tokens.get("progress_download_start"), "#38bdf8" if is_dark else "#0284c7")
+                    s_edge = QColor(s_mid.red(), s_mid.green(), s_mid.blue(), 0)
+                    s_core = QColor(s_mid.red(), s_mid.green(), s_mid.blue(), 210 if fill_w <= 0 else 155)
+                    s_grad = QLinearGradient(sweep_rect.left(), bar_y, sweep_rect.right(), bar_y)
+                    s_grad.setColorAt(0.0, s_edge)
+                    s_grad.setColorAt(0.35, s_core)
+                    s_grad.setColorAt(0.65, s_core)
+                    s_grad.setColorAt(1.0, s_edge)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QBrush(s_grad))
+                    painter.drawRoundedRect(sweep_rect, 2, 2)
+                    painter.restore()
+
+                # Progress text (always clamped to [0.0, 100.0])
                 if status == "Extracting...":
                     # 0 until the extractor reports (WinRAR never does).
-                    prog_str = f"{progress:.1f}%" if progress > 0 else "Extracting..."
+                    prog_str = f"{clamped_progress:.1f}%" if clamped_progress > 0 else "Extracting..."
+                elif indeterminate and clamped_progress <= 0:
+                    if status == "Fetching Metadata...":
+                        prog_str = "Metadata..."
+                    elif status in ("Solving CAPTCHA...", "Waiting for you to solve CAPTCHA"):
+                        prog_str = "Resolving..."
+                    elif status == "Resolving Container...":
+                        prog_str = "Resolving..."
+                    elif status == "Verifying...":
+                        prog_str = "Verifying..."
+                    else:
+                        prog_str = "Starting..."
                 else:
-                    prog_str = f"{progress:.1f}%" if status not in ("Extracted", "Extract Error") else "--"
+                    prog_str = f"{clamped_progress:.1f}%" if status not in ("Extracted", "Extract Error") else "--"
                 font = painter.font()
                 font.setPointSize(8)
                 font.setBold(True)
@@ -758,7 +827,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.3"
-INTERNAL_BUILD_NUMBER = 57
+INTERNAL_BUILD_NUMBER = 58
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -1366,6 +1435,19 @@ class ChromiumSetupDialog(ThemedModalDialog):
 
 
 _ACTIVE_INSTALL_WORKERS = set()
+
+
+class _LibtorrentUninstallWorker(QThread):
+    """Runs uninstall_libtorrent() off the UI thread so the Settings loading bar animates smoothly."""
+
+    uninstall_finished = pyqtSignal(bool, str)
+
+    def run(self):
+        try:
+            uninstall_libtorrent()
+            self.uninstall_finished.emit(True, "")
+        except Exception as exc:
+            self.uninstall_finished.emit(False, str(exc))
 
 
 class BitTorrentSetupDialog(ThemedModalDialog):
@@ -2746,6 +2828,8 @@ class SettingsDialog(ThemedModalDialog):
             self.bt_status_label.setText("Cancelling download...")
 
     def _uninstall_bt(self):
+        if getattr(self, "_bt_uninstall_worker", None) is not None and self._bt_uninstall_worker.isRunning():
+            return
         reply = QMessageBox.question(
             self,
             "Remove BitTorrent Support",
@@ -2753,10 +2837,32 @@ class SettingsDialog(ThemedModalDialog):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        if reply == QMessageBox.StandardButton.Yes:
-            uninstall_libtorrent()
-            self.bt_progress_bar.setVisible(False)
-            self._refresh_bt_tab_state()
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self.bt_install_btn.setEnabled(False)
+        self.bt_uninstall_btn.setEnabled(False)
+        self.bt_cancel_btn.setVisible(False)
+        self.bt_progress_bar.setVisible(True)
+        self.bt_progress_bar.setRange(0, 0)
+        self.bt_status_label.setText("Removing BitTorrent support...")
+
+        worker = _LibtorrentUninstallWorker(parent=None)
+        self._bt_uninstall_worker = worker
+        _ACTIVE_INSTALL_WORKERS.add(worker)
+        worker.finished.connect(
+            lambda w=worker: (_ACTIVE_INSTALL_WORKERS.discard(w), w.deleteLater())
+        )
+        worker.uninstall_finished.connect(self._on_bt_uninstall_finished)
+        worker.start()
+
+    def _on_bt_uninstall_finished(self, ok, err_msg):
+        self._bt_uninstall_worker = None
+        self.bt_progress_bar.setRange(0, 100)
+        self.bt_progress_bar.setValue(0)
+        self.bt_progress_bar.setVisible(False)
+        self._refresh_bt_tab_state()
+        if not ok and err_msg:
+            self.bt_status_label.setText(f"<b>Status:</b> Uninstall error &mdash; {err_msg}")
 
     def _stop_bt_worker(self):
         worker = self._bt_worker
@@ -2774,6 +2880,15 @@ class SettingsDialog(ThemedModalDialog):
             if worker.isRunning():
                 worker.request_cancel()
                 worker.wait(1500)
+        u_worker = getattr(self, "_bt_uninstall_worker", None)
+        self._bt_uninstall_worker = None
+        if u_worker is not None:
+            try:
+                u_worker.uninstall_finished.disconnect(self._on_bt_uninstall_finished)
+            except Exception:
+                pass
+            if u_worker.isRunning():
+                u_worker.wait(1500)
 
     def done(self, result):
         self._stop_bt_worker()
@@ -3670,6 +3785,10 @@ class MainWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update_ui)
         self.timer.start(500)
+
+        self._progress_anim_timer = QTimer(self)
+        self._progress_anim_timer.setInterval(33)
+        self._progress_anim_timer.timeout.connect(self._tick_progress_animation)
 
         self.sched_timer = QTimer(self)
         self.sched_timer.timeout.connect(self.scheduler_tick)
@@ -7819,6 +7938,13 @@ class MainWindow(QMainWindow):
         else:
             return f"{s}s"
 
+    def _tick_progress_animation(self):
+        if getattr(self, "_closing", False):
+            self._progress_anim_timer.stop()
+            return
+        if hasattr(self, "tree") and self.tree is not None and self.tree.isVisible():
+            self.tree.viewport().update()
+
     def update_ui(self):
         if hasattr(self, "backend_registry"):
             self.backend_registry.poll_all(self.tasks)
@@ -7832,7 +7958,7 @@ class MainWindow(QMainWindow):
             if extracting:
                 prog_str = f"{task.extract_progress:.1f}%" if task.extract_progress is not None else "-"
             else:
-                prog_str = f"{task.progress:.1f}%" if task.status not in ("Extracted", "Extract Error") else "-"
+                prog_str = f"{clamp_progress(task.progress):.1f}%" if task.status not in ("Extracted", "Extract Error") else "-"
             status_str = format_torrent_status(task)
             speed_str = format_torrent_speed(task)
             size_mb = task.total_bytes / (1024*1024)
@@ -7954,7 +8080,7 @@ class MainWindow(QMainWindow):
                 
             # Store the progress and status in the item's data for the custom delegate to paint
             # (while extracting, the bar shows extraction progress instead).
-            bar_value = (task.extract_progress or 0.0) if extracting else task.progress
+            bar_value = clamp_progress((task.extract_progress or 0.0) if extracting else task.progress)
             if item.data(0, Qt.ItemDataRole.UserRole) != bar_value:
                 item.setData(0, Qt.ItemDataRole.UserRole, bar_value)
             if item.data(1, Qt.ItemDataRole.UserRole) != task.status:
@@ -8017,11 +8143,12 @@ class MainWindow(QMainWindow):
                 if task:
                     # Add task.total_bytes if it's available
                     if hasattr(task, 'total_bytes') and task.total_bytes > 0:
-                        total_dl += getattr(task, 'downloaded_bytes', 0)
+                        total_dl += min(max(0, getattr(task, 'downloaded_bytes', 0)), task.total_bytes)
                         total_size += task.total_bytes
                     elif task.status == "Downloading" and hasattr(task, 'total_bytes'):
-                        total_dl += getattr(task, 'downloaded_bytes', 0)
-                        total_size += getattr(task, 'total_bytes', 0)
+                        t_sz = max(0, getattr(task, 'total_bytes', 0))
+                        total_dl += min(max(0, getattr(task, 'downloaded_bytes', 0)), t_sz) if t_sz > 0 else 0
+                        total_size += t_sz
                     else:
                         # Estimate total size for UI based on largest known file
                         ext = os.path.splitext(task.filename)[1].lower()
@@ -8060,12 +8187,12 @@ class MainWindow(QMainWindow):
             elif any_downloading:
                 batch_status = "Active"
                 
-            prog = (total_dl / total_size * 100) if total_size > 0 else 0
+            prog = clamp_progress((total_dl / total_size * 100) if total_size > 0 else 0.0)
             prog_str = f"{prog:.1f}%"
             if batch_status in ("Extracting...", "Verifying..."):
                 # The whole folder extracts together, so its tasks share one value.
                 known = [p for p in extracting_progress if p is not None]
-                prog = sum(known) / len(known) if known else 0.0
+                prog = clamp_progress(sum(known) / len(known) if known else 0.0)
                 prog_str = f"{prog:.1f}%" if known else "-"
             speed_str = f"{total_speed:.2f} MB/s" if total_speed > 0 else "-"
             size_mb = total_size / (1024*1024)
@@ -8126,6 +8253,16 @@ class MainWindow(QMainWindow):
             # Store the progress and status in the item's data for the custom delegate to paint
             batch_item.setData(0, Qt.ItemDataRole.UserRole, prog)
             batch_item.setData(1, Qt.ItemDataRole.UserRole, batch_status)
+
+        if hasattr(self, "_progress_anim_timer"):
+            needs_anim = any(
+                is_indeterminate_progress_status(t.status, t.extract_progress if t.status in ("Extracting...", "Verifying...") else t.progress)
+                for t in self.tasks
+            )
+            if needs_anim and not self._progress_anim_timer.isActive():
+                self._progress_anim_timer.start()
+            elif not needs_anim and self._progress_anim_timer.isActive():
+                self._progress_anim_timer.stop()
 
         self._reorganize_completed_section(force=False)
         self._check_update_task_done()
@@ -8816,7 +8953,7 @@ class MainWindow(QMainWindow):
                         if dur > 0:
                             task.speed = ((task.downloaded_bytes - w0b) / dur) / (1024 * 1024)
                         if task.total_bytes > 0:
-                            task.progress = (task.downloaded_bytes / task.total_bytes) * 100
+                            task.progress = clamp_progress((task.downloaded_bytes / task.total_bytes) * 100)
 
             task.progress = 100
             task.speed = 0
@@ -8893,7 +9030,7 @@ class MainWindow(QMainWindow):
         def on_progress(done):
             now = time.time()
             task.downloaded_bytes = done
-            task.progress = done / total * 100
+            task.progress = clamp_progress(done / total * 100)
             samples.append((now, done))
             while len(samples) > 1 and now - samples[0][0] > 3:
                 samples.popleft()
@@ -9092,7 +9229,12 @@ class MainWindow(QMainWindow):
                     total_size = int(head_req.headers.get('content-length', 0))
                 except (TypeError, ValueError):
                     total_size = 0
-            task.total_bytes = total_size
+            # Never clobber a previously known total_bytes with 0 (failed HEAD) or
+            # a bogus tiny length smaller than what is already on disk when resuming.
+            if total_size > 0 and (initial_size == 0 or total_size >= initial_size):
+                task.total_bytes = total_size
+            elif total_size > 0 and getattr(task, "total_bytes", 0) <= 0:
+                task.total_bytes = max(total_size, initial_size)
             
             if initial_size > 0 and initial_size == total_size:
                 task.downloaded_bytes = total_size
@@ -9203,7 +9345,7 @@ class MainWindow(QMainWindow):
                                     (task.downloaded_bytes - window_bytes) / window_duration
                                 ) / (1024 * 1024)
                             if task.total_bytes > 0:
-                                task.progress = (task.downloaded_bytes / task.total_bytes) * 100
+                                task.progress = clamp_progress((task.downloaded_bytes / task.total_bytes) * 100)
 
                             if now - last_time > 0.5:
                                 last_time = now
