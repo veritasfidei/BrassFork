@@ -672,6 +672,7 @@ from download_backends import (
     TorrentDownloadBackend,
     detect_backend_type,
 )
+from torrent_engine import TorrentEngine, default_torrent_settings
 from chromium_updater import (
     apply_pending_chromium_update,
     ChromiumUpdaterThread,
@@ -732,6 +733,7 @@ def load_settings():
         "auto_verify_archives": False,
         "auto_check_updates": True,
         "hide_bittorrent_prompt": False,
+        "torrent_settings": default_torrent_settings(),
         "floating_panel_geometries": {},
         "queue_sort_mode": "auto:smart_default"
     }
@@ -1611,6 +1613,7 @@ class SettingsDialog(ThemedModalDialog):
             "auto_verify_archives": self.auto_verify_checkbox.isChecked(),
             "auto_check_updates": self.auto_check_updates_checkbox.isChecked(),
             "hide_bittorrent_prompt": not self.show_bt_prompt_checkbox.isChecked(),
+            "torrent_settings": self.current_settings.get("torrent_settings", default_torrent_settings()),
             "floating_panel_geometries": self.current_settings.get("floating_panel_geometries", {}),
             "queue_sort_mode": self.current_settings.get("queue_sort_mode", "auto:smart_default"),
             "queue_toolbar_v1022_restored": self.current_settings.get("queue_toolbar_v1022_restored", True)
@@ -2480,7 +2483,7 @@ class MainWindow(QMainWindow):
                     target=self.download_worker, args=(t,), daemon=True
                 ).start()
             ),
-            torrent_backend=TorrentDownloadBackend(),
+            torrent_backend=TorrentDownloadBackend(engine=TorrentEngine(torrent_config=self.settings.get("torrent_settings"))),
         )
         self.backend_registry.apply_bandwidth_limit(self.settings.get("bandwidth_limit", 0))
 
