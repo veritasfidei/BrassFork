@@ -1049,6 +1049,15 @@ if _HAS_PYQT6:
             bg_rgba = parse_color_rgba(colors.get("window_bg"), (13, 17, 23, 255))
             painter.fillRect(self.rect(), _to_qcolor(bg_rgba))
 
+        def _attach_backdrop(self):
+            if self._closing_anim or self._backdrop is not None or not self.isVisible():
+                return
+            if self._backdrop_parent is not None and self._backdrop_parent.isVisible():
+                self._backdrop = ModalBackdropOverlay(self._backdrop_parent, max_alpha=MODAL_BACKDROP_ALPHA)
+                self._backdrop.setGeometry(self._backdrop_parent.rect())
+                self._backdrop.raise_()
+                self._backdrop.fade_in(MODAL_FADE_IN_MS)
+
         def showEvent(self, event):
             super().showEvent(event)
             if getattr(self, "_border_overlay", None) is not None:
@@ -1056,9 +1065,10 @@ if _HAS_PYQT6:
                 self._border_overlay.raise_()
             if not self._has_shown:
                 self._has_shown = True
-                if self._backdrop_parent is not None and self._backdrop_parent.isVisible():
-                    self._backdrop = ModalBackdropOverlay(self._backdrop_parent, max_alpha=MODAL_BACKDROP_ALPHA)
-                    self._backdrop.fade_in(MODAL_FADE_IN_MS)
+                self._attach_backdrop()
+                if self._backdrop is None and self._backdrop_parent is not None:
+                    QTimer.singleShot(50, self._attach_backdrop)
+                    QTimer.singleShot(180, self._attach_backdrop)
                 self.setWindowOpacity(0.0)
                 anim = QPropertyAnimation(self, b"windowOpacity", self)
                 anim.setDuration(MODAL_FADE_IN_MS)

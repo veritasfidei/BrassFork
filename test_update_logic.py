@@ -6,6 +6,11 @@ class TestUpdateLogic(unittest.TestCase):
     def test_four_part_version_comparisons(self):
         self.assertTrue(update_logic.is_newer_version("v1.0.2.1", "v1.0.2"))
         self.assertTrue(update_logic.is_newer_version("v1.0.2.2", "v1.0.2.1"))
+        self.assertTrue(update_logic.is_newer_version("v1.0.2.2_01", "v1.0.2.2"))
+        self.assertTrue(update_logic.is_newer_version("1.0.2.2_01", "v1.0.2.2"))
+        self.assertTrue(update_logic.is_newer_version("v1.0.2.2_02", "v1.0.2.2_01"))
+        self.assertTrue(update_logic.is_newer_version("v1.0.2.3", "v1.0.2.2_01"))
+        self.assertFalse(update_logic.is_newer_version("v1.0.2.2_01", "v1.0.2.2_01"))
         self.assertTrue(update_logic.is_newer_version("v1.0.2.10", "v1.0.2.2"))
         self.assertTrue(update_logic.is_newer_version("v1.0.3", "v1.0.2.1"))
         self.assertTrue(update_logic.is_newer_version("v1.1.0", "v1.0.9.9"))

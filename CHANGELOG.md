@@ -2,6 +2,13 @@
 
 All notable changes to **BrassFork** (and its upstream **SilverSpoon** foundation by **billysams21**) are documented in this file.
 
+## [BrassFork v1.0.2.2_01] (Security Hotfix) - 2026-12-19
+
+### Security Hotfix
+* **Playwright Chromium Auto-Updater & Boot Integrity Check (`chromium_updater.py`)**: Keeps BrassFork's Chromium browser continuously patched against security vulnerabilities by checking Google's official Chrome for Testing Stable feed on boot, periodically while running in the tray, and via **Help → Check for Updates** (with strict HTTPS/host allowlisting and zip-slip extraction protection).
+* **Zero-Interruption Staging**: New Chromium builds download and extract silently into `%LOCALAPPDATA%\BrassFork\playwright-chromium\staging\` and activate immediately only when idle; if any download or browser session is active, the atomic swap defers cleanly to the next boot.
+* **First-Boot Setup / Repair Prompt & Lightweight Installer**: Verifies BrassFork's own Chromium folder integrity on every boot (`chrome.exe`, `chrome.dll`, `resources.pak`, `icudtl.dat`, and recorded binary size) and opens a themed **Playwright Chromium Setup / Repair** modal if missing or damaged—eliminating the need to bundle `playwright-chromium` inside the Windows installer.
+
 ## [BrassFork v1.0.2.2] - 2026-12-19
 
 ### Added

@@ -540,6 +540,13 @@ from curl_cffi import requests as curl_requests
 from cf_turnstile import TurnstileSolver
 from PyQt6.QtCore import QMetaObject, Q_ARG
 from update_logic import UpdateCheckerThread, SilentUpdateDownloader
+from chromium_updater import (
+    apply_pending_chromium_update,
+    ChromiumUpdaterThread,
+    ChromiumInstallWorker,
+    has_playwright_chromium,
+    verify_chromium_installation,
+)
 import datetime as _dt
 import scheduler as offpeak
 from ui_style import button_style
@@ -551,7 +558,7 @@ from providers import (
 from extraction import list_archive, is_extracted, run_with_progress, ExtractionCancelled
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
-CURRENT_VERSION = "v1.0.2.2"
+CURRENT_VERSION = "v1.0.2.2_01"
 UPSTREAM_SILVERSPOON_VERSION = "v1.6.0"
 GITHUB_REPO = "veritasfidei/BrassFork"
 
@@ -667,6 +674,139 @@ def format_error_message(error, max_length=160):
     if len(text) > max_length:
         text = text[:max_length].rstrip() + "..."
     return f"{error_type}: {text}"
+
+
+class ChromiumSetupDialog(ThemedModalDialog):
+    """Themed first-boot / missing-browser setup dialog that downloads and
+    installs the latest Stable Chrome for Testing build into %LOCALAPPDATA%."""
+
+    def __init__(self, parent=None, status_code: str = "missing", detail: str = ""):
+        base_dir = getattr(parent, "base_dir", "") if parent is not None else ""
+        icon_path = os.path.join(base_dir, "BrassFork.png") if base_dir else ""
+        if icon_path and not os.path.exists(icon_path):
+            icon_path = os.path.join(base_dir, "BrassFork.ico")
+        is_repair = status_code == "corrupt"
+        super().__init__(
+            title="Playwright Chromium Repair" if is_repair else "Playwright Chromium Setup",
+            theme_spec=get_active_theme(),
+            icon_path=icon_path,
+            parent=parent,
+        )
+        self.setMinimumWidth(480)
+        self._worker = None
+        self.installed_version = None
+
+        layout = self.body_layout
+
+        heading = QLabel(
+            "<b>Playwright Chromium Integrity Check Failed</b>"
+            if is_repair
+            else "<b>Playwright Chromium Required</b>"
+        )
+        heading.setStyleSheet("font-size: 14px; background: transparent;")
+        layout.addWidget(heading)
+
+        reason_html = (
+            f"{detail}<br><br>"
+            "BrassFork can download a fresh, verified Google Chrome for Testing build "
+            "into your user folder right now."
+            if is_repair
+            else "No Playwright Chromium installation was detected for BrassFork.<br><br>"
+            "BrassFork downloads the latest official Google Chrome for Testing build "
+            "directly into your user folder so the installer stays lightweight and "
+            "your browser stays automatically patched."
+        )
+        desc = QLabel(reason_html)
+        desc.setWordWrap(True)
+        desc.setStyleSheet("background: transparent;")
+        layout.addWidget(desc)
+
+        self.status_label = QLabel("Ready to download and install (~150 MB).")
+        self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet("background: transparent; opacity: 0.85;")
+        layout.addWidget(self.status_label)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(False)
+        layout.addWidget(self.progress_bar)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+
+        self.skip_btn = QPushButton("Skip for Now")
+        self.skip_btn.clicked.connect(self._on_skip_or_cancel)
+        btn_row.addWidget(self.skip_btn)
+
+        self.install_btn = QPushButton("Download && Install")
+        self.install_btn.setProperty("accent", True)
+        self.install_btn.setDefault(True)
+        self.install_btn.clicked.connect(self._start_install)
+        btn_row.addWidget(self.install_btn)
+
+        layout.addLayout(btn_row)
+
+    def _start_install(self):
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self.install_btn.setEnabled(False)
+        self.skip_btn.setText("Cancel")
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setRange(0, 0)
+        self.status_label.setText("Connecting to Google Chrome for Testing...")
+
+        self._worker = ChromiumInstallWorker(parent=self)
+        self._worker.progress_changed.connect(self._on_progress)
+        self._worker.install_succeeded.connect(self._on_succeeded)
+        self._worker.install_failed.connect(self._on_failed)
+        self._worker.start()
+
+    def _on_progress(self, text, value, maximum):
+        self.status_label.setText(text)
+        if maximum <= 0:
+            self.progress_bar.setRange(0, 0)
+        else:
+            if self.progress_bar.maximum() != maximum:
+                self.progress_bar.setRange(0, maximum)
+            self.progress_bar.setValue(value)
+
+    def _on_succeeded(self, version):
+        self.installed_version = version
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(100)
+        self.status_label.setText(f"Playwright Chromium {version} is installed and ready.")
+        self.skip_btn.setVisible(False)
+        self.install_btn.setText("Continue")
+        self.install_btn.setEnabled(True)
+        try:
+            self.install_btn.clicked.disconnect()
+        except Exception:
+            pass
+        self.install_btn.clicked.connect(self.accept)
+
+    def _on_failed(self, error_msg):
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.status_label.setText(f"Installation failed: {error_msg}")
+        self.install_btn.setText("Retry")
+        self.install_btn.setEnabled(True)
+        self.skip_btn.setText("Skip for Now")
+        self.skip_btn.setEnabled(True)
+
+    def _on_skip_or_cancel(self):
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.cancel()
+            self.status_label.setText("Cancelling download...")
+            self.skip_btn.setEnabled(False)
+            self._worker.wait(3000)
+        self.reject()
+
+    def closeEvent(self, event):
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.cancel()
+            self._worker.wait(2000)
+        super().closeEvent(event)
 
 
 class WarningDialog(ThemedModalDialog):
@@ -1644,6 +1784,12 @@ class MainWindow(QMainWindow):
         
         self.tasks = []
         self.max_workers = self.settings.get("max_workers", 3)
+        # Apply any staged Chromium security update atomically before starting downloads or browser sessions
+        try:
+            apply_pending_chromium_update()
+        except Exception as _exc:
+            logging.warning("Pending Chromium update swap skipped: %s", _exc)
+
         captcha_timeout = self.settings.get("captcha_timeout", 10)
         self.turnstile_solver = TurnstileSolver(
             timeout=captcha_timeout, show_window=self.settings.get("show_solver_browser", False))
@@ -1666,13 +1812,21 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(900, self._run_boot_auto_start)
         
         # Coordinate first-boot Welcome -> Appearance & Layout Setup sequentially
-        QTimer.singleShot(150, self._run_first_boot_sequence)
+        QTimer.singleShot(250, self._run_first_boot_sequence)
 
+        self._chromium_updater = None
         if sys.platform == "win32" and hasattr(sys, 'frozen'):
             self.update_checker = UpdateCheckerThread(CURRENT_VERSION, GITHUB_REPO, get_settings_path())
             self.update_checker.update_available.connect(self.prompt_update)
             self.update_checker.check_finished.connect(self.update_last_check_time)
             self.update_checker.start()
+            if self._has_installed_chromium():
+                self._start_chromium_update_check(force=False)
+
+        # Periodic silent Chromium security check (12h timer; respects 24h cooldown)
+        self._chromium_check_timer = QTimer(self)
+        self._chromium_check_timer.timeout.connect(lambda: self._start_chromium_update_check(force=False))
+        self._chromium_check_timer.start(12 * 3600 * 1000)
 
         self.manager_thread = threading.Thread(target=self.download_manager, daemon=True)
         self.manager_thread.start()
@@ -2900,6 +3054,21 @@ class MainWindow(QMainWindow):
             self._capture_layout_state()
             save_settings(self.settings)
 
+    def _get_bundled_chromium_dir(self) -> str:
+        app_dir = (
+            os.path.dirname(os.path.abspath(sys.executable))
+            if getattr(sys, "frozen", False)
+            else os.path.dirname(os.path.abspath(__file__))
+        )
+        return os.path.join(app_dir, "playwright-chromium")
+
+    def _has_installed_chromium(self) -> bool:
+        return has_playwright_chromium(bundled_dir=self._get_bundled_chromium_dir())
+
+    def open_chromium_setup_dialog(self, status_code: str = "missing", detail: str = ""):
+        dlg = ChromiumSetupDialog(parent=self, status_code=status_code, detail=detail)
+        dlg.exec()
+
     def _run_first_boot_sequence(self):
         if getattr(self, "_closing", False):
             return
@@ -2910,6 +3079,13 @@ class MainWindow(QMainWindow):
                 self.show_warning_dialog()
             elif step == "appearance_setup":
                 self.open_appearance_setup_dialog(is_first_launch=True)
+        if not getattr(self, "_closing", False):
+            ok, status_code, detail = verify_chromium_installation(
+                bundled_dir=self._get_bundled_chromium_dir()
+            )
+            if not ok:
+                logging.warning("Boot Chromium integrity check failed (%s): %s", status_code, detail)
+                self.open_chromium_setup_dialog(status_code=status_code, detail=detail)
 
     def _maybe_show_first_launch_setup(self):
         if self.settings.get("first_launch_setup_done", False) or getattr(self, "_closing", False):
@@ -3490,14 +3666,15 @@ class MainWindow(QMainWindow):
 
     def show_about_dialog(self):
         html = (
-            f"<h3>BrassFork {CURRENT_VERSION}</h3>"
+            f"<h3>BrassFork {CURRENT_VERSION} (Security Hotfix)</h3>"
             "<p>A modern, customizable bulk downloader for FuckingFast, DataNodes, FileKeeper, BZZHR, and direct links.</p>"
             f"<p><b>Credits:</b> Forked from the <a href='https://github.com/billysams21/SilverSpoon'>SilverSpoon</a> project "
             f"({UPSTREAM_SILVERSPOON_VERSION}), originally created and developed by <b>billysams21</b>.</p>"
             "<p>Licensed under the <b>GNU General Public License v3.0 (GNU GPLv3)</b>, retaining the original SilverSpoon license.</p>"
             "<hr>"
-            f"<h4>What's New in BrassFork {CURRENT_VERSION}:</h4>"
+            f"<h4>What's New in BrassFork {CURRENT_VERSION} (Security Hotfix):</h4>"
             "<ul>"
+            "<li><b>Playwright Chromium Security Auto-Updater &amp; Boot Integrity Check:</b> Automatically checks for and silently installs the latest official Google Chrome for Testing Stable builds into your user folder (with HTTPS/host verification and zip-slip protection), verifies core browser files on every boot, prompts with a themed Setup/Repair wizard if Chromium is missing or damaged, defers swaps to next boot whenever downloads are active, and removes the need to bundle Chromium in the installer.</li>"
             "<li><b>Download Queue Manager:</b> Reorder entire archive folders (macro) and individual parts inside each folder (micro) via drag-and-drop or nudge controls, with resizable columns, Default (Active + Smallest First) auto-sort, and one-click Revert / Reset to Auto-Sort (Queue toolbar, Queue right-click, or File → Manage Queue Order).</li>"
             "<li><b>Pop-Out Modular Windows &amp; Interactive Resize:</b> Right-click any panel (or double-click its handle in Customize Mode) to pop it out into a themed, resizable floating window, with right-click Resize Window mode and automatic dock-back on close.</li>"
             "<li><b>Unified Themed Modals &amp; Menu Effects:</b> Welcome, Appearance &amp; Layout Setup, Settings, Download Scheduler, Queue Manager, Contributing, and About dialogs now share BrassFork's themed title bar, dimmed backdrop overlay, and smooth slow fade-out; top dropdown menus feature subtle translucency, fade-in, and a lighter window dim.</li>"
@@ -3537,8 +3714,48 @@ class MainWindow(QMainWindow):
         dialog.exec()
         save_settings(self.settings)
 
+    def _has_active_downloads_or_browser(self) -> bool:
+        active_statuses = {
+            "Downloading", "Starting", "Connecting", "Resolving",
+            "Extracting", "Verifying", "Solving", "Retrying",
+        }
+        for t in list(getattr(self, "tasks", [])):
+            status = (getattr(t, "status", "") or "").strip()
+            if status in active_statuses or status.startswith(
+                ("Downloading", "Solving", "Resolving", "Extracting", "Verifying")
+            ):
+                return True
+        solver = getattr(self, "turnstile_solver", None)
+        if solver is not None and getattr(solver, "_browser", None) is not None:
+            return True
+        return False
+
+    def _start_chromium_update_check(self, force: bool = False):
+        if getattr(self, "_chromium_updater", None) is not None and self._chromium_updater.isRunning():
+            return
+        app_dir = (
+            os.path.dirname(os.path.abspath(sys.executable))
+            if getattr(sys, "frozen", False)
+            else os.path.dirname(os.path.abspath(__file__))
+        )
+        bundled_dir = os.path.join(app_dir, "playwright-chromium")
+        self._chromium_updater = ChromiumUpdaterThread(
+            is_busy_fn=self._has_active_downloads_or_browser,
+            bundled_dir=bundled_dir,
+            force=force,
+            parent=self,
+        )
+        self._chromium_updater.update_applied.connect(
+            lambda ver: logging.info("Chromium silently updated to %s.", ver)
+        )
+        self._chromium_updater.update_staged.connect(
+            lambda ver: logging.info("Chromium %s staged silently; will apply on next boot.", ver)
+        )
+        self._chromium_updater.start()
+
     def manual_update_check(self):
         self._manual_update_requested = True
+        self._start_chromium_update_check(force=True)
         self.manual_checker = UpdateCheckerThread(CURRENT_VERSION, GITHUB_REPO, get_settings_path(), force=True)
         self.manual_checker.update_available.connect(self.prompt_update)
         self.manual_checker.check_finished.connect(self.update_last_check_time)

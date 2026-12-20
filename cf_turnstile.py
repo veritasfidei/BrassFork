@@ -25,8 +25,17 @@ def find_browsers():
         else os.path.dirname(os.path.abspath(__file__))
     )
     exe = "chrome.exe" if sys.platform == "win32" else "chrome"
+    found = []
+    try:
+        from chromium_updater import get_managed_chromium_exe
+        managed_path = get_managed_chromium_exe()
+        if managed_path and os.path.isfile(managed_path):
+            found.append(managed_path)
+    except Exception:
+        pass
     browser_path = os.path.join(app_dir, "playwright-chromium", exe)
-    found = [browser_path] if os.path.isfile(browser_path) else []
+    if os.path.isfile(browser_path) and browser_path not in found:
+        found.append(browser_path)
     
     # Local Playwright Chromium is the second choice during development.
     la = os.environ.get("LOCALAPPDATA", "")
