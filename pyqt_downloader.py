@@ -758,7 +758,30 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.3"
-INTERNAL_BUILD_NUMBER = 53
+INTERNAL_BUILD_NUMBER = 54
+
+# Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
+QUEUE_COLUMNS = (
+    ("filename", "Filename / Folder", 320, True, False),
+    ("sel", "Sel", 38, True, False),
+    ("status", "Status", 110, True, False),
+    ("progress", "Progress", 110, True, False),
+    ("speed", "Speed", 90, True, False),
+    ("eta", "ETA", 80, True, False),
+    ("size", "Size", 120, True, False),
+    ("seeds", "Seeds", 85, False, True),
+    ("peers", "Peers", 85, False, True),
+    ("up_speed", "Up Speed", 95, False, True),
+    ("ratio", "Ratio", 65, False, True),
+    ("uploaded", "Uploaded", 95, False, False),
+    ("availability", "Availability", 85, False, False),
+    ("tracker", "Tracker", 180, False, False),
+    ("save_path", "Save Path", 210, False, False),
+    ("added_on", "Added On", 135, False, False),
+    ("completed_on", "Completed On", 135, False, False),
+    ("info_hash", "Info Hash", 145, False, False),
+)
+COMMON_BT_COLUMN_KEYS = tuple(c[0] for c in QUEUE_COLUMNS if c[4])
 
 
 def format_build_label(version: str = CURRENT_VERSION, build_number: int = INTERNAL_BUILD_NUMBER) -> str:
@@ -846,6 +869,7 @@ def load_settings():
         "captcha_timeout": 10,
         "show_solver_browser": False,
         "column_widths": {},
+        "visible_columns": {},
         "skip_delete_confirmation": False,
         "show_warning_dialog": True,
         "last_update_check": 0.0,
@@ -864,6 +888,7 @@ def load_settings():
         "auto_check_updates": True,
         "hide_bittorrent_prompt": False,
         "include_torrent_details_in_layouts": False,
+        "show_bt_columns_by_default": False,
         "torrent_settings": default_torrent_settings(),
         "floating_panel_geometries": {},
         "queue_sort_mode": "auto:smart_default"
@@ -2212,6 +2237,18 @@ class SettingsDialog(ThemedModalDialog):
         )
         addon_layout.addWidget(self.include_td_in_layouts_checkbox)
 
+        self.show_bt_columns_checkbox = QCheckBox(
+            "Show common BitTorrent columns in download queue by default"
+        )
+        self.show_bt_columns_checkbox.setToolTip(
+            "When checked (with BitTorrent support installed), automatically displays Seeds, Peers, Up Speed, and Ratio columns in the download queue. "
+            "You can always right-click the download queue column header bar to show or hide any column manually."
+        )
+        self.show_bt_columns_checkbox.setChecked(
+            bool(self.current_settings.get("show_bt_columns_by_default", False))
+        )
+        addon_layout.addWidget(self.show_bt_columns_checkbox)
+
         # Windows Default App registration for .torrent files and magnet: links
         self.bt_assoc_status_label = QLabel("")
         self.bt_assoc_status_label.setWordWrap(True)
@@ -2451,10 +2488,12 @@ class SettingsDialog(ThemedModalDialog):
             self.auto_check_updates_checkbox.setChecked(True)
             self.show_bt_prompt_checkbox.setChecked(True)
             self.include_td_in_layouts_checkbox.setChecked(False)
+            self.show_bt_columns_checkbox.setChecked(False)
             self._load_bt_settings(default_torrent_settings())
             
             # Reset background invisible settings as well
             self.current_settings["column_widths"] = {}
+            self.current_settings["visible_columns"] = {}
             self.current_settings["show_warning_dialog"] = True
 
     def get_updated_settings(self):
@@ -2470,6 +2509,7 @@ class SettingsDialog(ThemedModalDialog):
             "auto_retry_errors": self.auto_retry_checkbox.isChecked(),
             "skip_delete_confirmation": self.skip_delete_checkbox.isChecked(),
             "column_widths": self.current_settings.get("column_widths", {}),
+            "visible_columns": self.current_settings.get("visible_columns", {}),
             "show_warning_dialog": self.current_settings.get("show_warning_dialog", True),
             "last_update_check": self.current_settings.get("last_update_check", 0.0),
             "layout_preset": self.current_settings.get("layout_preset", layout_manager.DEFAULT_PRESET),
@@ -2486,6 +2526,7 @@ class SettingsDialog(ThemedModalDialog):
             "auto_check_updates": self.auto_check_updates_checkbox.isChecked(),
             "hide_bittorrent_prompt": not self.show_bt_prompt_checkbox.isChecked(),
             "include_torrent_details_in_layouts": self.include_td_in_layouts_checkbox.isChecked(),
+            "show_bt_columns_by_default": self.show_bt_columns_checkbox.isChecked(),
             "torrent_settings": self._collect_bt_settings(),
             "floating_panel_geometries": self.current_settings.get("floating_panel_geometries", {}),
             "queue_sort_mode": self.current_settings.get("queue_sort_mode", "auto:smart_default"),
@@ -2615,6 +2656,8 @@ class SettingsDialog(ThemedModalDialog):
         self.bt_cancel_btn.setVisible(False)
         if hasattr(self, "include_td_in_layouts_checkbox"):
             self.include_td_in_layouts_checkbox.setEnabled(bool(installed))
+        if hasattr(self, "show_bt_columns_checkbox"):
+            self.show_bt_columns_checkbox.setEnabled(bool(installed))
         self._refresh_bt_assoc_status()
 
     def _refresh_bt_assoc_status(self):
@@ -2979,6 +3022,13 @@ class DownloadTask:
         self.upload_speed = 0.0
         self.peers = 0
         self.seeds = 0
+        self.total_peers = 0
+        self.total_seeds = 0
+        self.uploaded_bytes = 0
+        self.availability = 0.0
+        self.current_tracker = ""
+        self.added_on = time.time()
+        self.completed_on = 0.0
         self.ratio = 0.0
         self.info_hash = ""
         self.selected_files = None
@@ -3012,6 +3062,10 @@ class DownloadTask:
             "torrent_verified": self.torrent_verified,
             "torrent_extracted": self.torrent_extracted,
             "post_process_note": self.post_process_note,
+            "added_on": self.added_on,
+            "completed_on": self.completed_on,
+            "uploaded_bytes": self.uploaded_bytes,
+            "ratio": self.ratio,
         }
         
     @classmethod
@@ -3032,6 +3086,11 @@ class DownloadTask:
         task.total_bytes = data.get("total_bytes", 0)
         task.progress = data.get("progress", 0.0)
         task.error_message = data.get("error_message", "")
+        if data.get("added_on"):
+            task.added_on = float(data.get("added_on", 0.0))
+        task.completed_on = float(data.get("completed_on", 0.0) or 0.0)
+        task.uploaded_bytes = int(data.get("uploaded_bytes", 0) or 0)
+        task.ratio = float(data.get("ratio", 0.0) or 0.0)
         task.is_update = data.get("is_update", False)
         task.update_version = data.get("update_version")
         task.install_handled = data.get("install_handled", False)
@@ -3803,9 +3862,12 @@ class MainWindow(QMainWindow):
         self._closing = True
         # Capture layout & column widths while window is still valid, then hide immediately
         # so File -> Exit feels instantaneous with zero visible UI freeze.
-        col_widths = {}
+        col_widths = dict(self.settings.get("column_widths") or {})
         for i in range(self.tree.columnCount()):
-            col_widths[str(i)] = self.tree.columnWidth(i)
+            if not self.tree.isColumnHidden(i):
+                w = self.tree.columnWidth(i)
+                if w > 0:
+                    col_widths[str(i)] = w
         self.settings["column_widths"] = col_widths
         if hasattr(self, "_capture_layout_state"):
             self._capture_layout_state()
@@ -4122,34 +4184,21 @@ class MainWindow(QMainWindow):
 
         # MAIN QUEUE TREE
         self.tree = QTreeWidget()
-        self.tree.setColumnCount(7)
-        self.tree.setHeaderLabels(["Filename / Folder", "Sel", "Status", "Progress", "Speed", "ETA", "Size"])
+        self.tree.setColumnCount(len(QUEUE_COLUMNS))
+        self.tree.setHeaderLabels([c[1] for c in QUEUE_COLUMNS])
         self.tree.setItemDelegate(ProgressBarDelegate(self.tree))
 
-        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        self.tree.setColumnWidth(1, 38)
-        self.tree.header().setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-        self.tree.header().setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
-        self.tree.header().setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
-        self.tree.header().setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
-        self.tree.header().setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
+        hdr = self.tree.header()
+        saved_widths = self.settings.get("column_widths", {}) or {}
+        for i, (_ckey, _clbl, default_w, _def_vis, _bt_vis) in enumerate(QUEUE_COLUMNS):
+            hdr.setSectionResizeMode(i, QHeaderView.ResizeMode.Interactive)
+            w = saved_widths.get(str(i))
+            self.tree.setColumnWidth(i, int(w) if (w and int(w) > 0) else default_w)
 
-        saved_widths = self.settings.get("column_widths", {})
-        if saved_widths:
-            for i in range(self.tree.columnCount()):
-                width = saved_widths.get(str(i))
-                if width:
-                    self.tree.setColumnWidth(i, width)
-        else:
-            self.tree.setColumnWidth(0, 320)
-            self.tree.setColumnWidth(2, 110)
-            self.tree.setColumnWidth(3, 110)
-            self.tree.setColumnWidth(4, 90)
-            self.tree.setColumnWidth(5, 80)
-            self.tree.setColumnWidth(6, 120)
-
-        self.tree.header().moveSection(1, 0)
+        hdr.moveSection(1, 0)
+        hdr.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        hdr.customContextMenuRequested.connect(self._show_queue_header_menu)
+        self._apply_queue_column_visibility()
         self.tree.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -5592,6 +5641,70 @@ class MainWindow(QMainWindow):
         if sep_item is not None:
             sep_item.setHidden(not any_completed_visible)
 
+    def _default_queue_column_visibility(self) -> dict:
+        show_bt = bool(
+            self.settings.get("show_bt_columns_by_default", False)
+            and is_libtorrent_installed()
+        )
+        return {
+            key: bool(def_vis or (bt_vis and show_bt))
+            for key, _lbl, _w, def_vis, bt_vis in QUEUE_COLUMNS
+        }
+
+    def _apply_queue_column_visibility(self):
+        defaults = self._default_queue_column_visibility()
+        saved = self.settings.get("visible_columns") or {}
+        for idx, (key, _lbl, default_w, _def_vis, _bt_vis) in enumerate(QUEUE_COLUMNS):
+            if idx == 0:
+                visible = True
+            elif key in saved:
+                visible = bool(saved[key])
+            else:
+                visible = bool(defaults.get(key, False))
+            self.tree.setColumnHidden(idx, not visible)
+            if visible and self.tree.columnWidth(idx) <= 0:
+                self.tree.setColumnWidth(idx, default_w)
+
+    def _set_queue_column_visible(self, col_idx: int, visible: bool, save: bool = True):
+        if col_idx == 0:
+            return
+        key, _lbl, default_w, _def_vis, _bt_vis = QUEUE_COLUMNS[col_idx]
+        self.tree.setColumnHidden(col_idx, not bool(visible))
+        if visible and self.tree.columnWidth(col_idx) <= 0:
+            self.tree.setColumnWidth(col_idx, default_w)
+        vis = dict(self.settings.get("visible_columns") or self._default_queue_column_visibility())
+        vis[key] = bool(visible)
+        self.settings["visible_columns"] = vis
+        if save:
+            save_settings(self.settings)
+
+    def _reset_queue_columns_to_default(self):
+        self.settings["visible_columns"] = {}
+        self._apply_queue_column_visibility()
+        save_settings(self.settings)
+
+    def _show_queue_header_menu(self, position):
+        menu = QMenu(self)
+        for idx, (key, label, _w, _def_vis, _bt_vis) in enumerate(QUEUE_COLUMNS):
+            if idx == 7:
+                menu.addSeparator()
+            act = QAction(label.replace("&", "&&"), menu)
+            act.setCheckable(True)
+            act.setChecked(not self.tree.isColumnHidden(idx))
+            if idx == 0:
+                act.setEnabled(False)
+            else:
+                act.triggered.connect(lambda checked=False, c=idx: self._set_queue_column_visible(c, checked))
+            menu.addAction(act)
+        menu.addSeparator()
+        reset_act = QAction("Reset Columns to Default", menu)
+        reset_act.triggered.connect(self._reset_queue_columns_to_default)
+        menu.addAction(reset_act)
+        try:
+            menu.exec(self.tree.header().mapToGlobal(position))
+        finally:
+            dispose_dialog(menu)
+
     def show_tree_context_menu(self, position):
         item = self.tree.itemAt(position)
         if self._is_separator_item(item):
@@ -6441,6 +6554,7 @@ class MainWindow(QMainWindow):
             dispose_dialog(dialog)
         if accepted and updated is not None:
             old_inc_td = bool(self.settings.get("include_torrent_details_in_layouts", False))
+            old_bt_cols = bool(self.settings.get("show_bt_columns_by_default", False))
             # Merge (not replace) so keys the dialog doesn't manage — e.g. the
             # off-peak "schedule" — are preserved.
             self.settings.update(updated)
@@ -6448,6 +6562,15 @@ class MainWindow(QMainWindow):
             new_inc_td = bool(self.settings.get("include_torrent_details_in_layouts", False))
             if new_inc_td != old_inc_td and self.settings.get("layout_preset", layout_manager.DEFAULT_PRESET) != "Custom":
                 self._toggle_panel_visibility("torrent_details", self._should_default_show_torrent_details())
+            new_bt_cols = bool(self.settings.get("show_bt_columns_by_default", False))
+            if new_bt_cols != old_bt_cols:
+                show_common = bool(new_bt_cols and is_libtorrent_installed())
+                vis = dict(self.settings.get("visible_columns") or self._default_queue_column_visibility())
+                for k in COMMON_BT_COLUMN_KEYS:
+                    vis[k] = show_common
+                self.settings["visible_columns"] = vis
+                self._apply_queue_column_visibility()
+                save_settings(self.settings)
             self.switch_theme(self.settings.get("theme", "Dark"))
             self.max_workers = self.settings.get("max_workers", 3)
             new_timeout = self.settings.get("captcha_timeout", 10)
@@ -7634,6 +7757,76 @@ class MainWindow(QMainWindow):
                 item.setText(5, eta_str)
             if item.text(6) != size_str:
                 item.setText(6, size_str)
+            if task.status in ("Completed", "Completed ✓", "Extracted", "Verified", "Seeding") and not getattr(task, "completed_on", 0.0):
+                task.completed_on = time.time()
+            is_tor = getattr(task, "backend_type", "http") == "torrent"
+            if not self.tree.isColumnHidden(7):
+                if is_tor:
+                    sd = int(getattr(task, "seeds", 0) or 0)
+                    tsd = int(getattr(task, "total_seeds", 0) or 0)
+                    v = f"{sd} ({tsd})" if tsd > 0 else str(sd)
+                else:
+                    v = "-"
+                if item.text(7) != v:
+                    item.setText(7, v)
+            if not self.tree.isColumnHidden(8):
+                if is_tor:
+                    pr = int(getattr(task, "peers", 0) or 0)
+                    tpr = int(getattr(task, "total_peers", 0) or 0)
+                    v = f"{pr} ({tpr})" if tpr > 0 else str(pr)
+                else:
+                    v = "-"
+                if item.text(8) != v:
+                    item.setText(8, v)
+            if not self.tree.isColumnHidden(9):
+                up = float(getattr(task, "upload_speed", 0.0) or 0.0)
+                v = f"{up:.2f} MB/s" if (is_tor and up > 0) else ("0.00 MB/s" if is_tor else "-")
+                if item.text(9) != v:
+                    item.setText(9, v)
+            if not self.tree.isColumnHidden(10):
+                v = f"{float(getattr(task, 'ratio', 0.0) or 0.0):.2f}" if is_tor else "-"
+                if item.text(10) != v:
+                    item.setText(10, v)
+            if not self.tree.isColumnHidden(11):
+                ub = int(getattr(task, "uploaded_bytes", 0) or 0)
+                v = self.format_bytes(ub) if (is_tor and ub > 0) else ("0 B" if is_tor else "-")
+                if item.text(11) != v:
+                    item.setText(11, v)
+            if not self.tree.isColumnHidden(12):
+                av = float(getattr(task, "availability", 0.0) or 0.0)
+                v = f"{av:.3f}" if (is_tor and av > 0) else "-"
+                if item.text(12) != v:
+                    item.setText(12, v)
+            if not self.tree.isColumnHidden(13):
+                tr = str(getattr(task, "current_tracker", "") or "")
+                if is_tor and tr:
+                    try:
+                        v = urllib.parse.urlparse(tr).netloc or tr
+                    except Exception:
+                        v = tr
+                else:
+                    v = "-"
+                if item.text(13) != v:
+                    item.setText(13, v)
+            if not self.tree.isColumnHidden(14):
+                v = str(getattr(task, "save_dir", "") or "-")
+                if item.text(14) != v:
+                    item.setText(14, v)
+            if not self.tree.isColumnHidden(15):
+                ts = float(getattr(task, "added_on", 0.0) or 0.0)
+                v = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts > 0 else "-"
+                if item.text(15) != v:
+                    item.setText(15, v)
+            if not self.tree.isColumnHidden(16):
+                ts = float(getattr(task, "completed_on", 0.0) or 0.0)
+                v = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts > 0 else "-"
+                if item.text(16) != v:
+                    item.setText(16, v)
+            if not self.tree.isColumnHidden(17):
+                ih = str(getattr(task, "info_hash", "") or "")
+                v = ih if (is_tor and ih) else "-"
+                if item.text(17) != v:
+                    item.setText(17, v)
             
             if task.status == "Downloading":
                 global_speed += task.speed
@@ -7792,6 +7985,22 @@ class MainWindow(QMainWindow):
             batch_item.setText(4, speed_str)
             batch_item.setText(5, eta_str)
             batch_item.setText(6, size_str)
+            if batch_item.childCount() == 1:
+                only_child = batch_item.child(0)
+                for c_idx in range(7, len(QUEUE_COLUMNS)):
+                    if not self.tree.isColumnHidden(c_idx):
+                        cv = only_child.text(c_idx)
+                        if batch_item.text(c_idx) != cv:
+                            batch_item.setText(c_idx, cv)
+            elif batch_item.childCount() > 1:
+                for c_idx in range(7, len(QUEUE_COLUMNS)):
+                    if not self.tree.isColumnHidden(c_idx):
+                        if c_idx == 14:
+                            cv = batch_item.child(0).text(14)
+                        else:
+                            cv = "-"
+                        if batch_item.text(c_idx) != cv:
+                            batch_item.setText(c_idx, cv)
             
             # Store the progress and status in the item's data for the custom delegate to paint
             batch_item.setData(0, Qt.ItemDataRole.UserRole, prog)

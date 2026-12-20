@@ -1396,9 +1396,22 @@ class TorrentEngine:
                         task.total_bytes = total_wanted
                     task.peers = int(getattr(st, "num_peers", 0))
                     task.seeds = int(getattr(st, "num_seeds", 0))
+                    num_comp = int(getattr(st, "num_complete", -1))
+                    num_incomp = int(getattr(st, "num_incomplete", -1))
+                    task.total_seeds = num_comp if num_comp >= 0 else 0
+                    task.total_peers = num_incomp if num_incomp >= 0 else 0
                     all_dl = max(1, int(getattr(st, "all_time_download", task.downloaded_bytes) or 0))
                     all_ul = int(getattr(st, "all_time_upload", 0) or 0)
+                    task.uploaded_bytes = all_ul
                     task.ratio = round(all_ul / all_dl, 3) if task.downloaded_bytes > 0 else 0.0
+                    task.availability = float(getattr(st, "distributed_copies", 0.0) or 0.0)
+                    task.current_tracker = str(getattr(st, "current_tracker", "") or "")
+                    added_t = getattr(st, "added_time", 0)
+                    if added_t and not getattr(task, "added_on", 0.0):
+                        task.added_on = float(added_t)
+                    comp_t = getattr(st, "completed_time", 0)
+                    if comp_t:
+                        task.completed_on = float(comp_t)
 
                     ih = _format_info_hash(st)
                     if ih:
