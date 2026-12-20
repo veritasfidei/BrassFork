@@ -751,6 +751,8 @@ class TorrentEngine:
         self._stop_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
         self._last_periodic_resume = time.monotonic()
+        self._banned_ips: set = set()
+        self._first_last_uids: set = set()
 
     def _load_libtorrent(self) -> Any:
         if self._lt is not None:
@@ -862,9 +864,25 @@ class TorrentEngine:
         os.makedirs(save_dir, exist_ok=True)
         atp.save_path = save_dir
 
+        # Always disable libtorrent's internal auto_managed flag so BrassFork's
+        # queue manager (not libtorrent's 30s auto_manage_interval) controls pause/resume.
+        tflags = getattr(lt, "torrent_flags", None)
+        auto_managed_flag = getattr(tflags, "auto_managed", 0)
+        paused_flag = getattr(tflags, "paused", 0)
+        if hasattr(atp, "flags"):
+            try:
+                if auto_managed_flag:
+                    atp.flags &= ~auto_managed_flag
+                if paused_flag:
+                    if getattr(task, "pause_flag", False):
+                        atp.flags |= paused_flag
+                    else:
+                        atp.flags &= ~paused_flag
+            except Exception:
+                pass
+
         # Respect PEX disable flag if configured
         if not self._torrent_config.get("enable_pex", True):
-            tflags = getattr(lt, "torrent_flags", None)
             disable_pex = getattr(tflags, "disable_pex", 0)
             if disable_pex and hasattr(atp, "flags"):
                 try:
@@ -899,7 +917,17 @@ class TorrentEngine:
             existing = self._handles.get(uid)
             if existing is not None and existing.is_valid():
                 try:
+                    task.pause_flag = False
+                    self._disable_auto_managed(existing)
+                    tflags = getattr(self._lt, "torrent_flags", None)
+                    paused_flag = getattr(tflags, "paused", 0)
+                    if paused_flag and hasattr(existing, "unset_flags"):
+                        try:
+                            existing.unset_flags(paused_flag)
+                        except Exception:
+                            pass
                     existing.resume()
+                    self._request_resume_save(existing)
                     task.status = "Downloading"
                     return True
                 except Exception as exc:
@@ -908,8 +936,10 @@ class TorrentEngine:
                     return False
 
             try:
+                task.pause_flag = False
                 atp = self._build_add_params(self._lt, task)
                 handle = self._session.add_torrent(atp)
+                self._disable_auto_managed(handle)
                 self._handles[uid] = handle
                 self._uid_by_handle_key[self._handle_key(handle)] = uid
                 ih = _format_info_hash(handle)
@@ -923,12 +953,59 @@ class TorrentEngine:
                 task.error_message = str(exc)
                 return False
 
+    def _disable_auto_managed(self, handle: Any) -> None:
+        """Ensure libtorrent's auto-manager never overrides BrassFork's pause/resume state."""
+        tflags = getattr(self._lt, "torrent_flags", None)
+        auto_managed = getattr(tflags, "auto_managed", 0)
+        if auto_managed and hasattr(handle, "unset_flags"):
+            try:
+                handle.unset_flags(auto_managed)
+            except Exception:
+                pass
+        if hasattr(handle, "auto_managed"):
+            try:
+                handle.auto_managed(False)
+            except Exception:
+                pass
+
+    def _enforce_pause_handle(self, handle: Any) -> None:
+        """Permanently pause a handle (stripping auto_managed so libtorrent never resumes it)."""
+        self._disable_auto_managed(handle)
+        tflags = getattr(self._lt, "torrent_flags", None)
+        paused_flag = getattr(tflags, "paused", 0)
+        if paused_flag and hasattr(handle, "set_flags"):
+            try:
+                handle.set_flags(paused_flag)
+            except Exception:
+                pass
+        handle.pause()
+
+    def _is_handle_paused(self, st: Any) -> bool:
+        """Check paused state across both libtorrent 1.x (.paused) and 2.x (.flags & paused)."""
+        if bool(getattr(st, "paused", False)):
+            return True
+        tflags = getattr(self._lt, "torrent_flags", None)
+        paused_flag = getattr(tflags, "paused", 0)
+        if paused_flag:
+            st_flags = getattr(st, "flags", 0)
+            try:
+                if int(st_flags) & int(paused_flag):
+                    return True
+            except Exception:
+                pass
+        return False
+
     def pause_task(self, task: Any) -> None:
+        task.pause_flag = True
+        task.speed = 0.0
+        task.upload_speed = 0.0
+        if getattr(task, "status", "") not in ("Cancelled", "Completed", "Extracted"):
+            task.status = "Paused"
         with self._lock:
             handle = self._handles.get(getattr(task, "uid", ""))
             if handle is not None and handle.is_valid():
                 try:
-                    handle.pause()
+                    self._enforce_pause_handle(handle)
                     self._request_resume_save(handle)
                 except Exception as exc:
                     logging.warning("Error pausing torrent %s: %s", task.uid, exc)
@@ -1063,7 +1140,7 @@ class TorrentEngine:
         if limit == 0.0 or task.ratio >= limit:
             try:
                 if handle is not None and handle.is_valid():
-                    handle.pause()
+                    self._enforce_pause_handle(handle)
                     self._request_resume_save(handle)
             except Exception:
                 pass
@@ -1187,7 +1264,17 @@ class TorrentEngine:
                     if name and (not task.filename or task.filename.startswith("magnet:")):
                         task.filename = name
 
-                    if getattr(st, "paused", False):
+                    is_paused = self._is_handle_paused(st)
+                    if getattr(task, "pause_flag", False) and not is_paused:
+                        # Defensive guard against legacy fastresume files or external auto-manage ticks
+                        try:
+                            self._enforce_pause_handle(handle)
+                            is_paused = True
+                        except Exception:
+                            pass
+                    if is_paused:
+                        task.speed = 0.0
+                        task.upload_speed = 0.0
                         if task.status not in PROTECTED_TORRENT_STATUSES:
                             task.status = "Paused"
                     elif getattr(st, "is_seeding", False) or task.progress >= 100.0:
@@ -1204,6 +1291,611 @@ class TorrentEngine:
                             task.status = "Downloading"
                 except Exception as exc:
                     logging.debug("Failed polling torrent %s: %s", uid, exc)
+
+    # ------------------------------------------------------------------
+    # qBittorrent-grade Torrent Inspection & Management APIs
+    # ------------------------------------------------------------------
+    def _get_live_handle(self, task: Any) -> Any:
+        uid = getattr(task, "uid", "") if not isinstance(task, str) else task
+        handle = self._handles.get(uid)
+        if handle is None or not handle.is_valid():
+            return None
+        return handle
+
+    def get_torrent_details(self, task: Any) -> Dict[str, Any]:
+        """Return a rich qBittorrent-style snapshot (General, Trackers, Peers, Files, Web Seeds)."""
+        uid = getattr(task, "uid", "")
+        fallback_hash = getattr(task, "info_hash", "") or ""
+        fallback_save = getattr(task, "save_dir", "") or getattr(task, "base_save_dir", "") or ""
+        details: Dict[str, Any] = {
+            "active": False,
+            "uid": uid,
+            "name": getattr(task, "filename", "") or getattr(task, "folder_name", "") or "Torrent",
+            "info_hash": fallback_hash,
+            "info_hash_v2": "",
+            "save_path": fallback_save,
+            "state_str": getattr(task, "status", "Paused"),
+            "progress": float(getattr(task, "progress", 0.0) or 0.0),
+            "total_size": int(getattr(task, "total_bytes", 0) or 0),
+            "downloaded": int(getattr(task, "downloaded_bytes", 0) or 0),
+            "uploaded": 0,
+            "session_download": 0,
+            "session_upload": 0,
+            "wasted": 0,
+            "ratio": float(getattr(task, "ratio", 0.0) or 0.0),
+            "download_rate": float(getattr(task, "speed", 0.0) or 0.0) * 1024.0 * 1024.0,
+            "upload_rate": float(getattr(task, "upload_speed", 0.0) or 0.0) * 1024.0 * 1024.0,
+            "download_limit": 0,
+            "upload_limit": 0,
+            "num_pieces": 0,
+            "piece_length": 0,
+            "pieces_done": 0,
+            "availability": 0.0,
+            "seeds": int(getattr(task, "seeds", 0) or 0),
+            "total_seeds": 0,
+            "peers": int(getattr(task, "peers", 0) or 0),
+            "total_peers": 0,
+            "active_time": 0,
+            "seeding_time": 0,
+            "sequential": False,
+            "first_last_piece_prio": uid in self._first_last_uids,
+            "super_seeding": False,
+            "private": False,
+            "comment": "",
+            "creator": "",
+            "creation_date": 0,
+            "magnet_uri": self.get_magnet_uri(task),
+            "piece_bins": [],
+            "trackers": [],
+            "peers_list": [],
+            "files": [],
+            "web_seeds": [],
+        }
+
+        with self._lock:
+            handle = self._get_live_handle(task)
+            if handle is None:
+                return details
+
+            details["active"] = True
+            tflags = getattr(self._lt, "torrent_flags", None)
+            try:
+                st = handle.status()
+                details["name"] = getattr(st, "name", "") or details["name"]
+                details["save_path"] = getattr(st, "save_path", "") or details["save_path"]
+                details["progress"] = round(float(getattr(st, "progress", 0.0)) * 100.0, 2)
+                details["total_size"] = int(getattr(st, "total_wanted", 0) or details["total_size"])
+                details["downloaded"] = int(getattr(st, "all_time_download", getattr(st, "total_wanted_done", 0)) or 0)
+                details["uploaded"] = int(getattr(st, "all_time_upload", 0) or 0)
+                details["session_download"] = int(getattr(st, "total_payload_download", getattr(st, "total_download", 0)) or 0)
+                details["session_upload"] = int(getattr(st, "total_payload_upload", getattr(st, "total_upload", 0)) or 0)
+                details["wasted"] = int(getattr(st, "total_failed_bytes", 0) or 0) + int(getattr(st, "total_redundant_bytes", 0) or 0)
+                all_dl = max(1, details["downloaded"])
+                details["ratio"] = round(details["uploaded"] / all_dl, 3) if details["downloaded"] > 0 else 0.0
+                details["download_rate"] = float(getattr(st, "download_payload_rate", getattr(st, "download_rate", 0.0)) or 0.0)
+                details["upload_rate"] = float(getattr(st, "upload_payload_rate", getattr(st, "upload_rate", 0.0)) or 0.0)
+                details["seeds"] = int(getattr(st, "num_seeds", 0) or 0)
+                details["total_seeds"] = int(getattr(st, "list_seeds", getattr(st, "num_complete", 0)) or 0)
+                details["peers"] = int(getattr(st, "num_peers", 0) or 0)
+                details["total_peers"] = int(getattr(st, "list_peers", getattr(st, "num_incomplete", 0)) or 0)
+                details["availability"] = round(float(getattr(st, "distributed_copies", 0.0) or 0.0), 2)
+                details["pieces_done"] = int(getattr(st, "num_pieces", 0) or 0)
+                active_dur = getattr(st, "active_duration", getattr(st, "active_time", 0))
+                seeding_dur = getattr(st, "seeding_duration", getattr(st, "seeding_time", 0))
+                details["active_time"] = int(active_dur.total_seconds()) if hasattr(active_dur, "total_seconds") else int(active_dur or 0)
+                details["seeding_time"] = int(seeding_dur.total_seconds()) if hasattr(seeding_dur, "total_seconds") else int(seeding_dur or 0)
+
+                ih = _format_info_hash(st) or _format_info_hash(handle)
+                if ih:
+                    details["info_hash"] = ih
+                ihs = getattr(st, "info_hashes", None)
+                if ihs is not None and hasattr(ihs, "has_v2") and ihs.has_v2():
+                    try:
+                        details["info_hash_v2"] = str(ihs.v2)
+                    except Exception:
+                        pass
+
+                st_flags = int(getattr(st, "flags", 0) or 0)
+                seq_flag = int(getattr(tflags, "sequential_download", 0) or 0)
+                super_flag = int(getattr(tflags, "super_seeding", 0) or 0)
+                details["sequential"] = bool(st_flags & seq_flag) if seq_flag else bool(getattr(st, "sequential_download", False))
+                details["super_seeding"] = bool(st_flags & super_flag) if super_flag else bool(getattr(st, "super_seeding", False))
+
+                if self._is_handle_paused(st):
+                    details["state_str"] = "Paused"
+                elif getattr(st, "is_seeding", False):
+                    details["state_str"] = "Seeding"
+                else:
+                    details["state_str"] = str(getattr(st, "state", getattr(task, "status", "Downloading")))
+
+                # Downsample piece bitfield into up to 160 bins for fast UI painting
+                pieces = getattr(st, "pieces", None)
+                if pieces is not None:
+                    try:
+                        n_p = len(pieces)
+                        if n_p > 0:
+                            bins = min(160, n_p)
+                            out_bins = []
+                            for b in range(bins):
+                                lo = (b * n_p) // bins
+                                hi = max(lo + 1, ((b + 1) * n_p) // bins)
+                                done_cnt = sum(1 for k in range(lo, hi) if pieces[k])
+                                out_bins.append(done_cnt / float(hi - lo))
+                            details["piece_bins"] = out_bins
+                    except Exception:
+                        pass
+            except Exception as exc:
+                logging.debug("get_torrent_details status error: %s", exc)
+
+            # Per-torrent rate limits
+            try:
+                if hasattr(handle, "download_limit"):
+                    details["download_limit"] = max(0, int(handle.download_limit()))
+                if hasattr(handle, "upload_limit"):
+                    details["upload_limit"] = max(0, int(handle.upload_limit()))
+            except Exception:
+                pass
+
+            # Torrent metadata + files
+            try:
+                ti = handle.torrent_file() if hasattr(handle, "torrent_file") else None
+                if ti is not None:
+                    details["num_pieces"] = int(ti.num_pieces()) if hasattr(ti, "num_pieces") else 0
+                    details["piece_length"] = int(ti.piece_length()) if hasattr(ti, "piece_length") else 0
+                    details["private"] = bool(ti.priv()) if hasattr(ti, "priv") else False
+                    details["comment"] = str(ti.comment() or "") if hasattr(ti, "comment") else ""
+                    details["creator"] = str(ti.creator() or "") if hasattr(ti, "creator") else ""
+                    details["creation_date"] = int(ti.creation_date() or 0) if hasattr(ti, "creation_date") else 0
+                    files_obj = ti.files() if hasattr(ti, "files") else None
+                    if files_obj is not None and hasattr(files_obj, "num_files"):
+                        f_prog = list(handle.file_progress()) if hasattr(handle, "file_progress") else []
+                        f_prio = list(handle.get_file_priorities()) if hasattr(handle, "get_file_priorities") else []
+                        n_files = files_obj.num_files()
+                        for idx in range(n_files):
+                            fsize = max(0, int(files_obj.file_size(idx))) if hasattr(files_obj, "file_size") else 0
+                            fdone = int(f_prog[idx]) if idx < len(f_prog) else 0
+                            fpct = round((fdone * 100.0 / fsize), 1) if fsize > 0 else (100.0 if details["progress"] >= 100.0 else 0.0)
+                            prio = int(f_prio[idx]) if idx < len(f_prio) else 4
+                            details["files"].append({
+                                "index": idx,
+                                "path": str(files_obj.file_path(idx)),
+                                "size": fsize,
+                                "downloaded": fdone,
+                                "progress": min(100.0, max(0.0, fpct)),
+                                "priority": prio,
+                            })
+            except Exception as exc:
+                logging.debug("get_torrent_details files error: %s", exc)
+
+            # Trackers
+            try:
+                if hasattr(handle, "trackers"):
+                    for tr in handle.trackers():
+                        if isinstance(tr, dict):
+                            url = str(tr.get("url", ""))
+                            tier = int(tr.get("tier", 0))
+                            msg = str(tr.get("message", ""))
+                            verified = bool(tr.get("verified", False))
+                            updating = bool(tr.get("updating", False))
+                            fails = int(tr.get("fails", 0))
+                            peers = int(tr.get("scrape_incomplete", -1))
+                            seeds = int(tr.get("scrape_complete", -1))
+                            downloaded = int(tr.get("scrape_downloaded", -1))
+                            next_ann = int(tr.get("next_announce_in", 0) or 0)
+                        else:
+                            url = str(getattr(tr, "url", ""))
+                            tier = int(getattr(tr, "tier", 0))
+                            endpoints = getattr(tr, "endpoints", None) or []
+                            msg = str(getattr(tr, "message", ""))
+                            verified = bool(getattr(tr, "verified", False))
+                            updating = bool(getattr(tr, "updating", False))
+                            fails = int(getattr(tr, "fails", 0))
+                            seeds = int(getattr(tr, "scrape_complete", -1))
+                            peers = int(getattr(tr, "scrape_incomplete", -1))
+                            downloaded = int(getattr(tr, "scrape_downloaded", -1))
+                            next_ann = 0
+                            if endpoints:
+                                ep = endpoints[0]
+                                info_v4 = getattr(ep, "info_hashes", None)
+                                src_ep = info_v4[0] if isinstance(info_v4, (list, tuple)) and info_v4 else ep
+                                msg = str(getattr(src_ep, "message", msg) or msg)
+                                updating = bool(getattr(src_ep, "updating", updating))
+                                fails = int(getattr(src_ep, "fails", fails))
+                                seeds = int(getattr(src_ep, "scrape_complete", seeds))
+                                peers = int(getattr(src_ep, "scrape_incomplete", peers))
+                                downloaded = int(getattr(src_ep, "scrape_downloaded", downloaded))
+                                if hasattr(src_ep, "last_error") and src_ep.last_error and getattr(src_ep.last_error, "value", lambda: 0)():
+                                    msg = msg or str(src_ep.last_error.message())
+                        if updating:
+                            status_str = "Updating..."
+                        elif fails > 0:
+                            status_str = f"Error ({fails} fail)"
+                        elif verified or seeds >= 0 or peers >= 0:
+                            status_str = "Working"
+                        else:
+                            status_str = "Not contacted yet"
+                        details["trackers"].append({
+                            "tier": tier,
+                            "url": url,
+                            "status": status_str,
+                            "seeds": seeds,
+                            "peers": peers,
+                            "downloaded": downloaded,
+                            "next_announce": max(0, next_ann),
+                            "message": msg,
+                        })
+            except Exception as exc:
+                logging.debug("get_torrent_details trackers error: %s", exc)
+
+            # Peers
+            try:
+                if hasattr(handle, "get_peer_info"):
+                    for peer in handle.get_peer_info():
+                        ip_port = getattr(peer, "ip", ("", 0))
+                        ip_str = str(ip_port[0]) if isinstance(ip_port, (tuple, list)) and len(ip_port) >= 1 else str(ip_port)
+                        port_int = int(ip_port[1]) if isinstance(ip_port, (tuple, list)) and len(ip_port) >= 2 else 0
+                        raw_client = getattr(peer, "client", b"")
+                        if isinstance(raw_client, bytes):
+                            client_str = raw_client.decode("utf-8", errors="replace")
+                        else:
+                            client_str = str(raw_client or "")
+                        pflags = int(getattr(peer, "flags", 0) or 0)
+                        flag_chars = []
+                        if pflags & 0x01: flag_chars.append("I")
+                        if pflags & 0x02: flag_chars.append("C")
+                        if pflags & 0x04: flag_chars.append("i")
+                        if pflags & 0x08: flag_chars.append("c")
+                        if pflags & 0x100: flag_chars.append("E")
+                        if pflags & 0x800: flag_chars.append("uTP")
+                        ctype = int(getattr(peer, "connection_type", 0) or 0)
+                        conn_label = {0: "BT", 1: "WebSeed", 2: "HTTPSeed"}.get(ctype, "BT")
+                        details["peers_list"].append({
+                            "ip": ip_str,
+                            "port": port_int,
+                            "client": client_str or "Unknown",
+                            "flags": " ".join(flag_chars),
+                            "progress": round(float(getattr(peer, "progress", 0.0) or 0.0) * 100.0, 1),
+                            "down_speed": float(getattr(peer, "payload_down_speed", getattr(peer, "down_speed", 0.0)) or 0.0),
+                            "up_speed": float(getattr(peer, "payload_up_speed", getattr(peer, "up_speed", 0.0)) or 0.0),
+                            "downloaded": int(getattr(peer, "total_download", 0) or 0),
+                            "uploaded": int(getattr(peer, "total_upload", 0) or 0),
+                            "connection": conn_label,
+                        })
+            except Exception as exc:
+                logging.debug("get_torrent_details peers error: %s", exc)
+
+            # Web seeds (HTTP sources)
+            try:
+                if hasattr(handle, "url_seeds"):
+                    details["web_seeds"] = [str(u) for u in handle.url_seeds()]
+            except Exception:
+                pass
+
+        return details
+
+    def get_magnet_uri(self, task: Any) -> str:
+        with self._lock:
+            handle = self._get_live_handle(task)
+            if handle is not None and self._lt is not None and hasattr(self._lt, "make_magnet_uri"):
+                try:
+                    uri = self._lt.make_magnet_uri(handle)
+                    if uri:
+                        return str(uri)
+                except Exception:
+                    pass
+        link = (getattr(task, "link", "") or "").strip()
+        if link.lower().startswith("magnet:?"):
+            return link
+        ih = (getattr(task, "info_hash", "") or "").strip()
+        if ih:
+            dn = urllib.parse.quote(getattr(task, "filename", "") or "Torrent")
+            return f"magnet:?xt=urn:btih:{ih}&dn={dn}"
+        return ""
+
+    def add_trackers(self, task: Any, urls: Iterable[str]) -> int:
+        added = 0
+        with self._lock:
+            handle = self._get_live_handle(task)
+            if handle is None:
+                return 0
+            existing = set()
+            try:
+                for tr in handle.trackers():
+                    existing.add(tr["url"] if isinstance(tr, dict) else getattr(tr, "url", ""))
+            except Exception:
+                pass
+            for raw in urls:
+                u = (raw or "").strip()
+                if not u or u in existing:
+                    continue
+                if not u.lower().startswith(("http://", "https://", "udp://")):
+                    continue
+                try:
+                    handle.add_tracker({"url": u, "tier": 0})
+                    existing.add(u)
+                    added += 1
+                except Exception as exc:
+                    logging.warning("Failed to add tracker %s: %s", u, exc)
+            if added:
+                try:
+                    handle.force_reannounce()
+                except Exception:
+                    pass
+                self._request_resume_save(handle)
+        return added
+
+    def remove_trackers(self, task: Any, urls: Iterable[str]) -> int:
+        to_remove = {(u or "").strip() for u in urls if (u or "").strip()}
+        if not to_remove:
+            return 0
+        with self._lock:
+            handle = self._get_live_handle(task)
+            if handle is None or not hasattr(handle, "replace_trackers"):
+                return 0
+            try:
+                current = list(handle.trackers())
+                kept = []
+                removed = 0
+                for tr in current:
+                    t_url = tr["url"] if isinstance(tr, dict) else getattr(tr, "url", "")
+                    if t_url in to_remove:
+                        removed += 1
+                    else:
+                        kept.append(tr)
+                if removed:
+                    handle.replace_trackers(kept)
+                    self._request_resume_save(handle)
+                return removed
+            except Exception as exc:
+                logging.warning("Failed to remove trackers: %s", exc)
+                return 0
+
+    def force_reannounce(self, task: Any) -> bool:
+        with self._lock:
+            handle = self._get_live_handle(task)
+            if handle is None:
+                return False
+            try:
+                handle.force_reannounce()
+                if hasattr(handle, "force_dht_announce"):
+                    handle.force_dht_announce()
+                return True
+            except Exception as exc:
+                logging.warning("Force reannounce failed: %s", exc)
+                return False
+
+    def force_recheck(self, task: Any) -> bool:
+        with self._lock:
+            handle = self._get_live_handle(task)
+            if handle is None:
+                return False
+            try:
+                handle.force_recheck()
+                task.status = "Verifying..."
+                return True
+            except Exception as exc:
+                logging.warning("Force recheck failed: %s", exc)
+                return False
+
+    def set_file_priorities(self, task: Any, priorities_by_index: Dict[int, int]) -> bool:
+        if not priorities_by_index:
+            return False
+        with self._lock:
+            handle = self._get_live_handle(task)
+            if handle is None:
+                return False
+            try:
+                for idx, prio in priorities_by_index.items():
+                    clamped = max(0, min(7, int(prio)))
+                    handle.file_priority(int(idx), clamped)
+                if hasattr(handle, "get_file_priorities"):
+                    all_prios = list(handle.get_file_priorities())
+                    task.selected_files = [i for i, p in enumerate(all_prios) if int(p) > 0]
+                self._request_resume_save(handle)
+                return True
+            except Exception as exc:
+                logging.warning("set_file_priorities failed: %s", exc)
+                return False
+
+    def set_torrent_download_limit(self, task: Any, kb_s: int) -> bool:
+        rate_bps = max(0, int(kb_s)) * 1024
+        with self._lock:
+            handle = self._get_live_handle(task)
+            if handle is None or not hasattr(handle, "set_download_limit"):
+                return False
+            try:
+                handle.set_download_limit(rate_bps)
+                self._request_resume_save(handle)
+                return True
+            except Exception as exc:
+                logging.warning("set_torrent_download_limit failed: %s", exc)
+                return False
+
+    def set_torrent_upload_limit(self, task: Any, kb_s: int) -> bool:
+        rate_bps = max(0, int(kb_s)) * 1024
+        with self._lock:
+            handle = self._get_live_handle(task)
+            if handle is None or not hasattr(handle, "set_upload_limit"):
+                return False
+            try:
+                handle.set_upload_limit(rate_bps)
+                self._request_resume_save(handle)
+                return True
+            except Exception as exc:
+                logging.warning("set_torrent_upload_limit failed: %s", exc)
+                return False
+
+    def set_sequential_download(self, task: Any, enabled: bool) -> bool:
+        with self._lock:
+            handle = self._get_live_handle(task)
+            if handle is None:
+                return False
+            try:
+                tflags = getattr(self._lt, "torrent_flags", None)
+                seq_flag = getattr(tflags, "sequential_download", 0)
+                if seq_flag and hasattr(handle, "set_flags") and hasattr(handle, "unset_flags"):
+                    if enabled:
+                        handle.set_flags(seq_flag)
+                    else:
+                        handle.unset_flags(seq_flag)
+                elif hasattr(handle, "set_sequential_download"):
+                    handle.set_sequential_download(bool(enabled))
+                self._request_resume_save(handle)
+                return True
+            except Exception as exc:
+                logging.warning("set_sequential_download failed: %s", exc)
+                return False
+
+    def set_first_last_piece_priority(self, task: Any, enabled: bool) -> bool:
+        uid = getattr(task, "uid", "")
+        with self._lock:
+            handle = self._get_live_handle(task)
+            if handle is None:
+                return False
+            try:
+                ti = handle.torrent_file() if hasattr(handle, "torrent_file") else None
+                if ti is None:
+                    return False
+                files_obj = ti.files()
+                num_pieces = ti.num_pieces()
+                prio_val = 7 if enabled else 4
+                for idx in range(files_obj.num_files()):
+                    fsize = files_obj.file_size(idx)
+                    if fsize <= 0:
+                        continue
+                    first_p = ti.map_file(idx, 0, 1).piece
+                    last_p = ti.map_file(idx, max(0, fsize - 1), 1).piece
+                    for p_idx in {first_p, last_p}:
+                        if 0 <= p_idx < num_pieces:
+                            handle.piece_priority(p_idx, prio_val)
+                if enabled:
+                    self._first_last_uids.add(uid)
+                else:
+                    self._first_last_uids.discard(uid)
+                self._request_resume_save(handle)
+                return True
+            except Exception as exc:
+                logging.warning("set_first_last_piece_priority failed: %s", exc)
+                return False
+
+    def set_super_seeding(self, task: Any, enabled: bool) -> bool:
+        with self._lock:
+            handle = self._get_live_handle(task)
+            if handle is None:
+                return False
+            try:
+                tflags = getattr(self._lt, "torrent_flags", None)
+                ss_flag = getattr(tflags, "super_seeding", 0)
+                if ss_flag and hasattr(handle, "set_flags") and hasattr(handle, "unset_flags"):
+                    if enabled:
+                        handle.set_flags(ss_flag)
+                    else:
+                        handle.unset_flags(ss_flag)
+                elif hasattr(handle, "super_seeding"):
+                    handle.super_seeding(bool(enabled))
+                self._request_resume_save(handle)
+                return True
+            except Exception as exc:
+                logging.warning("set_super_seeding failed: %s", exc)
+                return False
+
+    def add_peers(self, task: Any, endpoints: Iterable[str]) -> int:
+        connected = 0
+        with self._lock:
+            handle = self._get_live_handle(task)
+            if handle is None or not hasattr(handle, "connect_peer"):
+                return 0
+            for raw in endpoints:
+                ep = (raw or "").strip()
+                if not ep:
+                    continue
+                try:
+                    if ep.startswith("[") and "]:" in ep:
+                        ip_part, port_part = ep[1:].split("]:", 1)
+                    elif ":" in ep:
+                        ip_part, port_part = ep.rsplit(":", 1)
+                    else:
+                        continue
+                    port = int(port_part.strip())
+                    if not (1 <= port <= 65535):
+                        continue
+                    handle.connect_peer((ip_part.strip(), port))
+                    connected += 1
+                except Exception as exc:
+                    logging.debug("Failed to connect peer %s: %s", ep, exc)
+        return connected
+
+    def ban_peer(self, ip: str) -> bool:
+        ip_clean = (ip or "").strip()
+        if not ip_clean:
+            return False
+        with self._lock:
+            if self._session is None or self._lt is None or not hasattr(self._lt, "ip_filter"):
+                return False
+            try:
+                self._banned_ips.add(ip_clean)
+                ipf = self._lt.ip_filter()
+                for banned in self._banned_ips:
+                    try:
+                        ipf.add_rule(banned, banned, 1)
+                    except Exception:
+                        pass
+                self._session.set_ip_filter(ipf)
+                return True
+            except Exception as exc:
+                logging.warning("ban_peer failed for %s: %s", ip_clean, exc)
+                return False
+
+    def add_web_seed(self, task: Any, url: str) -> bool:
+        u = (url or "").strip()
+        if not u.lower().startswith(("http://", "https://")):
+            return False
+        with self._lock:
+            handle = self._get_live_handle(task)
+            if handle is None or not hasattr(handle, "add_url_seed"):
+                return False
+            try:
+                handle.add_url_seed(u)
+                self._request_resume_save(handle)
+                return True
+            except Exception as exc:
+                logging.warning("add_web_seed failed: %s", exc)
+                return False
+
+    def remove_web_seed(self, task: Any, url: str) -> bool:
+        u = (url or "").strip()
+        if not u:
+            return False
+        with self._lock:
+            handle = self._get_live_handle(task)
+            if handle is None or not hasattr(handle, "remove_url_seed"):
+                return False
+            try:
+                handle.remove_url_seed(u)
+                self._request_resume_save(handle)
+                return True
+            except Exception as exc:
+                logging.warning("remove_web_seed failed: %s", exc)
+                return False
+
+    def move_torrent_storage(self, task: Any, new_dir: str) -> bool:
+        if not new_dir:
+            return False
+        dest = os.path.abspath(new_dir)
+        os.makedirs(dest, exist_ok=True)
+        with self._lock:
+            handle = self._get_live_handle(task)
+            if handle is None or not hasattr(handle, "move_storage"):
+                return False
+            try:
+                handle.move_storage(dest)
+                task.save_dir = dest
+                task.base_save_dir = dest
+                self._request_resume_save(handle)
+                return True
+            except Exception as exc:
+                logging.warning("move_torrent_storage failed: %s", exc)
+                return False
 
     def get_aggregate_download_bps(self) -> float:
         with self._lock:

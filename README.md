@@ -25,7 +25,7 @@
 ### Native BitTorrent Client (`libtorrent >= 2.1.3`)
 - **Slim On-Demand Install**: `libtorrent` is never bundled in the installer. Paste a `magnet:` link, open a `.torrent` file, or visit **File → Settings → BitTorrent** to download and verify it automatically from PyPI into your user folder.
 - **Privacy & Security Hardening**: VPN / network interface kill-switch binding (`bind_interface`) with a live status pill, forced MSE/PE transport encryption, SOCKS5/HTTP proxy support (with authentication and DNS-leak prevention enabled by default), anonymous mode, Windows default-app registration (`.torrent` & `magnet:`), single-instance authenticated loopback IPC, and strict path-traversal/symlink/ADS guards.
-- **Fair-Share Seeding & Post-Processing Harmony**: Defaults to a **1.00 (1:1)** seeding ratio (customizable in Settings), displays inline swarm stats (`peers/seeds`, upload speed, ratio tooltips) with zero extra columns, includes a multi-file **Torrent File Picker**, right-click **Stop Seeding**, **Copy Info Hash**, and safe **Remove & Delete Files…**, and plugs directly into BrassFork's integrity verification and nested 7-Zip extraction pipeline.
+- **Queue & Post-Processing Integration**: Displays inline swarm stats (`peers/seeds`, upload speed, ratio tooltips) with zero extra columns, includes a multi-file **Torrent File Picker**, configurable seeding limits, right-click **Stop Seeding**, **Copy Info Hash**, and safe **Remove & Delete Files…**, and plugs directly into BrassFork's integrity verification and nested 7-Zip extraction pipeline.
 
 ### All-Purpose Direct & Bulk File-Host Downloading
 - **Direct Links & Multi-Connection Acceleration**: Download any direct HTTP/HTTPS URL over parallel segmented connections with pause/resume, bandwidth limiting, off-peak scheduling, and automatic or manual archive extraction (7-Zip / WinRAR / bundled `7z.exe`).
@@ -65,7 +65,7 @@
 </p>
 
 ### Background Mode, Auto-Start & Silent Updates
-- **Close to System Tray**: Optional setting in **File → Settings** so closing the window hides BrassFork to the tray and keeps downloads and seeding running in the background.
+- **Close to System Tray**: Optional setting in **File → Settings** so closing the window hides BrassFork to the tray and keeps downloads running in the background.
 - **Auto-Start on Launch**: Right-click individual downloads or folders to auto-start them on boot, or enable global auto-start in Settings.
 - **Silent Updates & SilverSpoon Migration**: **Help → Check for Updates...** checks GitHub Releases over verified HTTPS hosts and updates BrassFork silently in the background. Existing SilverSpoon settings (`~/.silverspoon_settings.json`) and queue history (`~/.silverspoon_history.json`) are imported automatically.
 
