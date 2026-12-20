@@ -1,15 +1,75 @@
-"""Unit tests for shared HTTP/Torrent download backend abstraction."""
+"""Unit tests for Task 2: shared HTTP/Torrent download backend abstraction & lifecycle."""
 
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 from download_backends import (
+    ACTIVE_TRANSFER_STATUSES,
     BackendRegistry,
     BackendType,
     HttpDownloadBackend,
     TorrentDownloadBackend,
     detect_backend_type,
 )
+
+
+def _make_task(link: str, status: str = "Pending", speed: float = 0.0):
+    return SimpleNamespace(
+        link=link,
+        backend_type=detect_backend_type(link),
+        status=status,
+        speed=speed,
+        upload_speed=0.0,
+        peers=0,
+        seeds=0,
+        ratio=0.0,
+        pause_flag=False,
+        cancel_flag=False,
+        error_message="",
+    )
+
+
+class _MockTorrentEngine:
+    def __init__(self):
+        self.started = []
+        self.paused = []
+        self.cancelled = []
+        self.removed = []
+        self.polled = 0
+        self.limit = None
+        self.shut_down = False
+        self.agg_bps = 8.0 * 1024.0 * 1024.0
+
+    def start_task(self, task):
+        self.started.append(task)
+        task.status = "Downloading"
+        return True
+
+    def pause_task(self, task):
+        self.paused.append(task)
+
+    def cancel_task(self, task):
+        self.cancelled.append(task)
+
+    def remove_task(self, task, delete_files=False):
+        self.removed.append((task, delete_files))
+
+    def poll_tasks(self, tasks):
+        self.polled += 1
+        for t in tasks:
+            t.peers = 14
+            t.seeds = 6
+            t.speed = 8.0
+
+    def apply_bandwidth_limit(self, limit_mb_s):
+        self.limit = limit_mb_s
+
+    def get_aggregate_download_bps(self):
+        return self.agg_bps
+
+    def shutdown(self):
+        self.shut_down = True
 
 
 class TestDownloadBackends(unittest.TestCase):
@@ -23,23 +83,73 @@ class TestDownloadBackends(unittest.TestCase):
         self.assertEqual(detect_backend_type("https://example.com/archive.part1.rar"), BackendType.HTTP)
         self.assertEqual(detect_backend_type(""), BackendType.HTTP)
 
-    def test_registry_routing_bandwidth_and_throughput_aggregation(self):
+    def test_http_backend_lifecycle_start_pause_cancel(self):
+        launched = []
+        http_b = HttpDownloadBackend(worker_starter=lambda t: launched.append(t))
+        reg = BackendRegistry(http_backend=http_b)
+
+        task = _make_task("https://example.com/game.part1.rar", status="Pending")
+        self.assertTrue(reg.start_task(task))
+        self.assertEqual(launched, [task])
+        self.assertEqual(task.status, "Starting...")
+        self.assertIn(task.status, ACTIVE_TRANSFER_STATUSES)
+
+        task.status = "Downloading"
+        reg.pause_task(task)
+        self.assertTrue(task.pause_flag)
+        self.assertEqual(task.status, "Pausing...")
+
+        task.status = "Downloading"
+        reg.cancel_task(task)
+        self.assertTrue(task.cancel_flag)
+        self.assertEqual(task.status, "Cancelled")
+
+    def test_torrent_backend_fails_cleanly_when_not_installed(self):
         with tempfile.TemporaryDirectory() as empty_root:
-            http_b = HttpDownloadBackend(speed_provider=lambda: 12_500_000.0)
             tor_b = TorrentDownloadBackend(install_root=empty_root)
-            reg = BackendRegistry(http_backend=http_b, torrent_backend=tor_b)
+            reg = BackendRegistry(torrent_backend=tor_b)
 
-            self.assertIs(reg.route_source("https://example.com/a.rar"), http_b)
-            self.assertIs(reg.route_source("magnet:?xt=urn:btih:abc"), tor_b)
-            self.assertTrue(http_b.is_available())
-            self.assertFalse(reg.is_torrent_ready())
+            task = _make_task("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+            self.assertFalse(reg.start_task(task))
+            self.assertEqual(task.status, "Error")
+            self.assertIn("File -> Settings -> BitTorrent", task.error_message)
 
-            reg.apply_bandwidth_limit(25.0)
-            self.assertEqual(http_b.bandwidth_limit_mb_s, 25.0)
-            self.assertEqual(tor_b.bandwidth_limit_mb_s, 25.0)
-            self.assertAlmostEqual(reg.total_download_bps(), 12_500_000.0)
+    def test_mixed_http_and_torrent_registry_dispatch_polling_and_shutdown(self):
+        engine = _MockTorrentEngine()
+        http_b = HttpDownloadBackend()
+        tor_b = TorrentDownloadBackend()
+        tor_b.is_available = lambda: True  # Simulate installed libtorrent
+        tor_b.attach_engine(engine)
+        reg = BackendRegistry(http_backend=http_b, torrent_backend=tor_b)
 
-            reg.shutdown_all()
+        http_task = _make_task("https://example.com/a.rar", status="Downloading", speed=4.0)
+        tor_task = _make_task("magnet:?xt=urn:btih:abc", status="Pending")
+
+        self.assertTrue(reg.start_task(tor_task))
+        self.assertEqual(engine.started, [tor_task])
+        self.assertEqual(tor_task.status, "Downloading")
+
+        reg.poll_all([http_task, tor_task])
+        self.assertEqual(engine.polled, 1)
+        self.assertEqual(tor_task.peers, 14)
+        self.assertEqual(tor_task.seeds, 6)
+
+        reg.apply_bandwidth_limit(30.0)
+        self.assertEqual(http_b.bandwidth_limit_mb_s, 30.0)
+        self.assertEqual(engine.limit, 30.0)
+
+        # 4.0 MB/s HTTP + 8.0 MB/s Torrent = 12.0 MB/s combined
+        self.assertAlmostEqual(reg.total_download_mb_s([http_task, tor_task]), 12.0, places=3)
+
+        reg.pause_task(tor_task)
+        self.assertEqual(engine.paused, [tor_task])
+        self.assertEqual(tor_task.status, "Paused")
+
+        reg.remove_task(tor_task, delete_files=True)
+        self.assertEqual(engine.removed, [(tor_task, True)])
+
+        reg.shutdown_all()
+        self.assertTrue(engine.shut_down)
 
 
 if __name__ == "__main__":

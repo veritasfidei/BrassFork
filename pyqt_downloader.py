@@ -665,6 +665,7 @@ from libtorrent_installer import (
     uninstall_libtorrent,
 )
 from download_backends import (
+    ACTIVE_TRANSFER_STATUSES,
     BackendRegistry,
     HttpDownloadBackend,
     TorrentDownloadBackend,
@@ -1924,6 +1925,13 @@ class DownloadTask:
         self.install_handled = False
         self.auto_start = False
         self.backend_type = detect_backend_type(self.link)
+        # Optional BitTorrent telemetry/metadata (unused for HTTP tasks)
+        self.upload_speed = 0.0
+        self.peers = 0
+        self.seeds = 0
+        self.ratio = 0.0
+        self.info_hash = ""
+        self.selected_files = None
 
         # Extraction progress (0-100) while status is "Extracting...", or None
         # when the extractor doesn't report one. Not persisted.
@@ -1945,7 +1953,9 @@ class DownloadTask:
             "install_handled": self.install_handled,
             "filename": self.filename,
             "auto_start": self.auto_start,
-            "backend_type": self.backend_type
+            "backend_type": self.backend_type,
+            "info_hash": self.info_hash,
+            "selected_files": self.selected_files
         }
         
     @classmethod
@@ -1971,6 +1981,8 @@ class DownloadTask:
         task.install_handled = data.get("install_handled", False)
         task.auto_start = bool(data.get("auto_start", False))
         task.backend_type = data.get("backend_type") or detect_backend_type(task.link)
+        task.info_hash = data.get("info_hash", "") or ""
+        task.selected_files = data.get("selected_files")
         # A name taken from the server (links like bzzhr.to/<id> carry none).
         if data.get("filename") and data["filename"] != task.filename:
             task.filename = data["filename"]
@@ -2462,7 +2474,11 @@ class MainWindow(QMainWindow):
         self._boot_sequence_scheduled = False
         activate_installed_libtorrent()
         self.backend_registry = BackendRegistry(
-            http_backend=HttpDownloadBackend(),
+            http_backend=HttpDownloadBackend(
+                worker_starter=lambda t: threading.Thread(
+                    target=self.download_worker, args=(t,), daemon=True
+                ).start()
+            ),
             torrent_backend=TorrentDownloadBackend(),
         )
         self.backend_registry.apply_bandwidth_limit(self.settings.get("bandwidth_limit", 0))
@@ -2653,6 +2669,8 @@ class MainWindow(QMainWindow):
             self._capture_layout_state()
         save_settings(self.settings)
         offpeak.allow_sleep()
+        if hasattr(self, "backend_registry"):
+            self.backend_registry.shutdown_all()
         self.turnstile_solver.stop()
         event.accept()
         app = QApplication.instance()
@@ -5305,20 +5323,11 @@ class MainWindow(QMainWindow):
 
     def pause_selected(self):
         for task in self.get_selected_tasks():
-            if task.status in ("Downloading", "Pending", "Starting..."):
-                task.pause_flag = True
-                task.status = "Pausing..." if task.status == "Downloading" else "Paused"
+            self.backend_registry.pause_task(task)
 
     def cancel_selected(self):
         for task in self.get_selected_tasks():
-            if task.status == "Extracting...":
-                # extract_folder notices within ~0.2 s, kills the extractor
-                # and sets "Extract Cancelled" (the download itself is kept).
-                task.cancel_flag = True
-            elif task.status in ("Downloading", "Pending", "Paused", "Starting...", "Queued"):
-                task.cancel_flag = True
-                task.pause_flag = False
-                task.status = "Cancelled"
+            self.backend_registry.cancel_task(task)
 
     def retry_selected(self):
         for task in self.get_selected_tasks():
@@ -5492,6 +5501,8 @@ class MainWindow(QMainWindow):
             return f"{s}s"
 
     def update_ui(self):
+        if hasattr(self, "backend_registry"):
+            self.backend_registry.poll_all(self.tasks)
         global_speed = 0.0
         
         # Update individual tasks
@@ -5686,22 +5697,24 @@ class MainWindow(QMainWindow):
         self._check_update_task_done()
 
     def download_manager(self):
-        while True:
-            # CAPTCHA resolution belongs to the same worker slot as the actual
-            # transfer. Otherwise each resolving task stops counting as active
-            # and the manager can exceed the configured concurrency limit.
+        while not getattr(self, "_closing", False):
+            # Poll pull-based backends (e.g. BitTorrent) for state transitions
+            if hasattr(self, "backend_registry"):
+                self.backend_registry.poll_all(self.tasks)
+
+            # CAPTCHA resolution and torrent metadata belong to the same worker
+            # slot as the actual transfer so we respect max_workers uniformly.
             active = sum(
                 1 for t in self.tasks
-                if t.status in ("Downloading", "Starting...", "Solving CAPTCHA...", "Waiting for you to solve CAPTCHA")
+                if t.status in ACTIVE_TRANSFER_STATUSES
             )
             if active < self.max_workers:
                 for task in self.tasks:
                     if task.status == "Pending":
-                        task.status = "Starting..."
-                        threading.Thread(target=self.download_worker, args=(task,), daemon=True).start()
-                        active += 1
-                        if active >= self.max_workers:
-                            break
+                        if self.backend_registry.start_task(task):
+                            active += 1
+                            if active >= self.max_workers:
+                                break
             
             # Check for optional auto-verification after download
             if self.settings.get("auto_verify_archives", False):
