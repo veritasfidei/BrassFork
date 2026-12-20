@@ -2,5 +2,5 @@ curl_cffi>=0.7,<1.0
 # pre-1.0, minor bumps can break the CAPTCHA solver
 nodriver>=0.50,<0.51
 PyQt6>=6.11.0
-# 2.1.3+ ships official cp312 win_amd64 wheels and security fixes
-libtorrent>=2.1.3,<3.0
+# Optional BitTorrent support (libtorrent>=2.1.3) is downloaded on demand via
+# File -> Settings -> BitTorrent so the main installer stays lightweight.

@@ -657,6 +657,19 @@ from curl_cffi import requests as curl_requests
 from cf_turnstile import TurnstileSolver
 from PyQt6.QtCore import QMetaObject, Q_ARG
 from update_logic import UpdateCheckerThread, SilentUpdateDownloader
+from libtorrent_installer import (
+    LibtorrentInstallWorker,
+    activate_installed_libtorrent,
+    get_libtorrent_status,
+    is_libtorrent_installed,
+    uninstall_libtorrent,
+)
+from download_backends import (
+    BackendRegistry,
+    HttpDownloadBackend,
+    TorrentDownloadBackend,
+    detect_backend_type,
+)
 from chromium_updater import (
     apply_pending_chromium_update,
     ChromiumUpdaterThread,
@@ -716,6 +729,7 @@ def load_settings():
         "auto_start_on_boot": False,
         "auto_verify_archives": False,
         "auto_check_updates": True,
+        "hide_bittorrent_prompt": False,
         "floating_panel_geometries": {},
         "queue_sort_mode": "auto:smart_default"
     }
@@ -1149,6 +1163,139 @@ class ChromiumSetupDialog(ThemedModalDialog):
         super().closeEvent(event)
 
 
+class BitTorrentSetupDialog(ThemedModalDialog):
+    """Optional setup prompt offering on-demand BitTorrent support."""
+
+    def __init__(self, parent=None):
+        base_dir = getattr(parent, "base_dir", "") if parent is not None else ""
+        icon_path = os.path.join(base_dir, "BrassFork.png") if base_dir else ""
+        if icon_path and not os.path.exists(icon_path):
+            icon_path = os.path.join(base_dir, "BrassFork.ico")
+        super().__init__(
+            title="BitTorrent Support",
+            theme_spec=get_active_theme(),
+            icon_path=icon_path,
+            parent=parent,
+        )
+        self.setMinimumWidth(480)
+        self._worker = None
+        self.installed_version = None
+
+        layout = self.body_layout
+
+        heading = QLabel("<b>Planning to download torrents?</b>")
+        heading.setStyleSheet("font-size: 14px; background: transparent;")
+        layout.addWidget(heading)
+
+        desc = QLabel(
+            "BrassFork can download optional BitTorrent support (~5 MB) so you can "
+            "open magnet links and .torrent files right inside the app.<br><br>"
+            "If you only use BrassFork for regular downloads, you can skip this—"
+            "you can always install or remove it later in <b>File &rarr; Settings &rarr; BitTorrent</b>."
+        )
+        desc.setWordWrap(True)
+        desc.setStyleSheet("background: transparent;")
+        layout.addWidget(desc)
+
+        self.status_label = QLabel("Ready to download and install (~5 MB).")
+        self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet("background: transparent; opacity: 0.85;")
+        layout.addWidget(self.status_label)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(False)
+        layout.addWidget(self.progress_bar)
+
+        self.dont_show_checkbox = QCheckBox("Don't show this again")
+        self.dont_show_checkbox.setChecked(False)
+        layout.addWidget(self.dont_show_checkbox)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+
+        self.later_btn = QPushButton("Maybe Later")
+        self.later_btn.clicked.connect(self._on_later_or_cancel)
+        btn_row.addWidget(self.later_btn)
+
+        self.install_btn = QPushButton("Download && Install")
+        self.install_btn.setProperty("accent", True)
+        self.install_btn.setDefault(True)
+        self.install_btn.clicked.connect(self._start_install)
+        btn_row.addWidget(self.install_btn)
+
+        layout.addLayout(btn_row)
+
+    @property
+    def dont_show_again(self) -> bool:
+        return self.dont_show_checkbox.isChecked()
+
+    def _start_install(self):
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self.install_btn.setEnabled(False)
+        self.dont_show_checkbox.setEnabled(False)
+        self.later_btn.setText("Cancel")
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setRange(0, 0)
+        self.status_label.setText("Starting download...")
+
+        self._worker = LibtorrentInstallWorker(parent=self)
+        self._worker.progress_changed.connect(self._on_progress)
+        self._worker.install_succeeded.connect(self._on_succeeded)
+        self._worker.install_failed.connect(self._on_failed)
+        self._worker.start()
+
+    def _on_progress(self, text, value, maximum):
+        self.status_label.setText(text)
+        if maximum <= 0:
+            self.progress_bar.setRange(0, 0)
+        else:
+            if self.progress_bar.maximum() != maximum:
+                self.progress_bar.setRange(0, maximum)
+            self.progress_bar.setValue(value)
+
+    def _on_succeeded(self, version):
+        self.installed_version = version
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(100)
+        self.status_label.setText(f"BitTorrent support (v{version}) is installed and ready.")
+        self.dont_show_checkbox.setVisible(False)
+        self.later_btn.setVisible(False)
+        self.install_btn.setText("Continue")
+        self.install_btn.setEnabled(True)
+        try:
+            self.install_btn.clicked.disconnect()
+        except Exception:
+            pass
+        self.install_btn.clicked.connect(self.accept)
+
+    def _on_failed(self, error_msg):
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.status_label.setText(f"Installation failed: {error_msg}")
+        self.install_btn.setText("Retry")
+        self.install_btn.setEnabled(True)
+        self.dont_show_checkbox.setEnabled(True)
+        self.later_btn.setText("Maybe Later")
+        self.later_btn.setEnabled(True)
+
+    def _on_later_or_cancel(self):
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.request_cancel()
+            self.status_label.setText("Cancelling download...")
+            self.later_btn.setEnabled(False)
+            self._worker.wait(3000)
+        self.reject()
+
+    def closeEvent(self, event):
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.request_cancel()
+            self._worker.wait(2000)
+        super().closeEvent(event)
+
+
 class WarningDialog(ThemedModalDialog):
     def __init__(self, settings, parent=None):
         base_dir = getattr(parent, "base_dir", "") if parent is not None else ""
@@ -1223,12 +1370,17 @@ class SettingsDialog(ThemedModalDialog):
             icon_path=icon_path,
             parent=parent,
         )
-        self.setMinimumWidth(440)
+        self.setMinimumWidth(500)
         
         self.current_settings = current_settings
-        
-        layout = QFormLayout()
-        self.body_layout.addLayout(layout)
+        self._bt_worker = None
+
+        self.tabs = QTabWidget()
+        self.body_layout.addWidget(self.tabs)
+
+        general_tab = QWidget()
+        layout = QFormLayout(general_tab)
+        self.tabs.addTab(general_tab, "General")
         
         # Save Directory
         dir_layout = QHBoxLayout()
@@ -1326,13 +1478,74 @@ class SettingsDialog(ThemedModalDialog):
             "You will only be notified if an update is available.")
         layout.addRow("Check for updates on startup:", self.auto_check_updates_checkbox)
         
-        # Buttons
+        # BitTorrent Tab
+        bt_tab = QWidget()
+        bt_layout = QVBoxLayout(bt_tab)
+        bt_layout.setSpacing(10)
+
+        bt_title = QLabel("<b>BitTorrent Support</b>")
+        bt_title.setStyleSheet("font-size: 13px; background: transparent;")
+        bt_layout.addWidget(bt_title)
+
+        bt_desc = QLabel(
+            "Optional add-on for opening magnet links and .torrent files directly in BrassFork. "
+            "Kept separate from the main installer so BrassFork stays lightweight if you don't use torrents."
+        )
+        bt_desc.setWordWrap(True)
+        bt_desc.setStyleSheet("background: transparent;")
+        bt_layout.addWidget(bt_desc)
+
+        self.bt_status_label = QLabel("")
+        self.bt_status_label.setWordWrap(True)
+        self.bt_status_label.setStyleSheet("background: transparent;")
+        bt_layout.addWidget(self.bt_status_label)
+
+        self.bt_progress_bar = QProgressBar()
+        self.bt_progress_bar.setRange(0, 100)
+        self.bt_progress_bar.setValue(0)
+        self.bt_progress_bar.setVisible(False)
+        bt_layout.addWidget(self.bt_progress_bar)
+
+        bt_btn_row = QHBoxLayout()
+        self.bt_install_btn = QPushButton("Download && Install")
+        self.bt_install_btn.setProperty("accent", True)
+        self.bt_install_btn.clicked.connect(self._start_bt_install)
+        bt_btn_row.addWidget(self.bt_install_btn)
+
+        self.bt_cancel_btn = QPushButton("Cancel")
+        self.bt_cancel_btn.setVisible(False)
+        self.bt_cancel_btn.clicked.connect(self._cancel_bt_install)
+        bt_btn_row.addWidget(self.bt_cancel_btn)
+
+        self.bt_uninstall_btn = QPushButton("Uninstall")
+        self.bt_uninstall_btn.clicked.connect(self._uninstall_bt)
+        bt_btn_row.addWidget(self.bt_uninstall_btn)
+        bt_btn_row.addStretch()
+        bt_layout.addLayout(bt_btn_row)
+
+        self.show_bt_prompt_checkbox = QCheckBox("Ask to install BitTorrent support on startup if not installed")
+        self.show_bt_prompt_checkbox.setChecked(not self.current_settings.get("hide_bittorrent_prompt", False))
+        bt_layout.addWidget(self.show_bt_prompt_checkbox)
+
+        bt_note = QLabel(
+            "Network interface binding (VPN kill-switch), encryption, proxy, and seeding limits "
+            "will appear here once BitTorrent downloads are enabled."
+        )
+        bt_note.setWordWrap(True)
+        bt_note.setStyleSheet("background: transparent; opacity: 0.75;")
+        bt_layout.addWidget(bt_note)
+        bt_layout.addStretch()
+
+        self.tabs.addTab(bt_tab, "BitTorrent")
+        self._refresh_bt_tab_state()
+
+        # Buttons (shared below tabs)
         button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         self.reset_btn = button_box.addButton("Reset Defaults", QDialogButtonBox.ButtonRole.ResetRole)
         self.reset_btn.clicked.connect(self.reset_to_defaults)
         button_box.accepted.connect(self.accept)
         button_box.rejected.connect(self.reject)
-        layout.addRow(button_box)
+        self.body_layout.addWidget(button_box)
 
     def browse_dir(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Save Directory", self.dir_input.text())
@@ -1364,6 +1577,7 @@ class SettingsDialog(ThemedModalDialog):
             self.auto_start_boot_checkbox.setChecked(False)
             self.auto_verify_checkbox.setChecked(False)
             self.auto_check_updates_checkbox.setChecked(True)
+            self.show_bt_prompt_checkbox.setChecked(True)
             
             # Reset background invisible settings as well
             self.current_settings["column_widths"] = {}
@@ -1394,10 +1608,89 @@ class SettingsDialog(ThemedModalDialog):
             "auto_start_on_boot": self.auto_start_boot_checkbox.isChecked(),
             "auto_verify_archives": self.auto_verify_checkbox.isChecked(),
             "auto_check_updates": self.auto_check_updates_checkbox.isChecked(),
+            "hide_bittorrent_prompt": not self.show_bt_prompt_checkbox.isChecked(),
             "floating_panel_geometries": self.current_settings.get("floating_panel_geometries", {}),
             "queue_sort_mode": self.current_settings.get("queue_sort_mode", "auto:smart_default"),
             "queue_toolbar_v1022_restored": self.current_settings.get("queue_toolbar_v1022_restored", True)
         }
+
+    def _refresh_bt_tab_state(self):
+        installed, ver_or_code, detail = get_libtorrent_status()
+        if installed:
+            self.bt_status_label.setText(f"<b>Status:</b> Installed (v{ver_or_code})")
+            self.bt_install_btn.setText("Reinstall / Update")
+            self.bt_uninstall_btn.setVisible(True)
+        else:
+            status_word = "Needs Repair / Update" if ver_or_code in ("abi_mismatch", "corrupt") else "Not Installed"
+            self.bt_status_label.setText(f"<b>Status:</b> {status_word} &mdash; {detail}")
+            self.bt_install_btn.setText("Download && Install")
+            self.bt_uninstall_btn.setVisible(False)
+        self.bt_install_btn.setEnabled(True)
+        self.bt_uninstall_btn.setEnabled(True)
+        self.bt_cancel_btn.setVisible(False)
+
+    def _start_bt_install(self):
+        if self._bt_worker is not None and self._bt_worker.isRunning():
+            return
+        self.bt_install_btn.setEnabled(False)
+        self.bt_uninstall_btn.setEnabled(False)
+        self.bt_cancel_btn.setVisible(True)
+        self.bt_cancel_btn.setEnabled(True)
+        self.bt_progress_bar.setVisible(True)
+        self.bt_progress_bar.setRange(0, 0)
+        self.bt_status_label.setText("Starting download...")
+
+        self._bt_worker = LibtorrentInstallWorker(parent=self)
+        self._bt_worker.progress_changed.connect(self._on_bt_progress)
+        self._bt_worker.install_succeeded.connect(self._on_bt_succeeded)
+        self._bt_worker.install_failed.connect(self._on_bt_failed)
+        self._bt_worker.start()
+
+    def _on_bt_progress(self, text, value, maximum):
+        self.bt_status_label.setText(text)
+        if maximum <= 0:
+            self.bt_progress_bar.setRange(0, 0)
+        else:
+            if self.bt_progress_bar.maximum() != maximum:
+                self.bt_progress_bar.setRange(0, maximum)
+            self.bt_progress_bar.setValue(value)
+
+    def _on_bt_succeeded(self, version):
+        self.bt_progress_bar.setRange(0, 100)
+        self.bt_progress_bar.setValue(100)
+        self._refresh_bt_tab_state()
+
+    def _on_bt_failed(self, error_msg):
+        self.bt_progress_bar.setRange(0, 100)
+        self.bt_progress_bar.setValue(0)
+        self.bt_progress_bar.setVisible(False)
+        self._refresh_bt_tab_state()
+        self.bt_status_label.setText(f"<b>Status:</b> Installation failed &mdash; {error_msg}")
+
+    def _cancel_bt_install(self):
+        if self._bt_worker is not None and self._bt_worker.isRunning():
+            self._bt_worker.request_cancel()
+            self.bt_cancel_btn.setEnabled(False)
+            self.bt_status_label.setText("Cancelling download...")
+
+    def _uninstall_bt(self):
+        reply = QMessageBox.question(
+            self,
+            "Remove BitTorrent Support",
+            "Remove the optional BitTorrent support files? You can re-download them anytime.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            uninstall_libtorrent()
+            self.bt_progress_bar.setVisible(False)
+            self._refresh_bt_tab_state()
+
+    def closeEvent(self, event):
+        if self._bt_worker is not None and self._bt_worker.isRunning():
+            self._bt_worker.request_cancel()
+            self._bt_worker.wait(2000)
+        super().closeEvent(event)
 
 
 class TimePicker(QWidget):
@@ -1630,6 +1923,7 @@ class DownloadTask:
         # task's "Install Update" menu item.
         self.install_handled = False
         self.auto_start = False
+        self.backend_type = detect_backend_type(self.link)
 
         # Extraction progress (0-100) while status is "Extracting...", or None
         # when the extractor doesn't report one. Not persisted.
@@ -1650,7 +1944,8 @@ class DownloadTask:
             "update_version": self.update_version,
             "install_handled": self.install_handled,
             "filename": self.filename,
-            "auto_start": self.auto_start
+            "auto_start": self.auto_start,
+            "backend_type": self.backend_type
         }
         
     @classmethod
@@ -1675,6 +1970,7 @@ class DownloadTask:
         task.update_version = data.get("update_version")
         task.install_handled = data.get("install_handled", False)
         task.auto_start = bool(data.get("auto_start", False))
+        task.backend_type = data.get("backend_type") or detect_backend_type(task.link)
         # A name taken from the server (links like bzzhr.to/<id> carry none).
         if data.get("filename") and data["filename"] != task.filename:
             task.filename = data["filename"]
@@ -2164,6 +2460,12 @@ class MainWindow(QMainWindow):
         # Coordinate first-boot Welcome -> Appearance & Layout Setup -> Chromium Setup
         # triggered on first showEvent so the main window is visible and dimmed behind modals
         self._boot_sequence_scheduled = False
+        activate_installed_libtorrent()
+        self.backend_registry = BackendRegistry(
+            http_backend=HttpDownloadBackend(),
+            torrent_backend=TorrentDownloadBackend(),
+        )
+        self.backend_registry.apply_bandwidth_limit(self.settings.get("bandwidth_limit", 0))
 
         self._chromium_updater = None
         if sys.platform == "win32" and hasattr(sys, 'frozen'):
@@ -3605,6 +3907,13 @@ class MainWindow(QMainWindow):
         dlg = ChromiumSetupDialog(parent=self, status_code=status_code, detail=detail)
         dlg.exec()
 
+    def open_bittorrent_setup_dialog(self):
+        dlg = BitTorrentSetupDialog(parent=self)
+        dlg.exec()
+        if dlg.dont_show_again and not self.settings.get("hide_bittorrent_prompt", False):
+            self.settings["hide_bittorrent_prompt"] = True
+            save_settings(self.settings)
+
     def showEvent(self, event):
         super().showEvent(event)
         if not getattr(self, "_boot_sequence_scheduled", False):
@@ -3628,6 +3937,12 @@ class MainWindow(QMainWindow):
             if not ok:
                 logging.warning("Boot Chromium integrity check failed (%s): %s", status_code, detail)
                 self.open_chromium_setup_dialog(status_code=status_code, detail=detail)
+        if (
+            not getattr(self, "_closing", False)
+            and not self.settings.get("hide_bittorrent_prompt", False)
+            and not is_libtorrent_installed()
+        ):
+            self.open_bittorrent_setup_dialog()
         if not getattr(self, "_closing", False) and not self.settings.get("theme_studio_intro_seen", False):
             self.settings["theme_studio_intro_seen"] = True
             save_settings(self.settings)
@@ -4614,6 +4929,8 @@ class MainWindow(QMainWindow):
             self.dir_input.setText(default_dir)
             self.extract_checkbox.setChecked(self.settings.get("extract_after_download", False))
             self._sync_tray_behavior()
+            if hasattr(self, "backend_registry"):
+                self.backend_registry.apply_bandwidth_limit(self.settings.get("bandwidth_limit", 0))
 
     # ------------------------------------------------------------------
     # Download scheduling
