@@ -10,30 +10,27 @@ jobs:
   build:
     runs-on: windows-latest
     permissions:
-      contents: write   # required for the release-attach step to upload the zip
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.13'
+          python-version: '3.12'
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pyinstaller playwright
-
-      - name: Install Playwright Chromium
-        run: python -m playwright install chromium
+          pip install -r requirements.txt pyinstaller
 
       - name: Build with PyInstaller
         run: >
-          pyinstaller --noconfirm --clean --noconsole --onedir --icon="SilverSpoon.ico"
+          pyinstaller --noconfirm --clean --noconsole --onedir --icon="BrassFork.ico"
           --add-binary "7z.exe;." --add-binary "7z.dll;."
-          --add-data "SilverSpoon.ico;." --add-data "SilverSpoon.png;."
-          --add-data "theme_assets;theme_assets"
+          --add-data "BrassFork.ico;." --add-data "BrassFork.png;."
+          --add-data "theme_assets;theme_assets" --add-data "themes;themes"
           --copy-metadata "curl_cffi"
+          --exclude-module "libtorrent"
           --exclude-module "cv2" --exclude-module "numpy"
           --exclude-module "matplotlib" --exclude-module "scipy"
           --exclude-module "pandas" --exclude-module "torch"
@@ -41,58 +38,32 @@ jobs:
           --exclude-module "PIL" --exclude-module "Pillow"
           --exclude-module "tkinter" --exclude-module "unittest"
           --exclude-module "pytest" --exclude-module "PyQt6.QtPdf"
-          --name "SilverSpoon" pyqt_downloader.py
-
-      - name: Bundle Playwright Chromium into dist
-        shell: pwsh
-        run: |
-          # Ask Playwright itself for the chromium executable path — robust across
-          # Playwright versions / Chrome-for-Testing layouts (the old glob broke).
-          $exe = (python -c "from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()").Trim()
-          if (-not $exe -or -not (Test-Path $exe)) {
-            Write-Error "Playwright Chromium executable not found (got '$exe')."
-            exit 1
-          }
-          $source = Split-Path $exe -Parent   # the chrome-win64 dir holding chrome.exe
-          $dest = 'dist\SilverSpoon\playwright-chromium'
-          if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
-          New-Item -ItemType Directory -Path $dest -Force | Out-Null
-          Copy-Item -Path (Join-Path $source '*') -Destination $dest -Recurse -Force
-          Get-ChildItem -Path (Join-Path $dest 'locales') -Filter '*.pak' | Where-Object { $_.Name -notmatch '^(en-US|en-GB)\.pak$' } | Remove-Item -Force
-          @('setup.exe', 'elevated_tracing_service.exe', 'elevation_service.exe', 'notification_helper.exe', 'chrome_pwa_launcher.exe') | ForEach-Object {
-            $p = Join-Path $dest $_
-            if (Test-Path $p) { Remove-Item $p -Force }
-          }
+          --exclude-module "PyQt6.QtNetwork"
+          --name "BrassFork" pyqt_downloader.py
 
       - name: Verify bundle is complete
         shell: pwsh
         run: |
-          # Fail loudly instead of shipping a build that crashes on launch.
-          if (-not (Test-Path 'dist\SilverSpoon\SilverSpoon.exe')) {
-            Write-Error 'Bundle incomplete: SilverSpoon.exe missing.'; exit 1
+          if (-not (Test-Path 'dist\BrassFork\BrassFork.exe')) {
+            Write-Error 'Bundle incomplete: BrassFork.exe missing.'; exit 1
           }
-          # curl_cffi reads its own package metadata at import; without the
-          # copied .dist-info the app dies with PackageNotFoundError on startup.
-          if (-not (Get-ChildItem 'dist\SilverSpoon\_internal' -Filter 'curl_cffi-*.dist-info' -Directory -ErrorAction SilentlyContinue)) {
-            Write-Error 'Bundle incomplete: curl_cffi metadata (.dist-info) missing -> app would crash on launch.'; exit 1
+          if (-not (Get-ChildItem 'dist\BrassFork\_internal' -Filter 'curl_cffi-*.dist-info' -Directory -ErrorAction SilentlyContinue)) {
+            Write-Error 'Bundle incomplete: curl_cffi metadata (.dist-info) missing.'; exit 1
           }
-          if (-not (Test-Path 'dist\SilverSpoon\playwright-chromium\chrome.exe')) {
-            Write-Error 'Bundle incomplete: bundled Chromium (chrome.exe) missing.'; exit 1
-          }
-          Write-Host 'Bundle verified: exe + curl_cffi metadata + chromium all present.'
+          Write-Host 'Bundle verified: BrassFork.exe + curl_cffi metadata present (slim build).'
 
       - name: Zip distribution
         shell: pwsh
-        run: Compress-Archive -Path 'dist\SilverSpoon' -DestinationPath 'SilverSpoon-windows.zip'
+        run: Compress-Archive -Path 'dist\BrassFork' -DestinationPath 'BrassFork-windows.zip'
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SilverSpoon-windows
-          path: SilverSpoon-windows.zip
+          name: BrassFork-windows
+          path: BrassFork-windows.zip
 
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: SilverSpoon-windows.zip
+          files: BrassFork-windows.zip

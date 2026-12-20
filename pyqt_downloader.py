@@ -9,6 +9,7 @@ import json
 import logging
 import logging.handlers
 import tempfile
+import textwrap
 import contextlib
 import zipfile
 import shutil
@@ -5527,26 +5528,30 @@ class MainWindow(QMainWindow):
             elif task.status in ("Completed", "Completed ✓", "Extracted", "Extracting...", "Verifying...", "Verified"):
                 eta_str = "-"
             
-            if task.tree_item.text(0) != task.filename:
-                task.tree_item.setText(0, task.filename)
-            task.tree_item.setText(2, task.status)
+            item = task.tree_item
+            if item.text(0) != task.filename:
+                item.setText(0, task.filename)
+            if item.text(2) != task.status:
+                item.setText(2, task.status)
             # Apply word wrap to the tooltip text to avoid very long horizontal lines
             if ("Error" in task.status or task.status == "Corrupt") and task.error_message:
-                import textwrap
-                wrapped_text = "\n".join(textwrap.wrap(task.error_message, width=60))
-                task.tree_item.setToolTip(2, wrapped_text)
+                tip = "\n".join(textwrap.wrap(task.error_message, width=60))
             elif task.status in ("Completed ✓", "Verified"):
-                task.tree_item.setToolTip(
-                    2, "Archive integrity verified — file size, headers, and CRC passed with no errors.")
+                tip = "Archive integrity verified — file size, headers, and CRC passed with no errors."
             elif task.status == "Waiting for you to solve CAPTCHA":
-                task.tree_item.setToolTip(
-                    2, "Complete the \"Verify you are human\" check in the browser window that opened.")
+                tip = "Complete the \"Verify you are human\" check in the browser window that opened."
             else:
-                task.tree_item.setToolTip(2, "")
-            task.tree_item.setText(3, prog_str)
-            task.tree_item.setText(4, speed_str)
-            task.tree_item.setText(5, eta_str)
-            task.tree_item.setText(6, size_str)
+                tip = ""
+            if item.toolTip(2) != tip:
+                item.setToolTip(2, tip)
+            if item.text(3) != prog_str:
+                item.setText(3, prog_str)
+            if item.text(4) != speed_str:
+                item.setText(4, speed_str)
+            if item.text(5) != eta_str:
+                item.setText(5, eta_str)
+            if item.text(6) != size_str:
+                item.setText(6, size_str)
             
             if task.status == "Downloading":
                 global_speed += task.speed
@@ -5554,18 +5559,26 @@ class MainWindow(QMainWindow):
             # Store the progress and status in the item's data for the custom delegate to paint
             # (while extracting, the bar shows extraction progress instead).
             bar_value = (task.extract_progress or 0.0) if extracting else task.progress
-            task.tree_item.setData(0, Qt.ItemDataRole.UserRole, bar_value)
-            task.tree_item.setData(1, Qt.ItemDataRole.UserRole, task.status)
+            if item.data(0, Qt.ItemDataRole.UserRole) != bar_value:
+                item.setData(0, Qt.ItemDataRole.UserRole, bar_value)
+            if item.data(1, Qt.ItemDataRole.UserRole) != task.status:
+                item.setData(1, Qt.ItemDataRole.UserRole, task.status)
                 
         # Update telemetry stat counters
         active_count = sum(1 for t in self.tasks if t.status in ("Downloading", "Starting...", "Solving CAPTCHA...", "Waiting for you to solve CAPTCHA", "Extracting...", "Verifying..."))
         queued_count = sum(1 for t in self.tasks if t.status in ("Queued", "Pending"))
         done_count = sum(1 for t in self.tasks if t.status in ("Completed", "Completed ✓", "Extracted", "Extract Cancelled", "Verified"))
-        self.stat_active_val.setText(str(active_count))
-        self.stat_queued_val.setText(str(queued_count))
-        self.stat_done_val.setText(str(done_count))
+        s_act, s_q, s_done = str(active_count), str(queued_count), str(done_count)
+        if self.stat_active_val.text() != s_act:
+            self.stat_active_val.setText(s_act)
+        if self.stat_queued_val.text() != s_q:
+            self.stat_queued_val.setText(s_q)
+        if self.stat_done_val.text() != s_done:
+            self.stat_done_val.setText(s_done)
 
-        self.global_speed_label.setText(f"{global_speed:.2f} MB/s")
+        speed_txt = f"{global_speed:.2f} MB/s"
+        if self.global_speed_label.text() != speed_txt:
+            self.global_speed_label.setText(speed_txt)
         if getattr(self, '_tray_icon', None) is not None and self._tray_icon.isVisible():
             if active_count > 0:
                 self._tray_icon.setToolTip(f"BrassFork — {active_count} active · {global_speed:.2f} MB/s")

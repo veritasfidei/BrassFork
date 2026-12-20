@@ -108,5 +108,13 @@ class TestLibtorrentInstaller(unittest.TestCase):
             self.assertEqual(code3, "missing")
 
 
+    def test_build_bat_excludes_libtorrent_and_skips_playwright(self):
+        bat = os.path.join(os.path.dirname(os.path.abspath(__file__)), "build_exe.bat")
+        with open(bat, "r", encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn('--exclude-module "libtorrent"', text)
+        self.assertNotIn("ms-playwright", text)
+
+
 if __name__ == "__main__":
     unittest.main()
