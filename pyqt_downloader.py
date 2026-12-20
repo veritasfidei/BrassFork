@@ -167,7 +167,7 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtCore import (
     Qt, QTimer, QUrl, QEvent, QEventLoop, QRect, QRectF, QSize, QPoint, QPointF, QDate,
-    QBuffer, QByteArray, QThread, pyqtSignal, pyqtProperty, QLockFile, QPropertyAnimation, QEasingCurve
+    QBuffer, QByteArray, QIODevice, QThread, pyqtSignal, pyqtProperty, QLockFile, QPropertyAnimation, QEasingCurve
 )
 from theme_styles import DARK_THEME_QSS, LIGHT_THEME_QSS
 import layout_manager
@@ -849,7 +849,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.3"
-INTERNAL_BUILD_NUMBER = 64
+INTERNAL_BUILD_NUMBER = 65
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -1133,9 +1133,9 @@ def _decode_wallpaper_to_target(bg_path: str, target_w_px: int, target_h_px: int
         return QImage()
     tw = max(1, int(target_w_px))
     th = max(1, int(target_h_px))
-    ba = QByteArray(raw)
-    buf = QBuffer(ba)
-    if not buf.open(QBuffer.OpenModeFlag.ReadOnly):
+    buf = QBuffer()
+    buf.setData(raw)
+    if not buf.open(QIODevice.OpenModeFlag.ReadOnly):
         return QImage()
     try:
         reader = QImageReader(buf)
@@ -5092,7 +5092,7 @@ class MainWindow(QMainWindow):
             return
         self._bg_decode_pending_path = ""
         if decoded_img is not None and not decoded_img.isNull():
-            sp = QPixmap.fromImageInPlace(decoded_img)
+            sp = QPixmap.fromImage(decoded_img)
             if not sp.isNull():
                 phys_w, phys_h, fit = meta
                 skey = (bg_path, phys_w, phys_h, fit)
@@ -5126,7 +5126,7 @@ class MainWindow(QMainWindow):
                     skey = (bg_path, phys_w, phys_h, fit)
                     pre_img = _PREWARMED_SCALED_BG.pop(skey, None)
                     if pre_img is not None and not pre_img.isNull():
-                        sp = QPixmap.fromImageInPlace(pre_img)
+                        sp = QPixmap.fromImage(pre_img)
                         self._bg_scaled_cache.clear()
                         self._bg_scaled_cache[skey] = sp
                         self._bg_pixmap = sp
@@ -5145,7 +5145,7 @@ class MainWindow(QMainWindow):
                     else:
                         img = _decode_wallpaper_to_target(bg_path, phys_w, phys_h, fit)
                         if not img.isNull():
-                            sp = QPixmap.fromImageInPlace(img)
+                            sp = QPixmap.fromImage(img)
                             self._bg_scaled_cache.clear()
                             self._bg_scaled_cache[skey] = sp
                             self._bg_pixmap = sp
@@ -5167,12 +5167,12 @@ class MainWindow(QMainWindow):
             return cached
         pre_img = _PREWARMED_SCALED_BG.pop(skey, None)
         if pre_img is not None and not pre_img.isNull():
-            scaled = QPixmap.fromImageInPlace(pre_img)
+            scaled = QPixmap.fromImage(pre_img)
         else:
             img = _decode_wallpaper_to_target(bg_path, phys_w, phys_h, fit)
             if img.isNull():
                 return None
-            scaled = QPixmap.fromImageInPlace(img)
+            scaled = QPixmap.fromImage(img)
         self._bg_scaled_cache.clear()
         self._bg_scaled_cache[skey] = scaled
         return scaled
