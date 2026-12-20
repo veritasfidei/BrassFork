@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import stat
 import os
 import re
 import socket
@@ -365,6 +367,319 @@ def _format_info_hash(handle_or_status: Any) -> str:
     return ""
 
 
+
+# ---------------------------------------------------------------------------
+# Task 7 pure-Python helpers (Swarm display, safe disk cleanup, VPN indicator)
+# ---------------------------------------------------------------------------
+
+SPEED_DISPLAY_EPS = 0.005
+
+TORRENT_ACTIVE_STATUSES = (
+    "Downloading",
+    "Starting...",
+    "Fetching Metadata...",
+    "Solving CAPTCHA...",
+    "Waiting for you to solve CAPTCHA",
+    "Extracting...",
+    "Verifying...",
+)
+
+BATCH_ACTIVE_STATUSES = (
+    "Downloading",
+    "Starting...",
+    "Fetching Metadata...",
+    "Pending",
+)
+
+BATCH_COMPLETED_STATUSES = (
+    "Completed",
+    "Completed ✓",
+    "Extracted",
+    "Extracting...",
+    "Extract Cancelled",
+    "Verified",
+    "Verifying...",
+    "Seeding",
+)
+
+
+def _safe_speed(val: Any) -> float:
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    if math.isnan(v) or math.isinf(v) or v <= 0.0:
+        return 0.0
+    return v
+
+
+def _safe_count(val: Any) -> int:
+    try:
+        v = int(val)
+    except (TypeError, ValueError):
+        return 0
+    return v if v > 0 else 0
+
+
+def _safe_ratio(val: Any) -> float:
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    if math.isnan(v) or math.isinf(v) or v < 0.0:
+        return 0.0
+    return v
+
+
+def format_torrent_status(task: Any) -> str:
+    """Format queue Status column text; appends inline swarm counts for active torrents."""
+    status = getattr(task, "status", "") or ""
+    if getattr(task, "backend_type", "http") != "torrent":
+        return status
+    if status in ("Downloading", "Seeding"):
+        seeds = _safe_count(getattr(task, "seeds", 0))
+        peers = _safe_count(getattr(task, "peers", 0))
+        return f"{status} · S:{seeds} P:{peers}"
+    return status
+
+
+def format_torrent_speed(task: Any) -> str:
+    """Format queue Speed column text with ↓/↑ indicators for torrents; HTTP unchanged."""
+    status = getattr(task, "status", "") or ""
+    dl = _safe_speed(getattr(task, "speed", 0.0))
+    if getattr(task, "backend_type", "http") != "torrent":
+        return f"{dl:.2f} MB/s" if status == "Downloading" else "-"
+
+    ul = _safe_speed(getattr(task, "upload_speed", 0.0))
+    if status == "Downloading":
+        if dl >= SPEED_DISPLAY_EPS and ul >= SPEED_DISPLAY_EPS:
+            return f"↓ {dl:.2f} · ↑ {ul:.2f} MB/s"
+        if dl < SPEED_DISPLAY_EPS and ul >= SPEED_DISPLAY_EPS:
+            return f"↓ 0.00 · ↑ {ul:.2f} MB/s"
+        if dl >= SPEED_DISPLAY_EPS:
+            return f"↓ {dl:.2f} MB/s"
+        return "↓ 0.00 MB/s"
+    if status == "Seeding":
+        return f"↑ {ul:.2f} MB/s" if ul >= SPEED_DISPLAY_EPS else "-"
+    return "-"
+
+
+def format_torrent_tooltip(task: Any) -> Optional[str]:
+    """Return a plain-text multi-line swarm tooltip for torrent tasks, or None for HTTP."""
+    if getattr(task, "backend_type", "http") != "torrent":
+        return None
+
+    info_hash = (getattr(task, "info_hash", "") or "").strip() or "N/A"
+    seeds = _safe_count(getattr(task, "seeds", 0))
+    peers = _safe_count(getattr(task, "peers", 0))
+    ratio = _safe_ratio(getattr(task, "ratio", 0.0))
+    dl = _safe_speed(getattr(task, "speed", 0.0))
+    ul = _safe_speed(getattr(task, "upload_speed", 0.0))
+
+    lines = [
+        f"Info Hash: {info_hash}",
+        f"Swarm: {seeds} seeds · {peers} peers",
+        f"Ratio: {ratio:.2f}",
+        f"Speed: ↓ {dl:.2f} MB/s · ↑ {ul:.2f} MB/s",
+    ]
+    err = (getattr(task, "error_message", "") or "").strip()
+    if err:
+        lines.append(f"Error: {err}")
+    return "\n".join(lines)
+
+
+def _is_reparse_or_symlink(path: str) -> bool:
+    """Return True if path is a symlink or Windows NTFS reparse point (junction)."""
+    try:
+        if os.path.islink(path):
+            return True
+        st = os.lstat(path)
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        if reparse_flag and (attrs & reparse_flag):
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _is_strictly_inside(resolved_root: str, candidate: str) -> bool:
+    """Return True iff candidate resolves strictly inside resolved_root (never equal)."""
+    try:
+        resolved_target = os.path.realpath(candidate)
+        if resolved_target == resolved_root:
+            return False
+        return os.path.commonpath([resolved_root, resolved_target]) == resolved_root
+    except (ValueError, OSError):
+        return False
+
+
+def safe_delete_torrent_payload(task: Any) -> int:
+    """Safely delete local payload files for a torrent task without a live libtorrent handle.
+
+    Enforces strict containment inside task.save_dir, never deletes save_dir itself,
+    filesystem roots, or home directories, and never follows symlinks or NTFS junctions.
+    Returns the count of deleted files.
+    """
+    raw_save_dir = (getattr(task, "save_dir", "") or "").strip()
+    if not raw_save_dir or "\x00" in raw_save_dir:
+        return 0
+    if not os.path.isdir(raw_save_dir) or _is_reparse_or_symlink(raw_save_dir):
+        return 0
+
+    resolved_root = os.path.realpath(raw_save_dir)
+    home_dir = os.path.realpath(os.path.expanduser("~"))
+    if resolved_root == home_dir or os.path.dirname(resolved_root) == resolved_root:
+        return 0
+
+    candidates: List[str] = []
+    filename = (getattr(task, "filename", "") or "").strip()
+    if filename and "\x00" not in filename and not filename.startswith("magnet:"):
+        if not os.path.isabs(filename) and ".." not in filename.replace("\\", "/").split("/"):
+            candidates.append(os.path.join(resolved_root, filename))
+
+    filepath = (getattr(task, "filepath", "") or "").strip()
+    if filepath and "\x00" not in filepath:
+        if _is_strictly_inside(resolved_root, filepath) and filepath not in candidates:
+            candidates.append(filepath)
+
+    deleted_files = 0
+    seen: set = set()
+    for target in candidates:
+        if not target or not os.path.lexists(target):
+            continue
+        if _is_reparse_or_symlink(target):
+            logging.warning("Skipping symlink/reparse point during torrent cleanup: %s", target)
+            continue
+        if not _is_strictly_inside(resolved_root, target):
+            logging.warning("Blocked out-of-bounds torrent cleanup target: %s", target)
+            continue
+        norm_target = os.path.normcase(os.path.realpath(target))
+        if norm_target in seen:
+            continue
+        seen.add(norm_target)
+
+        if os.path.isfile(target):
+            try:
+                os.unlink(target)
+                deleted_files += 1
+            except OSError as exc:
+                logging.warning("Failed deleting torrent file %s: %s", target, exc)
+        elif os.path.isdir(target):
+            for dirpath, dirnames, filenames in os.walk(target, topdown=False, followlinks=False):
+                if _is_reparse_or_symlink(dirpath) or not _is_strictly_inside(resolved_root, dirpath):
+                    continue
+                for fname in filenames:
+                    fpath = os.path.join(dirpath, fname)
+                    if _is_reparse_or_symlink(fpath) or not _is_strictly_inside(resolved_root, fpath):
+                        continue
+                    try:
+                        os.unlink(fpath)
+                        deleted_files += 1
+                    except OSError as exc:
+                        logging.warning("Failed deleting torrent file %s: %s", fpath, exc)
+                for dname in dirnames:
+                    dpath = os.path.join(dirpath, dname)
+                    if _is_reparse_or_symlink(dpath) or not _is_strictly_inside(resolved_root, dpath):
+                        continue
+                    try:
+                        os.rmdir(dpath)
+                    except OSError:
+                        pass
+            try:
+                os.rmdir(target)
+            except OSError:
+                pass
+    return deleted_files
+
+
+def _truncate_iface(name: str, max_len: int = 12) -> str:
+    clean = (name or "").strip()
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max(1, max_len - 1)].rstrip() + "…"
+
+
+def compute_vpn_indicator_state(
+    torrent_settings: Optional[Dict[str, Any]],
+    active_interfaces: Optional[Iterable[Any]] = None,
+) -> Dict[str, Any]:
+    """Compute Live Telemetry VPN/proxy pill state purely from settings + interface snapshot.
+
+    Returns dict with keys: visible (bool), text (str), level ("ok"|"warn"|"info"|"hidden"), tooltip (str).
+    When active_interfaces is None (background probe still pending), returns level="info"
+    rather than a false "warn"/"VPN: Offline" flash.
+    """
+    cfg = sanitize_torrent_settings(torrent_settings)
+    iface = (cfg.get("network_interface") or "").strip()
+    proxy_type = (cfg.get("proxy_type") or "none").strip().lower()
+    proxy_host = (cfg.get("proxy_host") or "").strip()
+    proxy_port = int(cfg.get("proxy_port", 0) or 0)
+    has_proxy = proxy_type in ("socks5", "http") and bool(proxy_host)
+    proxy_label = f"{proxy_type.upper()} ({proxy_host}:{proxy_port})" if has_proxy else ""
+
+    if not iface and not has_proxy:
+        return {"visible": False, "text": "", "level": "hidden", "tooltip": ""}
+
+    if not iface and has_proxy:
+        return {
+            "visible": True,
+            "text": f"Proxy: {proxy_type.upper()}",
+            "level": "info",
+            "tooltip": f"BitTorrent proxy active: {proxy_label}",
+        }
+
+    short_iface = _truncate_iface(iface)
+    if active_interfaces is None:
+        tip = f"Checking bound VPN interface: {iface}"
+        if has_proxy:
+            tip += f"\nProxy: {proxy_label}"
+        return {
+            "visible": True,
+            "text": f"VPN: {short_iface}",
+            "level": "info",
+            "tooltip": tip,
+        }
+
+    target_cf = iface.casefold()
+    matched = False
+    for entry in active_interfaces:
+        if isinstance(entry, (tuple, list)):
+            names = [str(x).strip() for x in entry if x]
+        else:
+            names = [str(entry).strip()]
+        for n in names:
+            if n.casefold() == target_cf:
+                matched = True
+                break
+        if matched:
+            break
+
+    if matched:
+        tip = f"BitTorrent bound to active interface: {iface}"
+        if has_proxy:
+            tip += f"\nProxy: {proxy_label}"
+        return {
+            "visible": True,
+            "text": f"VPN: {short_iface}",
+            "level": "ok",
+            "tooltip": tip,
+        }
+
+    tip = (
+        f"Bound VPN interface '{iface}' is not currently active.\n"
+        "BitTorrent kill-switch: traffic is paused until the interface reconnects."
+    )
+    if has_proxy:
+        tip += f"\nProxy: {proxy_label}"
+    return {
+        "visible": True,
+        "text": "VPN: Offline",
+        "level": "warn",
+        "tooltip": tip,
+    }
+
+
 class TorrentEngine:
     """Thread-safe wrapper around a single hardened libtorrent session."""
 
@@ -576,8 +891,44 @@ class TorrentEngine:
     def cancel_task(self, task: Any) -> None:
         self.remove_task(task, delete_files=False)
 
+    def stop_seeding(self, task: Any) -> bool:
+        """Stop seeding a completed torrent, detaching its handle while keeping files on disk."""
+        if getattr(task, "backend_type", "http") != "torrent":
+            return False
+        uid = getattr(task, "uid", "")
+        removed_live = False
+        with self._lock:
+            handle = self._handles.pop(uid, None)
+            self._tasks_by_uid.pop(uid, None)
+            if handle is not None:
+                self._uid_by_handle_key.pop(self._handle_key(handle), None)
+                if self._session is not None and handle.is_valid():
+                    try:
+                        self._session.remove_torrent(handle)
+                        removed_live = True
+                    except Exception as exc:
+                        logging.warning("Error stopping seeding for torrent %s: %s", uid, exc)
+
+        resume_path = self._resume_file_path(uid)
+        try:
+            if os.path.exists(resume_path):
+                os.remove(resume_path)
+        except Exception:
+            pass
+
+        was_seeding = getattr(task, "status", "") == "Seeding"
+        if removed_live or was_seeding:
+            task.progress = 100.0
+            task.speed = 0.0
+            task.upload_speed = 0.0
+            if getattr(task, "status", "") not in ("Completed ✓", "Extracted", "Extracting..."):
+                task.status = "Completed"
+            return True
+        return False
+
     def remove_task(self, task: Any, delete_files: bool = False) -> None:
         uid = getattr(task, "uid", "")
+        removed_live = False
         with self._lock:
             handle = self._handles.pop(uid, None)
             self._tasks_by_uid.pop(uid, None)
@@ -589,8 +940,12 @@ class TorrentEngine:
                             self._session.remove_torrent(handle, self._lt.session.delete_files)
                         else:
                             self._session.remove_torrent(handle)
+                        removed_live = True
                     except Exception as exc:
                         logging.warning("Error removing torrent %s: %s", uid, exc)
+
+        if delete_files and not removed_live:
+            safe_delete_torrent_payload(task)
 
         resume_path = self._resume_file_path(uid)
         try:

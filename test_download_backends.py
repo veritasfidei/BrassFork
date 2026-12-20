@@ -159,5 +159,33 @@ class TestDownloadBackends(unittest.TestCase):
         self.assertTrue(engine.shut_down)
 
 
+
+
+class TestStopSeedingRegistry(unittest.TestCase):
+    def test_stop_seeding_routes_torrent_and_ignores_http(self):
+        from types import SimpleNamespace
+
+        class _FakeEngine:
+            def __init__(self):
+                self.stopped = []
+            def stop_seeding(self, task):
+                self.stopped.append(task)
+                task.status = "Completed"
+                task.upload_speed = 0.0
+                return True
+
+        eng = _FakeEngine()
+        reg = BackendRegistry(
+            http_backend=HttpDownloadBackend(),
+            torrent_backend=TorrentDownloadBackend(engine=eng),
+        )
+        http_t = SimpleNamespace(backend_type="http", link="https://example.com/a.zip", status="Completed")
+        tor_t = SimpleNamespace(backend_type="torrent", link="magnet:?xt=urn:btih:abc", status="Seeding", upload_speed=1.2)
+        self.assertFalse(reg.stop_seeding(http_t))
+        self.assertTrue(reg.stop_seeding(tor_t))
+        self.assertEqual(eng.stopped, [tor_t])
+        self.assertEqual(tor_t.status, "Completed")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -148,7 +148,7 @@ from PyQt6.QtWidgets import (
     QDockWidget, QTabWidget, QBoxLayout, QSystemTrayIcon, QScrollArea
 )
 from PyQt6.QtGui import (
-    QAction, QDesktopServices, QIcon, QImage, QPixmap, QPixmapCache, QColor, QBrush, 
+    QAction, QActionGroup, QDesktopServices, QIcon, QImage, QPixmap, QPixmapCache, QColor, QBrush, 
     QKeySequence, QPalette, QPainter, QLinearGradient, QPen, QFont,
     QPainterPath
 )
@@ -711,9 +711,16 @@ from download_backends import (
     detect_backend_type,
 )
 from torrent_engine import (
+    BATCH_ACTIVE_STATUSES,
+    BATCH_COMPLETED_STATUSES,
     LoopbackIpcServer,
+    TORRENT_ACTIVE_STATUSES,
     TorrentEngine,
+    compute_vpn_indicator_state,
     default_torrent_settings,
+    format_torrent_speed,
+    format_torrent_status,
+    format_torrent_tooltip,
     send_ipc_sources,
     get_windows_association_status,
     inspect_torrent_file,
@@ -3013,6 +3020,7 @@ class MainWindow(QMainWindow):
     _verify_finished = pyqtSignal(str, object, object, bool)
     _ipc_sources_received = pyqtSignal(list)
     _bg_ready = pyqtSignal(str, object, object)
+    _vpn_interfaces_ready = pyqtSignal(int, object)
 
     def __init__(self, initial_settings=None):
         super().__init__()
@@ -3054,6 +3062,10 @@ class MainWindow(QMainWindow):
         self.verified_folders = set()
         self._verify_finished.connect(self._on_verify_finished)
         self._bg_ready.connect(self._on_bg_ready)
+        self._vpn_interfaces_ready.connect(self._on_vpn_interfaces_ready)
+        self._vpn_refresh_gen = 0
+        self._vpn_last_indicator_sig = None
+        self._vpn_poll_timer = None
         self._closing = False
         self._force_quit = False
         self._tray_icon = None
@@ -3165,6 +3177,7 @@ class MainWindow(QMainWindow):
                 self._start_chromium_update_check(force=False)
 
         self._refresh_wake_task()
+        self._refresh_vpn_indicator(async_probe=True)
         QTimer.singleShot(350, self._run_boot_auto_start)
         QTimer.singleShot(800, self._check_pending_update)
         QTimer.singleShot(1200, self.scheduler_tick)
@@ -3353,6 +3366,11 @@ class MainWindow(QMainWindow):
         save_history(self.tasks)
         save_settings(self.settings)
         offpeak.allow_sleep()
+        if getattr(self, "_vpn_poll_timer", None) is not None:
+            try:
+                self._vpn_poll_timer.stop()
+            except Exception:
+                pass
         if hasattr(self, "backend_registry"):
             self.backend_registry.shutdown_all()
         if self._turnstile_solver is not None:
@@ -3740,6 +3758,11 @@ class MainWindow(QMainWindow):
         self.schedule_dot.setVisible(False)
         status_header.addWidget(self.schedule_dot)
 
+        self.vpn_indicator_label = QLabel("")
+        self.vpn_indicator_label.setObjectName("vpnIndicator")
+        self.vpn_indicator_label.setVisible(False)
+        status_header.addWidget(self.vpn_indicator_label)
+
         status_header.addStretch()
 
         self.global_speed_label = QLabel("0.00 MB/s")
@@ -3931,14 +3954,23 @@ class MainWindow(QMainWindow):
                 return True
         return super().eventFilter(source, event)
 
+    def _sync_theme_menu_checks(self, active_name: str = None):
+        target = active_name or self.settings.get("theme", "Dark")
+        for name, action in getattr(self, "theme_actions", {}).items():
+            action.setChecked(name == target)
+
     def _ensure_theme_menu_built(self):
         if not getattr(self, "_theme_menu_built", False):
             self._theme_menu_built = True
             self._rebuild_theme_menu()
+        else:
+            self._sync_theme_menu_checks()
 
     def _rebuild_theme_menu(self):
         self.theme_menu.clear()
         self.theme_actions = {}
+        self._theme_action_group = QActionGroup(self.theme_menu)
+        self._theme_action_group.setExclusive(True)
         available = list_theme_names()
         current_theme = self.settings.get("theme", "Dark")
         if current_theme not in available:
@@ -3947,7 +3979,8 @@ class MainWindow(QMainWindow):
         custom_themes = [name for name in available if name not in BUILTIN_THEMES]
 
         for name in BUILTIN_THEMES:
-            action = QAction(f"{name} Theme", self, checkable=True)
+            action = QAction(f"{name} Theme", self.theme_menu, checkable=True)
+            self._theme_action_group.addAction(action)
             action.setChecked(name == current_theme)
             action.triggered.connect(lambda checked=False, t=name: QTimer.singleShot(0, lambda tn=t: self.switch_theme(tn)))
             self.theme_menu.addAction(action)
@@ -3956,7 +3989,8 @@ class MainWindow(QMainWindow):
         if custom_themes:
             self.theme_menu.addSeparator()
             for name in custom_themes:
-                action = QAction(name, self, checkable=True)
+                action = QAction(name, self.theme_menu, checkable=True)
+                self._theme_action_group.addAction(action)
                 action.setChecked(name == current_theme)
                 action.triggered.connect(lambda checked=False, t=name: QTimer.singleShot(0, lambda tn=t: self.switch_theme(tn)))
                 self.theme_menu.addAction(action)
@@ -4267,6 +4301,7 @@ class MainWindow(QMainWindow):
 
     def switch_theme(self, theme_name, force: bool = False):
         if not force and _LAST_APPLIED_THEME_NAME == theme_name:
+            self._sync_theme_menu_checks(theme_name)
             return
         # Zero-capture cross-fade veil: reuse outgoing cached backdrop or window_bg color (0 ms DWM stall)
         prev_spec = get_active_theme()
@@ -5037,6 +5072,22 @@ class MainWindow(QMainWindow):
             menu.addAction(autostart_act)
         menu.addAction("Schedule download at specific interval", self.schedule_selected_downloads)
         menu.addAction("Manage Queue Order...", self.open_queue_manager)
+        torrent_selected = [t for t in selected_for_menu if getattr(t, "backend_type", "http") == "torrent"]
+        if torrent_selected:
+            menu.addSeparator()
+            stop_seed_act = QAction("Stop Seeding", self)
+            stop_seed_act.setEnabled(any(t.status == "Seeding" for t in torrent_selected))
+            stop_seed_act.triggered.connect(self.stop_seeding_selected)
+            menu.addAction(stop_seed_act)
+
+            copy_hash_act = QAction("Copy Info Hash", self)
+            copy_hash_act.setEnabled(any(bool((getattr(t, "info_hash", "") or "").strip()) for t in torrent_selected))
+            copy_hash_act.triggered.connect(self.copy_info_hash_selected)
+            menu.addAction(copy_hash_act)
+
+            remove_del_act = QAction("Remove && Delete Files...", self)
+            remove_del_act.triggered.connect(self.remove_and_delete_selected_torrents)
+            menu.addAction(remove_del_act)
         menu.addSeparator()
         menu.addAction("Delete", self.delete_selected)
         menu.exec(self.tree.viewport().mapToGlobal(position))
@@ -5720,6 +5771,80 @@ class MainWindow(QMainWindow):
             if hasattr(self, "backend_registry"):
                 self.backend_registry.apply_bandwidth_limit(self.settings.get("bandwidth_limit", 0))
                 self.backend_registry.update_torrent_config(self.settings.get("torrent_settings", {}))
+            self._refresh_vpn_indicator(async_probe=True)
+
+    def _apply_vpn_indicator_state(self, state):
+        """Apply computed VPN/proxy pill state to Live Telemetry header only on actual change."""
+        lbl = getattr(self, "vpn_indicator_label", None)
+        if lbl is None:
+            return
+        sig = (
+            bool(state.get("visible", False)),
+            str(state.get("text", "")),
+            str(state.get("level", "hidden")),
+            str(state.get("tooltip", "")),
+        )
+        if sig == getattr(self, "_vpn_last_indicator_sig", None):
+            return
+        self._vpn_last_indicator_sig = sig
+        visible, text, level, tooltip = sig
+        if not visible:
+            lbl.setVisible(False)
+            lbl.setText("")
+            lbl.setToolTip("")
+            return
+        prev_level = lbl.property("vpnLevel")
+        lbl.setText(text)
+        lbl.setToolTip(tooltip)
+        if prev_level != level:
+            lbl.setProperty("vpnLevel", level)
+            st = lbl.style()
+            if st is not None:
+                st.unpolish(lbl)
+                st.polish(lbl)
+        lbl.setVisible(True)
+
+    def _refresh_vpn_indicator(self, async_probe=True):
+        """Event-driven refresh of the Live Telemetry VPN/proxy pill (zero 500ms tick cost)."""
+        cfg = sanitize_torrent_settings(self.settings.get("torrent_settings", {}))
+        iface = (cfg.get("network_interface") or "").strip()
+
+        if iface:
+            if self._vpn_poll_timer is None:
+                self._vpn_poll_timer = QTimer(self)
+                self._vpn_poll_timer.timeout.connect(lambda: self._refresh_vpn_indicator(async_probe=True))
+            if not self._vpn_poll_timer.isActive():
+                self._vpn_poll_timer.start(15_000)
+        else:
+            if self._vpn_poll_timer is not None and self._vpn_poll_timer.isActive():
+                self._vpn_poll_timer.stop()
+
+        self._vpn_refresh_gen += 1
+        gen = self._vpn_refresh_gen
+
+        if not iface:
+            self._apply_vpn_indicator_state(compute_vpn_indicator_state(cfg, active_interfaces=[]))
+            return
+
+        # Show non-alarming pending state immediately if pill wasn't already visible
+        if self._vpn_last_indicator_sig is None or not self._vpn_last_indicator_sig[0]:
+            self._apply_vpn_indicator_state(compute_vpn_indicator_state(cfg, active_interfaces=None))
+
+        if async_probe:
+            def _probe():
+                try:
+                    ifaces = list_network_interfaces()
+                except Exception:
+                    ifaces = []
+                if not getattr(self, "_closing", False):
+                    self._vpn_interfaces_ready.emit(gen, ifaces)
+            threading.Thread(target=_probe, daemon=True).start()
+
+    def _on_vpn_interfaces_ready(self, gen, active_interfaces):
+        if getattr(self, "_closing", False) or gen != getattr(self, "_vpn_refresh_gen", 0):
+            return
+        cfg = sanitize_torrent_settings(self.settings.get("torrent_settings", {}))
+        self._apply_vpn_indicator_state(compute_vpn_indicator_state(cfg, active_interfaces=active_interfaces))
 
     # ------------------------------------------------------------------
     # Download scheduling
@@ -6395,18 +6520,21 @@ class MainWindow(QMainWindow):
                 
         # Proceed with deletion
         for task in tasks_to_delete:
-            # 1. Cancel the task if it's active
+            # 1. Cancel / detach from backend (and delete torrent payload via engine if requested)
             task.cancel_flag = True
-            task.status = "Cancelled"
-
-            # 2. Delete the physical file if requested
-            if delete_files and os.path.exists(task.filepath):
-                try:
-                    os.remove(task.filepath)
-                    if os.path.exists(segment_state_path(task.filepath)):
-                        os.remove(segment_state_path(task.filepath))
-                except Exception as e:
-                    logging.error("Failed to delete %s: %s", task.filepath, e)
+            if getattr(task, "backend_type", "http") == "torrent" and hasattr(self, "backend_registry"):
+                self.backend_registry.remove_task(task, delete_files=delete_files)
+                task.status = "Cancelled"
+            else:
+                task.status = "Cancelled"
+                # 2. Delete the physical HTTP file if requested
+                if delete_files and os.path.exists(task.filepath):
+                    try:
+                        os.remove(task.filepath)
+                        if os.path.exists(segment_state_path(task.filepath)):
+                            os.remove(segment_state_path(task.filepath))
+                    except Exception as e:
+                        logging.error("Failed to delete %s: %s", task.filepath, e)
 
             # 3. Remove from UI tree
             if task.tree_item:
@@ -6423,7 +6551,111 @@ class MainWindow(QMainWindow):
                 self.tasks.remove(task)
                 
         self.trigger_history_save()
-                
+
+    def stop_seeding_selected(self):
+        """Stop seeding selected torrent task(s) while keeping downloaded files on disk."""
+        changed = False
+        for task in self.get_selected_tasks():
+            if getattr(task, "backend_type", "http") == "torrent" and task.status == "Seeding":
+                if hasattr(self, "backend_registry") and self.backend_registry.stop_seeding(task):
+                    changed = True
+        if changed:
+            self.trigger_history_save()
+
+    def copy_info_hash_selected(self):
+        """Copy unique non-empty BitTorrent info hash(es) for selected torrent(s) to clipboard."""
+        hashes = list(dict.fromkeys(
+            (getattr(t, "info_hash", "") or "").strip()
+            for t in self.get_selected_tasks()
+            if getattr(t, "backend_type", "http") == "torrent"
+            and (getattr(t, "info_hash", "") or "").strip()
+        ))
+        if hashes:
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText("\n".join(hashes))
+
+    def remove_and_delete_selected_torrents(self):
+        """Remove selected torrent(s) and permanently delete their local files after mandatory confirmation."""
+        selected = self.get_selected_tasks()
+        torrent_tasks = [t for t in selected if getattr(t, "backend_type", "http") == "torrent"]
+        if not torrent_tasks:
+            return
+        http_tasks = [t for t in selected if getattr(t, "backend_type", "http") != "torrent"]
+
+        dlg = ThemedModalDialog(
+            title="Delete Torrent Files?",
+            theme_spec=get_active_theme(),
+            icon_path=self._resolve_dialog_icon_path(),
+            parent=self,
+        )
+        dlg.setMinimumWidth(440)
+        body_layout = dlg.body_layout
+        if len(torrent_tasks) == 1:
+            t0 = torrent_tasks[0]
+            msg = (
+                f"Permanently delete downloaded files from disk and remove this torrent from the queue?\n\n"
+                f"Torrent: {t0.filename}\n"
+                f"Folder: {t0.save_dir}"
+            )
+        else:
+            shown = [f"• {t.filename}" for t in torrent_tasks[:10]]
+            if len(torrent_tasks) > 10:
+                shown.append(f"… and {len(torrent_tasks) - 10} more")
+            msg = (
+                f"Permanently delete downloaded files from disk and remove {len(torrent_tasks)} torrent(s)?\n\n"
+                + "\n".join(shown)
+            )
+        if http_tasks:
+            msg += (
+                f"\n\nNote: {len(http_tasks)} non-torrent task(s) in your selection will only be "
+                "removed from the queue; their files will not be deleted."
+            )
+
+        info_lbl = QLabel(msg)
+        info_lbl.setWordWrap(True)
+        body_layout.addWidget(info_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setDefault(True)
+        cancel_btn.setAutoDefault(True)
+        cancel_btn.clicked.connect(dlg.reject)
+        delete_btn = QPushButton("Delete Files")
+        delete_btn.setObjectName("dangerBtn")
+        delete_btn.clicked.connect(dlg.accept)
+        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(delete_btn)
+        body_layout.addLayout(btn_row)
+        cancel_btn.setFocus()
+
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        for task in selected:
+            task.cancel_flag = True
+            if getattr(task, "backend_type", "http") == "torrent":
+                if hasattr(self, "backend_registry"):
+                    self.backend_registry.remove_task(task, delete_files=True)
+            else:
+                if hasattr(self, "backend_registry"):
+                    self.backend_registry.cancel_task(task)
+            task.status = "Cancelled"
+
+            if task.tree_item:
+                parent = task.tree_item.parent()
+                if parent:
+                    parent.removeChild(task.tree_item)
+                    if parent.childCount() == 0:
+                        idx = self.tree.indexOfTopLevelItem(parent)
+                        if idx >= 0:
+                            self.tree.takeTopLevelItem(idx)
+            if task in self.tasks:
+                self.tasks.remove(task)
+
+        self.trigger_history_save()
+
     def clear_finished(self):
         to_remove = [t for t in self.tasks if t.status in ("Completed", "Completed ✓", "Extracted", "Cancelled", "Extract Cancelled", "Verified")]
         
@@ -6470,7 +6702,8 @@ class MainWindow(QMainWindow):
                 prog_str = f"{task.extract_progress:.1f}%" if task.extract_progress is not None else "-"
             else:
                 prog_str = f"{task.progress:.1f}%" if task.status not in ("Extracted", "Extract Error") else "-"
-            speed_str = f"{task.speed:.2f} MB/s" if task.status == "Downloading" else "-"
+            status_str = format_torrent_status(task)
+            speed_str = format_torrent_speed(task)
             size_mb = task.total_bytes / (1024*1024)
             dl_mb = task.downloaded_bytes / (1024*1024)
             size_str = f"{dl_mb:.1f} / {size_mb:.1f} MB" if task.total_bytes > 0 else "-"
@@ -6480,25 +6713,32 @@ class MainWindow(QMainWindow):
                 remaining_bytes = task.total_bytes - task.downloaded_bytes
                 eta_seconds = remaining_bytes / (task.speed * 1024 * 1024)
                 eta_str = self.format_eta(eta_seconds)
-            elif task.status in ("Completed", "Completed ✓", "Extracted", "Extracting...", "Verifying...", "Verified"):
+            elif task.status in ("Completed", "Completed ✓", "Extracted", "Extracting...", "Verifying...", "Verified", "Seeding"):
                 eta_str = "-"
             
             item = task.tree_item
             if item.text(0) != task.filename:
                 item.setText(0, task.filename)
-            if item.text(2) != task.status:
-                item.setText(2, task.status)
-            # Apply word wrap to the tooltip text to avoid very long horizontal lines
-            if ("Error" in task.status or task.status == "Corrupt") and task.error_message:
-                tip = "\n".join(textwrap.wrap(task.error_message, width=60))
-            elif task.status in ("Completed ✓", "Verified"):
-                tip = "Archive integrity verified — file size, headers, and CRC passed with no errors."
-            elif task.status == "Waiting for you to solve CAPTCHA":
-                tip = "Complete the \"Verify you are human\" check in the browser window that opened."
+            if item.text(2) != status_str:
+                item.setText(2, status_str)
+            torrent_tip = format_torrent_tooltip(task)
+            if torrent_tip is not None:
+                if item.toolTip(2) != torrent_tip:
+                    item.setToolTip(2, torrent_tip)
+                if item.toolTip(4) != torrent_tip:
+                    item.setToolTip(4, torrent_tip)
             else:
-                tip = ""
-            if item.toolTip(2) != tip:
-                item.setToolTip(2, tip)
+                # Apply word wrap to the tooltip text to avoid very long horizontal lines
+                if ("Error" in task.status or task.status == "Corrupt") and task.error_message:
+                    tip = "\n".join(textwrap.wrap(task.error_message, width=60))
+                elif task.status in ("Completed ✓", "Verified"):
+                    tip = "Archive integrity verified — file size, headers, and CRC passed with no errors."
+                elif task.status == "Waiting for you to solve CAPTCHA":
+                    tip = "Complete the \"Verify you are human\" check in the browser window that opened."
+                else:
+                    tip = ""
+                if item.toolTip(2) != tip:
+                    item.setToolTip(2, tip)
             if item.text(3) != prog_str:
                 item.setText(3, prog_str)
             if item.text(4) != speed_str:
@@ -6520,9 +6760,10 @@ class MainWindow(QMainWindow):
                 item.setData(1, Qt.ItemDataRole.UserRole, task.status)
                 
         # Update telemetry stat counters
-        active_count = sum(1 for t in self.tasks if t.status in ("Downloading", "Starting...", "Solving CAPTCHA...", "Waiting for you to solve CAPTCHA", "Extracting...", "Verifying..."))
+        active_count = sum(1 for t in self.tasks if t.status in TORRENT_ACTIVE_STATUSES)
+        seeding_count = sum(1 for t in self.tasks if t.status == "Seeding")
         queued_count = sum(1 for t in self.tasks if t.status in ("Queued", "Pending"))
-        done_count = sum(1 for t in self.tasks if t.status in ("Completed", "Completed ✓", "Extracted", "Extract Cancelled", "Verified"))
+        done_count = sum(1 for t in self.tasks if t.status in ("Completed", "Completed ✓", "Extracted", "Extract Cancelled", "Verified", "Seeding"))
         s_act, s_q, s_done = str(active_count), str(queued_count), str(done_count)
         if self.stat_active_val.text() != s_act:
             self.stat_active_val.setText(s_act)
@@ -6536,7 +6777,10 @@ class MainWindow(QMainWindow):
             self.global_speed_label.setText(speed_txt)
         if getattr(self, '_tray_icon', None) is not None and self._tray_icon.isVisible():
             if active_count > 0:
-                self._tray_icon.setToolTip(f"BrassFork — {active_count} active · {global_speed:.2f} MB/s")
+                seed_suffix = f" · {seeding_count} seeding" if seeding_count > 0 else ""
+                self._tray_icon.setToolTip(f"BrassFork — {active_count} active · {global_speed:.2f} MB/s{seed_suffix}")
+            elif seeding_count > 0:
+                self._tray_icon.setToolTip(f"BrassFork — {seeding_count} seeding")
             elif queued_count > 0:
                 self._tray_icon.setToolTip(f"BrassFork — {queued_count} queued")
             else:
@@ -6559,6 +6803,7 @@ class MainWindow(QMainWindow):
             all_completed = True
             any_error = False
             any_downloading = False
+            any_seeding = False
             extracting_progress = []
 
             child_count = batch_item.childCount()
@@ -6585,13 +6830,15 @@ class MainWindow(QMainWindow):
                             
                     total_speed += getattr(task, 'speed', 0.0)
                     
-                    if task.status not in ("Completed", "Completed ✓", "Extracted", "Extracting...", "Extract Cancelled", "Verified", "Verifying..."):
+                    if task.status not in BATCH_COMPLETED_STATUSES:
                         all_completed = False
+                    if task.status == "Seeding":
+                        any_seeding = True
                     if task.status in ("Extracting...", "Verifying..."):
                         extracting_progress.append(task.extract_progress)
                     if "Error" in task.status or task.status == "Corrupt":
                         any_error = True
-                    if task.status in ("Downloading", "Starting...", "Pending"):
+                    if task.status in BATCH_ACTIVE_STATUSES:
                         any_downloading = True
                         
             # Determine batch status
@@ -6601,6 +6848,8 @@ class MainWindow(QMainWindow):
                     batch_status = "Verifying..."
                 elif extracting_progress:
                     batch_status = "Extracting..."
+                elif any_seeding:
+                    batch_status = "Seeding"
                 elif all(t.status in ("Completed ✓", "Verified") for t in self.tasks if t.folder_name == batch_item.text(0)):
                     batch_status = "Completed ✓"
                 else:

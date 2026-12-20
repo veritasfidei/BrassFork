@@ -93,6 +93,10 @@ class DownloadBackend(ABC):
     def remove_task(self, task: Any, delete_files: bool = False) -> None:
         """Detach a task from this backend (and optionally remove local files)."""
 
+    def stop_seeding(self, task: Any) -> bool:
+        """Stop seeding a completed task while keeping local files (no-op for HTTP)."""
+        return False
+
     @abstractmethod
     def poll_tasks(self, tasks: Iterable[Any]) -> None:
         """Refresh live progress/speed/peer state for tasks owned by this backend."""
@@ -253,6 +257,17 @@ class TorrentDownloadBackend(DownloadBackend):
                 self._engine.cancel_task(task)
             task.status = "Cancelled"
 
+    def stop_seeding(self, task: Any) -> bool:
+        if self._engine is not None and hasattr(self._engine, "stop_seeding"):
+            return bool(self._engine.stop_seeding(task))
+        if getattr(task, "status", "") == "Seeding":
+            task.progress = 100.0
+            task.speed = 0.0
+            task.upload_speed = 0.0
+            task.status = "Completed"
+            return True
+        return False
+
     def remove_task(self, task: Any, delete_files: bool = False) -> None:
         task.cancel_flag = True
         if self._engine is not None and hasattr(self._engine, "remove_task"):
@@ -331,6 +346,9 @@ class BackendRegistry:
 
     def cancel_task(self, task: Any) -> None:
         self.for_task(task).cancel_task(task)
+
+    def stop_seeding(self, task: Any) -> bool:
+        return bool(self.for_task(task).stop_seeding(task))
 
     def remove_task(self, task: Any, delete_files: bool = False) -> None:
         self.for_task(task).remove_task(task, delete_files=delete_files)

@@ -77,6 +77,28 @@ QLabel#speedDisplay {
     letter-spacing: -0.5px;
 }
 
+QLabel#vpnIndicator {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 9px;
+    border: 1px solid rgba(88, 166, 255, 0.42);
+    background-color: rgba(88, 166, 255, 0.15);
+    color: #58a6ff;
+}
+
+QLabel#vpnIndicator[vpnLevel="ok"] {
+    background-color: rgba(63, 185, 80, 0.16);
+    border: 1px solid rgba(63, 185, 80, 0.45);
+    color: #3fb950;
+}
+
+QLabel#vpnIndicator[vpnLevel="warn"] {
+    background-color: rgba(248, 81, 73, 0.18);
+    border: 1px solid rgba(248, 81, 73, 0.50);
+    color: #f85149;
+}
+
 /* Input Fields */
 QLineEdit, QTextEdit, QSpinBox, QComboBox {
     background-color: #0a0c0f;

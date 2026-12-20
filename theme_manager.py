@@ -638,6 +638,15 @@ def build_qss_from_tokens(theme_spec: Dict[str, Any]) -> str:
 
     check_disabled = _CHECK_GREY_DARK if is_dark else _CHECK_GREY
     dot_disabled = _DOT_GREY_DARK if is_dark else _DOT_GREY
+    vpn_ok_bg = "rgba(63, 185, 80, 0.16)" if is_dark else "rgba(26, 127, 55, 0.12)"
+    vpn_ok_fg = "#3fb950" if is_dark else "#1a7f37"
+    vpn_ok_bd = "rgba(63, 185, 80, 0.45)" if is_dark else "rgba(26, 127, 55, 0.35)"
+    vpn_warn_bg = "rgba(248, 81, 73, 0.18)" if is_dark else "rgba(207, 34, 46, 0.12)"
+    vpn_warn_fg = "#f85149" if is_dark else "#cf222e"
+    vpn_warn_bd = "rgba(248, 81, 73, 0.50)" if is_dark else "rgba(207, 34, 46, 0.40)"
+    vpn_info_bg = "rgba(88, 166, 255, 0.15)" if is_dark else "rgba(9, 105, 218, 0.11)"
+    vpn_info_fg = "#58a6ff" if is_dark else "#0969da"
+    vpn_info_bd = "rgba(88, 166, 255, 0.42)" if is_dark else "rgba(9, 105, 218, 0.32)"
 
     central_rule = (
         "QWidget#centralCanvas {\n    background-color: transparent;\n}\n"
@@ -711,6 +720,34 @@ QLabel#speedDisplay {{
     font-weight: 800;
     color: {c['speed']};
     letter-spacing: -0.5px;
+}}
+
+QLabel#vpnIndicator {{
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 9px;
+    border: 1px solid {vpn_info_bd};
+    background-color: {vpn_info_bg};
+    color: {vpn_info_fg};
+}}
+
+QLabel#vpnIndicator[vpnLevel="ok"] {{
+    background-color: {vpn_ok_bg};
+    border: 1px solid {vpn_ok_bd};
+    color: {vpn_ok_fg};
+}}
+
+QLabel#vpnIndicator[vpnLevel="warn"] {{
+    background-color: {vpn_warn_bg};
+    border: 1px solid {vpn_warn_bd};
+    color: {vpn_warn_fg};
+}}
+
+QLabel#vpnIndicator[vpnLevel="info"] {{
+    background-color: {vpn_info_bg};
+    border: 1px solid {vpn_info_bd};
+    color: {vpn_info_fg};
 }}
 
 /* Input Fields */

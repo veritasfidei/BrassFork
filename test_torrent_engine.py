@@ -533,5 +533,244 @@ class TestTorrentEngine(unittest.TestCase):
             self.assertLess(elapsed_ipc, 0.15)
             self.assertFalse(os.path.exists(state_path))
 
+
+
+class TestTask7SwarmFormatting(unittest.TestCase):
+    def test_http_regression_unchanged(self):
+        from types import SimpleNamespace
+        from torrent_engine import format_torrent_status, format_torrent_speed, format_torrent_tooltip
+
+        http_dl = SimpleNamespace(backend_type="http", status="Downloading", speed=4.2, upload_speed=1.5, seeds=10, peers=3)
+        self.assertEqual(format_torrent_status(http_dl), "Downloading")
+        self.assertEqual(format_torrent_speed(http_dl), "4.20 MB/s")
+        self.assertIsNone(format_torrent_tooltip(http_dl))
+
+        http_idle = SimpleNamespace(backend_type="http", status="Paused", speed=2.5)
+        self.assertEqual(format_torrent_speed(http_idle), "-")
+
+    def test_torrent_status_and_speed_variants(self):
+        from types import SimpleNamespace
+        from torrent_engine import format_torrent_status, format_torrent_speed
+
+        t_both = SimpleNamespace(backend_type="torrent", status="Downloading", speed=4.2, upload_speed=0.35, seeds=12, peers=4)
+        self.assertEqual(format_torrent_status(t_both), "Downloading · S:12 P:4")
+        self.assertEqual(format_torrent_speed(t_both), "↓ 4.20 · ↑ 0.35 MB/s")
+
+        t_dl_only = SimpleNamespace(backend_type="torrent", status="Downloading", speed=4.2, upload_speed=0.002, seeds=5, peers=2)
+        self.assertEqual(format_torrent_speed(t_dl_only), "↓ 4.20 MB/s")
+
+        t_stalled_dl_ul = SimpleNamespace(backend_type="torrent", status="Downloading", speed=0.0, upload_speed=0.4, seeds=0, peers=1)
+        self.assertEqual(format_torrent_speed(t_stalled_dl_ul), "↓ 0.00 · ↑ 0.40 MB/s")
+
+        t_stalled = SimpleNamespace(backend_type="torrent", status="Downloading", speed=0.0, upload_speed=0.0, seeds=0, peers=0)
+        self.assertEqual(format_torrent_speed(t_stalled), "↓ 0.00 MB/s")
+
+        t_seed = SimpleNamespace(backend_type="torrent", status="Seeding", speed=0.0, upload_speed=0.40, seeds=5, peers=2)
+        self.assertEqual(format_torrent_status(t_seed), "Seeding · S:5 P:2")
+        self.assertEqual(format_torrent_speed(t_seed), "↑ 0.40 MB/s")
+
+        t_seed_idle = SimpleNamespace(backend_type="torrent", status="Seeding", speed=0.0, upload_speed=0.001, seeds=1, peers=0)
+        self.assertEqual(format_torrent_speed(t_seed_idle), "-")
+
+        t_meta = SimpleNamespace(backend_type="torrent", status="Fetching Metadata...", speed=1.2, upload_speed=0.5, seeds=3, peers=4)
+        self.assertEqual(format_torrent_status(t_meta), "Fetching Metadata...")
+        self.assertEqual(format_torrent_speed(t_meta), "-")
+
+    def test_dirty_numeric_inputs_and_tooltip(self):
+        from types import SimpleNamespace
+        from torrent_engine import format_torrent_status, format_torrent_speed, format_torrent_tooltip
+
+        dirty = SimpleNamespace(
+            backend_type="torrent",
+            status="Downloading",
+            speed=float("nan"),
+            upload_speed=float("inf"),
+            seeds=-5,
+            peers=None,
+            ratio=float("nan"),
+            info_hash="",
+            error_message="",
+        )
+        self.assertEqual(format_torrent_status(dirty), "Downloading · S:0 P:0")
+        self.assertEqual(format_torrent_speed(dirty), "↓ 0.00 MB/s")
+        tip = format_torrent_tooltip(dirty)
+        self.assertIn("Info Hash: N/A", tip)
+        self.assertIn("Swarm: 0 seeds · 0 peers", tip)
+        self.assertIn("Ratio: 0.00", tip)
+        self.assertNotIn("Error:", tip)
+
+        with_err = SimpleNamespace(
+            backend_type="torrent",
+            status="Error",
+            speed=0.0,
+            upload_speed=0.0,
+            seeds=2,
+            peers=8,
+            ratio=1.25,
+            info_hash="abcdef123456",
+            error_message="Disk full",
+        )
+        tip2 = format_torrent_tooltip(with_err)
+        self.assertIn("Info Hash: abcdef123456", tip2)
+        self.assertIn("Ratio: 1.25", tip2)
+        self.assertIn("Error: Disk full", tip2)
+
+
+class TestTask7StopSeedingAndSafeDelete(unittest.TestCase):
+    def test_stop_seeding_detaches_handle_keeps_files_and_deletes_fastresume(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_lt = _FakeLibtorrent()
+            engine = TorrentEngine(state_dir=tmp, lt_module=fake_lt)
+            payload = os.path.join(tmp, "game.iso")
+            with open(payload, "wb") as fh:
+                fh.write(b"12345")
+
+            task = SimpleNamespace(
+                uid="seed-uid-1",
+                backend_type="torrent",
+                link="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                save_dir=tmp,
+                filename="game.iso",
+                filepath=payload,
+                status="Seeding",
+                progress=100.0,
+                speed=0.0,
+                upload_speed=1.5,
+                info_hash="",
+                selected_files=None,
+            )
+            self.assertTrue(engine.start_task(task))
+            task.status = "Seeding"
+            task.upload_speed = 1.5
+            resume_path = engine._resume_file_path(task.uid)
+            with open(resume_path, "wb") as fh:
+                fh.write(b"fastresume")
+
+            self.assertTrue(engine.stop_seeding(task))
+            self.assertEqual(task.status, "Completed")
+            self.assertEqual(task.progress, 100.0)
+            self.assertEqual(task.upload_speed, 0.0)
+            self.assertNotIn(task.uid, engine._handles)
+            self.assertFalse(os.path.exists(resume_path))
+            self.assertTrue(os.path.exists(payload))
+
+            # Second call is a safe no-op
+            self.assertFalse(engine.stop_seeding(task))
+            engine.shutdown()
+
+    def test_safe_delete_torrent_payload_single_folder_and_containment(self):
+        from types import SimpleNamespace
+        from torrent_engine import safe_delete_torrent_payload
+
+        with tempfile.TemporaryDirectory() as outer:
+            save_dir = os.path.join(outer, "save")
+            os.makedirs(save_dir)
+            outside_file = os.path.join(outer, "secret.txt")
+            with open(outside_file, "w", encoding="utf-8") as fh:
+                fh.write("keep")
+
+            # 1. Single-file torrent inside save_dir
+            single_file = os.path.join(save_dir, "iso.bin")
+            with open(single_file, "wb") as fh:
+                fh.write(b"abc")
+            t_single = SimpleNamespace(save_dir=save_dir, filename="iso.bin", filepath=single_file)
+            self.assertEqual(safe_delete_torrent_payload(t_single), 1)
+            self.assertFalse(os.path.exists(single_file))
+            self.assertTrue(os.path.isdir(save_dir))
+
+            # 2. Multi-file folder torrent with symlink escape attempt
+            folder = os.path.join(save_dir, "release_pack")
+            sub = os.path.join(folder, "sub")
+            os.makedirs(sub)
+            f1 = os.path.join(folder, "a.bin")
+            f2 = os.path.join(sub, "b.bin")
+            for fp in (f1, f2):
+                with open(fp, "wb") as fh:
+                    fh.write(b"data")
+            link_path = os.path.join(folder, "escape_link.txt")
+            os.symlink(outside_file, link_path)
+
+            t_folder = SimpleNamespace(save_dir=save_dir, filename="release_pack", filepath=folder)
+            deleted = safe_delete_torrent_payload(t_folder)
+            self.assertEqual(deleted, 2)
+            self.assertFalse(os.path.exists(f1))
+            self.assertFalse(os.path.exists(f2))
+            self.assertTrue(os.path.exists(outside_file))  # symlink target untouched!
+
+            # 3. Traversal / save_dir self-deletion blocked
+            t_escape = SimpleNamespace(save_dir=save_dir, filename="../secret.txt", filepath=outside_file)
+            self.assertEqual(safe_delete_torrent_payload(t_escape), 0)
+            self.assertTrue(os.path.exists(outside_file))
+
+            t_self = SimpleNamespace(save_dir=save_dir, filename="", filepath=save_dir)
+            self.assertEqual(safe_delete_torrent_payload(t_self), 0)
+            self.assertTrue(os.path.isdir(save_dir))
+
+    def test_remove_task_post_restart_fallback_deletes_files(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            save_dir = os.path.join(tmp, "dl")
+            os.makedirs(save_dir)
+            f = os.path.join(save_dir, "movie.mkv")
+            with open(f, "wb") as fh:
+                fh.write(b"video")
+            engine = TorrentEngine(state_dir=tmp, lt_module=_FakeLibtorrent())
+            # Not started in engine._handles (simulating post-restart loaded from history.json)
+            task = SimpleNamespace(uid="hist-uid-1", backend_type="torrent", save_dir=save_dir, filename="movie.mkv", filepath=f)
+            engine.remove_task(task, delete_files=True)
+            self.assertFalse(os.path.exists(f))
+            self.assertTrue(os.path.isdir(save_dir))
+
+
+class TestTask7VpnIndicator(unittest.TestCase):
+    def test_compute_vpn_indicator_all_states(self):
+        from torrent_engine import compute_vpn_indicator_state
+
+        # Unconfigured -> hidden
+        s0 = compute_vpn_indicator_state({}, active_interfaces=[("wg0", "wg0")])
+        self.assertFalse(s0["visible"])
+        self.assertEqual(s0["level"], "hidden")
+
+        # Proxy without host -> hidden
+        s_bad_proxy = compute_vpn_indicator_state({"proxy_type": "socks5", "proxy_host": ""}, active_interfaces=[])
+        self.assertFalse(s_bad_proxy["visible"])
+
+        # Proxy-only -> info
+        s_proxy = compute_vpn_indicator_state({"proxy_type": "socks5", "proxy_host": "127.0.0.1", "proxy_port": 1080}, active_interfaces=[])
+        self.assertTrue(s_proxy["visible"])
+        self.assertEqual(s_proxy["level"], "info")
+        self.assertEqual(s_proxy["text"], "Proxy: SOCKS5")
+        self.assertIn("127.0.0.1:1080", s_proxy["tooltip"])
+
+        # Pending probe (active_interfaces=None) -> info, never false warn
+        s_pending = compute_vpn_indicator_state({"network_interface": "wg0"}, active_interfaces=None)
+        self.assertTrue(s_pending["visible"])
+        self.assertEqual(s_pending["level"], "info")
+        self.assertEqual(s_pending["text"], "VPN: wg0")
+
+        # Active VPN case-insensitive tuple match -> ok
+        s_ok = compute_vpn_indicator_state({"network_interface": "WG0"}, active_interfaces=[("wg0", "WireGuard (wg0)")])
+        self.assertTrue(s_ok["visible"])
+        self.assertEqual(s_ok["level"], "ok")
+        self.assertEqual(s_ok["text"], "VPN: WG0")
+
+        # Disconnected VPN -> warn
+        s_off = compute_vpn_indicator_state({"network_interface": "MullvadVPN"}, active_interfaces=[("eth0", "Ethernet")])
+        self.assertTrue(s_off["visible"])
+        self.assertEqual(s_off["level"], "warn")
+        self.assertEqual(s_off["text"], "VPN: Offline")
+        self.assertIn("MullvadVPN", s_off["tooltip"])
+
+        # Long interface name truncation + proxy combined tooltip
+        s_long = compute_vpn_indicator_state(
+            {"network_interface": "ProtonVPN-WireGuard-US", "proxy_type": "http", "proxy_host": "10.0.0.1", "proxy_port": 8080},
+            active_interfaces=["ProtonVPN-WireGuard-US"],
+        )
+        self.assertEqual(s_long["level"], "ok")
+        self.assertTrue(s_long["text"].endswith("…"))
+        self.assertIn("HTTP (10.0.0.1:8080)", s_long["tooltip"])
+
+
 if __name__ == "__main__":
     unittest.main()
