@@ -155,6 +155,7 @@ class TestDownloadBackends(unittest.TestCase):
         reg.remove_task(tor_task, delete_files=True)
         self.assertEqual(engine.removed, [(tor_task, True)])
 
+        self.assertIs(reg.torrent_backend.engine, engine)
         reg.shutdown_all()
         self.assertTrue(engine.shut_down)
 

@@ -758,7 +758,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.3"
-INTERNAL_BUILD_NUMBER = 50
+INTERNAL_BUILD_NUMBER = 51
 
 
 def format_build_label(version: str = CURRENT_VERSION, build_number: int = INTERNAL_BUILD_NUMBER) -> str:
@@ -4092,7 +4092,7 @@ class MainWindow(QMainWindow):
         self.inspector_toggle_btn.setObjectName("filterPill")
         self.inspector_toggle_btn.setCheckable(True)
         self.inspector_toggle_btn.setChecked(True)
-        self.inspector_toggle_btn.setToolTip("Show or hide the dockable Torrent Details panel (General, Swarm & Speed Graph, Trackers, Peers, Content, HTTP Sources)")
+        self.inspector_toggle_btn.setToolTip("Show or hide the dockable Torrent Details panel (General, Speed & Peers Graph, Trackers, Peers, Content, HTTP Sources)")
         self.inspector_toggle_btn.toggled.connect(self._toggle_torrent_inspector)
         qt_layout.addWidget(self.inspector_toggle_btn)
 
@@ -6756,23 +6756,33 @@ class MainWindow(QMainWindow):
     def _restore_and_activate_window(self):
         if self._tray_icon is not None and self._tray_icon.isVisible():
             self._tray_icon.hide()
+        was_maximized = self.isMaximized() or bool(self.windowState() & Qt.WindowState.WindowMaximized)
         was_hidden = self.isHidden()
         if was_hidden:
-            self.show()
+            if was_maximized:
+                self.showMaximized()
+            else:
+                self.show()
             animator = getattr(self, "_window_animator", None)
             if animator is not None and self._window_animations_enabled():
                 animator.animate_restore()
             elif self.windowOpacity() < 0.99:
                 self.setWindowOpacity(1.0)
         if self.isMinimized():
-            self.showNormal()
+            if was_maximized:
+                self.showMaximized()
+            else:
+                self.showNormal()
         self.raise_()
         self.activateWindow()
         if sys.platform == "win32":
             try:
                 import ctypes
                 hwnd = int(self.winId())
-                ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                # Only call SW_RESTORE if minimized (IsIconic) — calling SW_RESTORE on a
+                # maximized window un-maximizes it back to normal size!
+                if ctypes.windll.user32.IsIconic(hwnd):
+                    ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
                 ctypes.windll.user32.SetForegroundWindow(hwnd)
             except Exception:
                 pass
@@ -6883,7 +6893,7 @@ class MainWindow(QMainWindow):
             return False
 
         selected_indices = None
-        if len(info.get("files") or []) > 1:
+        if len(info.get("files") or []) >= 1:
             picker = TorrentFileSelectionDialog(info, parent=self)
             try:
                 if not picker.exec():
@@ -7019,6 +7029,7 @@ class MainWindow(QMainWindow):
                 task = next((t for t in self.tasks if t.tree_item == item), None)
                 if task:
                     task.is_selected = (state == Qt.CheckState.Checked)
+        self._sync_torrent_inspector_selection(clicked_item=item)
                     
     def handle_item_selection_changed(self):
         for i in range(self.tree.topLevelItemCount()):
@@ -7046,8 +7057,13 @@ class MainWindow(QMainWindow):
 
     def _get_torrent_engine(self):
         reg = getattr(self, "backend_registry", None)
-        if reg is not None and hasattr(reg, "torrent_backend"):
-            return getattr(reg.torrent_backend, "engine", None)
+        if reg is None:
+            return None
+        tb = getattr(reg, "torrent_backend", None)
+        if tb is None and hasattr(reg, "get"):
+            tb = reg.get("torrent")
+        if tb is not None:
+            return getattr(tb, "_engine", None) or getattr(tb, "engine", None)
         return None
 
     def _on_inspector_task_mutated(self):
@@ -7088,11 +7104,38 @@ class MainWindow(QMainWindow):
         if dock is not None:
             dock.raise_()
 
-    def _sync_torrent_inspector_selection(self):
+    def _tasks_for_tree_item(self, item):
+        if item is None or self._is_separator_item(item):
+            return []
+        if item.parent() is None:
+            found = []
+            for i in range(item.childCount()):
+                ch = item.child(i)
+                t = next((x for x in self.tasks if x.tree_item == ch), None)
+                if t is not None:
+                    found.append(t)
+            return found
+        t = next((x for x in self.tasks if x.tree_item == item), None)
+        return [t] if t is not None else []
+
+    def _sync_torrent_inspector_selection(self, clicked_item=None):
         if not hasattr(self, "torrent_inspector"):
             return
-        sel = self.get_selected_tasks()
-        torrents = [t for t in sel if getattr(t, "backend_type", "http") == "torrent"]
+        candidates = []
+        if clicked_item is not None:
+            candidates.extend(self._tasks_for_tree_item(clicked_item))
+        if not candidates and hasattr(self, "tree"):
+            cur = self.tree.currentItem()
+            if cur is not None:
+                candidates.extend(self._tasks_for_tree_item(cur))
+            for it in self.tree.selectedItems():
+                for t in self._tasks_for_tree_item(it):
+                    if t not in candidates:
+                        candidates.append(t)
+        if not candidates:
+            candidates = self.get_selected_tasks()
+
+        torrents = [t for t in candidates if getattr(t, "backend_type", "http") == "torrent"]
         if torrents:
             self.torrent_inspector.set_task(torrents[0])
         elif not any(getattr(t, "backend_type", "http") == "torrent" for t in self.tasks):

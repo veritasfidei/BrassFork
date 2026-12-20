@@ -205,6 +205,10 @@ class TorrentDownloadBackend(DownloadBackend):
         self.bandwidth_limit_mb_s: float = 0.0
         self._torrent_config: Optional[Dict[str, Any]] = None
 
+    @property
+    def engine(self) -> Optional[Any]:
+        return self._engine
+
     def attach_engine(self, engine: Any) -> None:
         """Attach a live torrent engine instance and sync current rate limits and config."""
         self._engine = engine
@@ -335,6 +339,10 @@ class BackendRegistry:
 
     def register(self, backend_type: str, backend: DownloadBackend) -> None:
         self._backends[backend_type] = backend
+
+    @property
+    def torrent_backend(self) -> DownloadBackend:
+        return self._backends[BackendType.TORRENT]
 
     def get(self, backend_type: str) -> DownloadBackend:
         return self._backends.get(backend_type, self._backends[BackendType.HTTP])

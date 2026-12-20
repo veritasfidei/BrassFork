@@ -282,11 +282,11 @@ if _HAS_PYQT6:
             p.setPen(c_pr)
             p.drawText(int(swarm_rect.left() + 100), int(swarm_rect.top() + 12), f"● Peers {cur_pr}")
             p.setPen(QColor(175, 175, 175, 190))
-            p.drawText(int(swarm_rect.right() - 88), int(swarm_rect.top() + 12), f"Max {int(max_swm)} swarm")
+            p.drawText(int(swarm_rect.right() - 88), int(swarm_rect.top() + 12), f"Max {int(max_swm)} peers")
 
             if not self._samples:
                 p.setPen(QColor(160, 160, 160, 150))
-                p.drawText(speed_rect, Qt.AlignmentFlag.AlignCenter, "Select an active torrent to plot speed & swarm")
+                p.drawText(speed_rect, Qt.AlignmentFlag.AlignCenter, "Select an active torrent to plot speed & peers")
 
             p.end()
 
@@ -507,7 +507,7 @@ if _HAS_PYQT6:
             self.swarm_graph = SwarmActivityGraph(tab)
             lay.addWidget(self.swarm_graph, stretch=1)
 
-            self.tabs.addTab(tab, "Swarm & Speed")
+            self.tabs.addTab(tab, "Speed & Peers")
 
         def _on_clear_graph(self):
             if self._task is not None:
@@ -697,7 +697,7 @@ if _HAS_PYQT6:
             self._last_task_uid = uid
 
             self.name_lbl.setText(d.get("name", "Torrent"))
-            active_tag = "" if d.get("active") else " (inactive handle — start torrent for live swarm)"
+            active_tag = "" if d.get("active") else " (inactive — start torrent for live stats)"
             self.state_badge.setText(f"{d.get('state_str', '')} · {d.get('progress', 0.0):.1f}%{active_tag}")
 
             # General tab
@@ -719,8 +719,8 @@ if _HAS_PYQT6:
             self._gen_vals["up_speed"].setText(format_speed_human(d["upload_rate"]))
             self._gen_vals["ratio"].setText(f"{d['ratio']:.2f}")
             self._gen_vals["availability"].setText(f"{d['availability']:.2f}")
-            self._gen_vals["seeds"].setText(f"{d['seeds']} ({d['total_seeds']} in swarm)")
-            self._gen_vals["peers"].setText(f"{d['peers']} ({d['total_peers']} in swarm)")
+            self._gen_vals["seeds"].setText(f"{d['seeds']} ({d['total_seeds']} total)")
+            self._gen_vals["peers"].setText(f"{d['peers']} ({d['total_peers']} total)")
             self._gen_vals["active_time"].setText(
                 f"{format_duration_human(d['active_time'])} (seeded {format_duration_human(d['seeding_time'])})"
             )
@@ -744,7 +744,7 @@ if _HAS_PYQT6:
             finally:
                 self._syncing_controls = False
 
-            # Record live speed & swarm sample for the Swarm & Speed Graph
+            # Record live speed & peer sample for the Speed & Peers Graph
             uid_now = getattr(self._task, "uid", "")
             self._history.record(
                 uid_now,
