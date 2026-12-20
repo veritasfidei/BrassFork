@@ -13,8 +13,13 @@ from theme_editor import (
     delete_custom_theme,
     derive_palette_from_seeds,
     duplicate_theme,
+    apply_staged_manage_ops_to_catalog,
+    commit_staged_manage_ops,
     rename_custom_theme,
+    resolve_source_theme_on_disk,
+    resolve_staged_theme_name,
     save_custom_theme_spec,
+    theme_spec_fingerprint,
 )
 from theme_manager import (
     build_qss_from_tokens,
@@ -209,6 +214,76 @@ class TestThemeEditor(unittest.TestCase):
             custom_indices = [i for i, e in enumerate(catalog) if not e["is_protected"]]
             self.assertTrue(protected_indices and custom_indices)
             self.assertLess(max(protected_indices), min(custom_indices))
+
+    def test_theme_spec_fingerprint_detects_design_edits_only(self):
+        import copy
+        base = resolve_theme("Dark")
+        fp1 = theme_spec_fingerprint(base)
+        same_copy = copy.deepcopy(base)
+        same_copy["name"] = "Dark Remix"
+        same_copy["description"] = "Different description"
+        # Renaming metadata alone must not alter the design fingerprint
+        self.assertEqual(fp1, theme_spec_fingerprint(same_copy))
+
+        edited = copy.deepcopy(base)
+        edited["colors"]["accent"] = "#34d399"
+        self.assertNotEqual(fp1, theme_spec_fingerprint(edited))
+
+    def test_staged_manage_ops_do_not_mutate_disk_until_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            user_dir = os.path.join(tmp, "user_themes")
+            save_custom_theme_spec("Alpha Theme", resolve_theme("Dark"), user_dir=user_dir)
+            save_custom_theme_spec("Beta Theme", resolve_theme("Dark"), user_dir=user_dir)
+            invalidate_theme_cache()
+
+            base_catalog = get_theme_catalog(extra_dirs=[user_dir])
+            ops = [
+                ("duplicate", "Dark", "Dark Copy"),
+                ("rename", "Alpha Theme", "Alpha Renamed"),
+                ("delete", "Beta Theme"),
+            ]
+
+            # Staged preview reflects all 3 changes in-memory
+            preview = apply_staged_manage_ops_to_catalog(base_catalog, ops)
+            preview_names = [e["name"] for e in preview]
+            self.assertIn("Dark Copy", preview_names)
+            self.assertIn("Alpha Renamed", preview_names)
+            self.assertNotIn("Alpha Theme", preview_names)
+            self.assertNotIn("Beta Theme", preview_names)
+
+            # Name resolution helpers track renames, deletes, and backing disk source
+            self.assertEqual(resolve_staged_theme_name("Alpha Theme", ops), "Alpha Renamed")
+            self.assertIsNone(resolve_staged_theme_name("Beta Theme", ops))
+            self.assertEqual(resolve_source_theme_on_disk("Alpha Renamed", ops), "Alpha Theme")
+            self.assertEqual(resolve_source_theme_on_disk("Dark Copy", ops), "Dark")
+
+            # Disk MUST still be untouched (simulating user clicking Cancel)
+            disk_before = [e["name"] for e in get_theme_catalog(extra_dirs=[user_dir])]
+            self.assertIn("Alpha Theme", disk_before)
+            self.assertIn("Beta Theme", disk_before)
+            self.assertNotIn("Dark Copy", disk_before)
+            self.assertNotIn("Alpha Renamed", disk_before)
+
+            # Commit applies all staged ops and updates active theme if renamed
+            active_override, errors = commit_staged_manage_ops(
+                ops, active_theme_name="Alpha Theme", user_dir=user_dir
+            )
+            self.assertEqual(errors, [])
+            self.assertEqual(active_override, "Alpha Renamed")
+
+            invalidate_theme_cache()
+            disk_after = [e["name"] for e in get_theme_catalog(extra_dirs=[user_dir])]
+            self.assertIn("Dark Copy", disk_after)
+            self.assertIn("Alpha Renamed", disk_after)
+            self.assertNotIn("Alpha Theme", disk_after)
+            self.assertNotIn("Beta Theme", disk_after)
+
+            # Deleting the active theme falls back to Dark on commit
+            active_override2, errors2 = commit_staged_manage_ops(
+                [("delete", "Alpha Renamed")], active_theme_name="Alpha Renamed", user_dir=user_dir
+            )
+            self.assertEqual(errors2, [])
+            self.assertEqual(active_override2, "Dark")
 
 
 if __name__ == "__main__":

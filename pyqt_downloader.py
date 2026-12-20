@@ -827,7 +827,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.3"
-INTERNAL_BUILD_NUMBER = 60
+INTERNAL_BUILD_NUMBER = 61
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -1197,13 +1197,13 @@ def apply_theme(app, theme_name, force: bool = False):
             app.setPalette(_build_qpalette_from_colors(c))
             _LAST_APPLIED_BASE_TONE = base_tone
 
-        if force or fast_qss != _LAST_APPLIED_QSS:
+        if fast_qss != _LAST_APPLIED_QSS:
             app.setStyleSheet(fast_qss)
             _LAST_APPLIED_QSS = fast_qss
 
         for widget in app.topLevelWidgets():
             if hasattr(widget, "reload_theme_background"):
-                widget.reload_theme_background()
+                widget.reload_theme_background(async_load=True)
     finally:
         for w in frozen_widgets:
             w.setUpdatesEnabled(True)
@@ -4853,30 +4853,22 @@ class MainWindow(QMainWindow):
             dlg.hide()
             dlg.setParent(None)
             dlg.deleteLater()
-            purge_qt_style_caches(QApplication.instance(), reset_stylesheet=(_LIVE_QSS_APPLY_COUNT > 0))
+            # Only perform the heavy double-QSS reset after intense live-drag sessions
+            purge_qt_style_caches(QApplication.instance(), reset_stylesheet=(_LIVE_QSS_APPLY_COUNT >= 12))
 
     def _on_theme_studio_saved(self, saved_name: str):
+        global _LIVE_QSS_APPLY_COUNT
         invalidate_theme_cache()
-        _PREWARMED_BG_IMAGES.clear()
-        _PREWARMED_SCALED_BG.clear()
-        self._bg_raw_cache.clear()
-        self._bg_scaled_cache.clear()
+        # Keep raw wallpaper pixmaps warm; only clear composited tint/scrim cache
         self._bg_composited_cache.clear()
-        self._bg_pixmap = None
-        self._bg_pixmap_path = ""
         self.settings["theme"] = saved_name
         self._rebuild_theme_menu()
         self.switch_theme(saved_name, force=True)
+        _LIVE_QSS_APPLY_COUNT = 0
 
     def _on_theme_studio_changed(self, active_override: str = None):
         invalidate_theme_cache()
-        _PREWARMED_BG_IMAGES.clear()
-        _PREWARMED_SCALED_BG.clear()
-        self._bg_raw_cache.clear()
-        self._bg_scaled_cache.clear()
         self._bg_composited_cache.clear()
-        self._bg_pixmap = None
-        self._bg_pixmap_path = ""
         available = list_theme_names()
         if active_override and active_override in available:
             self.settings["theme"] = active_override
@@ -4899,7 +4891,8 @@ class MainWindow(QMainWindow):
             return None
         if pm.isNull():
             return None
-        self._bg_raw_cache.clear()
+        while len(self._bg_raw_cache) >= 4:
+            self._bg_raw_cache.pop(next(iter(self._bg_raw_cache)))
         self._bg_raw_cache[bg_path] = pm
         return pm
 
@@ -4909,7 +4902,8 @@ class MainWindow(QMainWindow):
         if raw_img is not None and not raw_img.isNull():
             pm = QPixmap.fromImage(raw_img)
             if not pm.isNull():
-                self._bg_raw_cache.clear()
+                while len(self._bg_raw_cache) >= 4:
+                    self._bg_raw_cache.pop(next(iter(self._bg_raw_cache)))
                 self._bg_raw_cache[bg_path] = pm
                 self._bg_pixmap = pm
                 if scaled_img is not None and not scaled_img.isNull():
@@ -4918,8 +4912,9 @@ class MainWindow(QMainWindow):
                         spec = get_active_theme()
                         fit = spec.get("background", {}).get("fit", "cover")
                         skey = (bg_path, sp.width(), sp.height(), fit)
+                        while len(self._bg_scaled_cache) >= 4:
+                            self._bg_scaled_cache.pop(next(iter(self._bg_scaled_cache)))
                         self._bg_scaled_cache[skey] = sp
-                self._bg_composited_cache.clear()
                 self.update()
 
     def reload_theme_background(self, async_load: bool = False, apply_title_bar: bool = True):
@@ -4978,7 +4973,8 @@ class MainWindow(QMainWindow):
             scaled = self._bg_pixmap.scaled(
                 size, aspect, Qt.TransformationMode.SmoothTransformation
             )
-        self._bg_scaled_cache.clear()
+        while len(self._bg_scaled_cache) >= 4:
+            self._bg_scaled_cache.pop(next(iter(self._bg_scaled_cache)))
         self._bg_scaled_cache[skey] = scaled
         return scaled
 
@@ -5033,9 +5029,9 @@ class MainWindow(QMainWindow):
         cp.end()
 
         if not _LIVE_DRAG_ACTIVE:
-            self._bg_composited_cache.clear()
+            while len(self._bg_composited_cache) >= 6:
+                self._bg_composited_cache.pop(next(iter(self._bg_composited_cache)))
             self._bg_composited_cache[cache_key] = composed
-            self._bg_scaled_cache.clear()  # Avoid holding duplicate scaled + composited copies
         self._last_painted_bg = composed
         return composed
 
@@ -5095,9 +5091,9 @@ class MainWindow(QMainWindow):
             for name, action in self.theme_actions.items():
                 action.setChecked(name == applied_name)
 
-        if show_veil:
+        if show_veil and prev_spec.get("name") != applied_name:
             self._theme_transition_overlay = _ThemeTransitionOverlay(
-                self, backdrop_pixmap=prev_bg_pixmap, fill_color=prev_fill, duration_ms=140
+                self, backdrop_pixmap=prev_bg_pixmap, fill_color=prev_fill, duration_ms=100
             )
 
 
