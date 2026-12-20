@@ -721,6 +721,7 @@ from torrent_engine import (
     format_torrent_speed,
     format_torrent_status,
     format_torrent_tooltip,
+    get_torrent_state_dir,
     send_ipc_sources,
     get_windows_association_status,
     inspect_torrent_file,
@@ -741,6 +742,11 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.2.3_01"
+INTERNAL_BUILD_NUMBER = 41
+
+
+def format_build_label(version: str = CURRENT_VERSION, build_number: int = INTERNAL_BUILD_NUMBER) -> str:
+    return f"{version} (Build #{int(build_number)})"
 UPSTREAM_SILVERSPOON_VERSION = "v1.6.0"
 GITHUB_REPO = "veritasfidei/BrassFork"
 def _normalize_ingest_source(raw: str) -> str:
@@ -1609,6 +1615,297 @@ class TorrentFileSelectionDialog(ThemedModalDialog):
             if item.checkState(0) == Qt.CheckState.Checked:
                 indices.append(int(item.data(0, Qt.ItemDataRole.UserRole)))
         return indices
+
+
+
+class DeveloperOptionsDialog(ThemedModalDialog):
+    """Hidden developer toolkit accessible via About BrassFork -> Right-Click -> Developer Options."""
+
+    def __init__(self, main_window, parent=None):
+        self.main_window = main_window
+        icon_path = main_window._resolve_dialog_icon_path() if hasattr(main_window, "_resolve_dialog_icon_path") else ""
+        super().__init__(
+            title=f"Developer Options — Build #{INTERNAL_BUILD_NUMBER}",
+            theme_spec=get_active_theme(),
+            icon_path=icon_path,
+            parent=parent or main_window,
+        )
+        self.setMinimumSize(600, 490)
+
+        header_lbl = QLabel(
+            f"<b>BrassFork {CURRENT_VERSION}</b> &nbsp;·&nbsp; "
+            f"<b>Internal Build #{INTERNAL_BUILD_NUMBER}</b>"
+        )
+        header_lbl.setStyleSheet("font-size: 13px; background: transparent;")
+        self.body_layout.addWidget(header_lbl)
+
+        self._status_line = QLabel("")
+        self._status_line.setWordWrap(True)
+        self._status_line.setStyleSheet("font-size: 11px; opacity: 0.85; background: transparent;")
+        self.body_layout.addWidget(self._status_line)
+
+        tabs = QTabWidget(self)
+        self.body_layout.addWidget(tabs, stretch=1)
+
+        # --- Tab 1: Hidden & Triggered Dialogs ---
+        dialogs_tab = QWidget()
+        dl_layout = QVBoxLayout(dialogs_tab)
+        dl_layout.setContentsMargins(10, 10, 10, 10)
+        dl_layout.setSpacing(8)
+
+        intro_lbl = QLabel(
+            "Launch any first-boot, setup, or trigger-only dialog on demand without altering normal workflows."
+        )
+        intro_lbl.setWordWrap(True)
+        dl_layout.addWidget(intro_lbl)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(8)
+
+        dialog_buttons = [
+            ("Chromium Setup (Missing)", self._open_chromium_missing),
+            ("Chromium Repair (Corrupt)", self._open_chromium_corrupt),
+            ("BitTorrent Setup Wizard", self._open_bittorrent_setup),
+            ("Torrent File Picker (Preview)", self._open_torrent_picker_preview),
+            ("First-Boot Welcome Dialog", self._open_welcome_dialog),
+            ("Appearance & Layout Setup", self._open_appearance_setup),
+            ("Full First-Boot Sequence", self._open_full_first_boot),
+            ("Theme Studio Intro Dialog", self._open_theme_studio_intro),
+            ("Theme Studio", self._open_theme_studio),
+            ("Download Queue Manager", self._open_queue_manager),
+            ("Download Scheduler", self._open_scheduler),
+            ("Settings Dialog", self._open_settings),
+        ]
+        for idx, (label, handler) in enumerate(dialog_buttons):
+            btn = QPushButton(label)
+            btn.clicked.connect(handler)
+            grid.addWidget(btn, idx // 2, idx % 2)
+        dl_layout.addLayout(grid)
+        dl_layout.addStretch()
+        tabs.addTab(dialogs_tab, "Hidden & Triggered Dialogs")
+
+        # --- Tab 2: Build & Runtime Toolkit ---
+        tools_tab = QWidget()
+        tl_layout = QVBoxLayout(tools_tab)
+        tl_layout.setContentsMargins(10, 10, 10, 10)
+        tl_layout.setSpacing(8)
+
+        self._diag_box = QTextEdit()
+        self._diag_box.setReadOnly(True)
+        self._diag_box.setMinimumHeight(180)
+        self._diag_box.setStyleSheet("font-family: Consolas, 'Courier New', monospace; font-size: 11px;")
+        tl_layout.addWidget(self._diag_box, stretch=1)
+
+        actions_grid = QGridLayout()
+        actions_grid.setHorizontalSpacing(8)
+        actions_grid.setVerticalSpacing(8)
+        tool_buttons = [
+            ("Copy Diagnostics", self._copy_diagnostics),
+            ("Refresh Diagnostics", self._refresh_diagnostics),
+            ("Trim Process Memory Now", self._trim_memory_now),
+            ("Refresh VPN / Proxy Pill", self._refresh_vpn_pill),
+            ("Open Settings Folder", self._open_settings_folder),
+            ("Open Torrent State Folder", self._open_torrent_state_folder),
+            ("Reset First-Boot Flags", self._reset_first_boot_flags),
+            ("Force Update Check", self._force_update_check),
+        ]
+        for idx, (label, handler) in enumerate(tool_buttons):
+            btn = QPushButton(label)
+            btn.clicked.connect(handler)
+            actions_grid.addWidget(btn, idx // 2, idx % 2)
+        tl_layout.addLayout(actions_grid)
+        tabs.addTab(tools_tab, "Build & Runtime Toolkit")
+
+        # Footer feedback + Close button
+        footer = QHBoxLayout()
+        self._feedback_lbl = QLabel("")
+        self._feedback_lbl.setStyleSheet("font-size: 11px; background: transparent;")
+        footer.addWidget(self._feedback_lbl, stretch=1)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        footer.addWidget(close_btn)
+        self.body_layout.addLayout(footer)
+
+        self._refresh_diagnostics()
+
+    def _set_feedback(self, msg: str):
+        self._feedback_lbl.setText(msg)
+
+    def _collect_diagnostics_text(self) -> str:
+        mw = self.main_window
+        tasks = list(getattr(mw, "tasks", []))
+        tor_count = sum(1 for t in tasks if getattr(t, "backend_type", "http") == "torrent")
+        http_count = len(tasks) - tor_count
+        seeding = sum(1 for t in tasks if getattr(t, "status", "") == "Seeding")
+        lt_ready = False
+        try:
+            lt_ready = bool(mw.backend_registry.is_torrent_ready())
+        except Exception:
+            pass
+        chromium_ok = False
+        try:
+            chromium_ok = bool(mw._has_installed_chromium())
+        except Exception:
+            pass
+        vpn_state = compute_vpn_indicator_state(
+            mw.settings.get("torrent_settings", {}),
+            active_interfaces=None,
+        )
+        ram_str = "N/A"
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                class _PMC(ctypes.Structure):
+                    _fields_ = [
+                        ("cb", ctypes.c_uint32),
+                        ("PageFaultCount", ctypes.c_uint32),
+                        ("PeakWorkingSetSize", ctypes.c_size_t),
+                        ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t),
+                        ("PeakPagefileUsage", ctypes.c_size_t),
+                    ]
+                pmc = _PMC()
+                pmc.cb = ctypes.sizeof(_PMC)
+                hproc = ctypes.windll.kernel32.GetCurrentProcess()
+                if ctypes.windll.psapi.GetProcessMemoryInfo(hproc, ctypes.byref(pmc), pmc.cb):
+                    ram_str = f"{pmc.WorkingSetSize / (1024 * 1024):.1f} MB (peak {pmc.PeakWorkingSetSize / (1024 * 1024):.1f} MB)"
+            except Exception:
+                pass
+
+        self._status_line.setText(
+            f"Python {sys.version.split()[0]} · {'Frozen EXE' if hasattr(sys, 'frozen') else 'Source'} · "
+            f"libtorrent: {'Installed' if lt_ready else 'Not Installed'} · "
+            f"Chromium: {'Installed' if chromium_ok else 'Missing'}"
+        )
+        lines = [
+            f"Version:         {CURRENT_VERSION}",
+            f"Internal Build:  #{INTERNAL_BUILD_NUMBER}",
+            f"Runtime:         Python {sys.version.split()[0]} ({'frozen' if hasattr(sys, 'frozen') else 'source'}) on {sys.platform}",
+            f"Working Set RAM: {ram_str}",
+            f"Active Theme:    {mw.settings.get('theme', 'Dark')}",
+            f"Layout Preset:   {mw.settings.get('layout_preset', 'Modern Sidebar')}",
+            f"Exp. Animations: {'ON' if mw.settings.get('experimental_window_animations', False) else 'OFF'}",
+            f"Queue Tasks:     {len(tasks)} total ({http_count} HTTP, {tor_count} Torrent, {seeding} Seeding)",
+            f"libtorrent:      {'Installed' if lt_ready else 'Not Installed'}",
+            f"Chromium:        {'Installed' if chromium_ok else 'Missing'}",
+            f"VPN/Proxy Pill:  {vpn_state.get('level')} ({vpn_state.get('text') or 'hidden'})",
+            f"Settings Path:   {get_settings_path()}",
+            f"Torrent State:   {get_torrent_state_dir()}",
+        ]
+        return "\n".join(lines)
+
+    def _refresh_diagnostics(self):
+        self._diag_box.setPlainText(self._collect_diagnostics_text())
+        self._set_feedback("Diagnostics refreshed.")
+
+    def _copy_diagnostics(self):
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._diag_box.toPlainText())
+            self._set_feedback("Diagnostics copied to clipboard.")
+
+    def _trim_memory_now(self):
+        _trim_process_memory(clear_pixmap_cache=True)
+        self._refresh_diagnostics()
+        self._set_feedback("Process working set and pixmap cache trimmed.")
+
+    def _refresh_vpn_pill(self):
+        if hasattr(self.main_window, "_refresh_vpn_indicator"):
+            self.main_window._refresh_vpn_indicator(async_probe=True)
+            self._set_feedback("Triggered background VPN / proxy probe.")
+
+    def _open_path_in_os(self, folder: str):
+        try:
+            os.makedirs(folder, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(folder)
+            else:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+            self._set_feedback(f"Opened: {folder}")
+        except Exception as exc:
+            self._set_feedback(f"Failed to open folder: {exc}")
+
+    def _open_settings_folder(self):
+        self._open_path_in_os(os.path.dirname(get_settings_path()))
+
+    def _open_torrent_state_folder(self):
+        self._open_path_in_os(get_torrent_state_dir())
+
+    def _reset_first_boot_flags(self):
+        self.main_window.settings["show_warning_dialog"] = True
+        self.main_window.settings["appearance_setup_completed"] = False
+        self.main_window.settings["theme_studio_intro_shown"] = False
+        save_settings(self.main_window.settings)
+        self._set_feedback("First-boot flags reset (will prompt on next launch).")
+
+    def _force_update_check(self):
+        self.main_window.manual_update_check()
+        self._set_feedback("Update check triggered.")
+
+    # --- Hidden / Triggered Dialog Launchers ---
+    def _open_chromium_missing(self):
+        ChromiumSetupDialog(
+            parent=self,
+            status_code="missing",
+            detail="Triggered from Developer Options (simulated missing Chromium).",
+        ).exec()
+
+    def _open_chromium_corrupt(self):
+        ChromiumSetupDialog(
+            parent=self,
+            status_code="corrupt",
+            detail="Triggered from Developer Options (simulated corrupt Chromium).",
+        ).exec()
+
+    def _open_bittorrent_setup(self):
+        BitTorrentSetupDialog(parent=self).exec()
+
+    def _open_torrent_picker_preview(self):
+        sample = {
+            "name": "Sample.Release.Pack.v1.0",
+            "total_size": 1_542_300_000,
+            "files": [
+                {"index": 0, "path": "Sample.Release.Pack.v1.0/README.txt", "size": 4_096},
+                {"index": 1, "path": "Sample.Release.Pack.v1.0/data.part1.rar", "size": 771_140_000},
+                {"index": 2, "path": "Sample.Release.Pack.v1.0/data.part2.rar", "size": 771_155_904},
+            ],
+        }
+        TorrentFileSelectionDialog(sample, parent=self).exec()
+
+    def _open_welcome_dialog(self):
+        WarningDialog(self.main_window.settings, self).exec()
+
+    def _open_appearance_setup(self):
+        AppearanceSetupDialog(self.main_window, is_first_launch=True, parent=self).exec()
+
+    def _open_full_first_boot(self):
+        WarningDialog(self.main_window.settings, self).exec()
+        AppearanceSetupDialog(self.main_window, is_first_launch=True, parent=self).exec()
+
+    def _open_theme_studio_intro(self):
+        if hasattr(self.main_window, "open_theme_studio_intro_dialog"):
+            self.main_window.open_theme_studio_intro_dialog()
+
+    def _open_theme_studio(self):
+        if hasattr(self.main_window, "open_theme_studio"):
+            self.main_window.open_theme_studio()
+
+    def _open_queue_manager(self):
+        if hasattr(self.main_window, "open_queue_manager"):
+            self.main_window.open_queue_manager()
+
+    def _open_scheduler(self):
+        if hasattr(self.main_window, "open_queue_scheduler"):
+            self.main_window.open_queue_scheduler()
+
+    def _open_settings(self):
+        if hasattr(self.main_window, "open_settings_dialog"):
+            self.main_window.open_settings_dialog()
 
 
 class SettingsDialog(ThemedModalDialog):
@@ -5369,9 +5666,13 @@ class MainWindow(QMainWindow):
         )
         dlg.exec()
 
+    def open_developer_options_dialog(self, parent=None):
+        dlg = DeveloperOptionsDialog(self, parent=parent or self)
+        dlg.exec()
+
     def show_about_dialog(self):
         html = (
-            f"<h3>BrassFork {CURRENT_VERSION}</h3>"
+            f"<h3>BrassFork {CURRENT_VERSION} &nbsp;<span style='font-size:12px; font-weight:normal; opacity:0.8;'>Build #{INTERNAL_BUILD_NUMBER}</span></h3>"
             "<p>A modern, customizable bulk downloader for FuckingFast, DataNodes, FileKeeper, BZZHR, and direct links.</p>"
             f"<p><b>Credits:</b> Forked from the <a href='https://github.com/billysams21/SilverSpoon'>SilverSpoon</a> project "
             f"({UPSTREAM_SILVERSPOON_VERSION}), originally created and developed by <b>billysams21</b>.</p>"
@@ -5408,6 +5709,42 @@ class MainWindow(QMainWindow):
             min_width=560,
             max_height=580,
         )
+
+        def _show_about_context_menu(local_pos, source_widget):
+            menu = QMenu(dlg)
+            lbl = getattr(dlg, "content_label", None)
+            if lbl is not None and lbl.hasSelectedText():
+                copy_sel = QAction("Copy Selection", menu)
+                copy_sel.triggered.connect(
+                    lambda: QApplication.clipboard().setText(lbl.selectedText())
+                    if QApplication.clipboard() is not None else None
+                )
+                menu.addAction(copy_sel)
+            copy_ver = QAction("Copy Version & Build Info", menu)
+            copy_ver.triggered.connect(
+                lambda: QApplication.clipboard().setText(f"BrassFork {format_build_label()}")
+                if QApplication.clipboard() is not None else None
+            )
+            menu.addAction(copy_ver)
+            menu.addSeparator()
+            dev_act = QAction("Developer Options...", menu)
+            dev_act.triggered.connect(lambda: self.open_developer_options_dialog(parent=dlg))
+            menu.addAction(dev_act)
+            menu.exec(source_widget.mapToGlobal(local_pos))
+
+        for _target in (
+            dlg,
+            getattr(dlg, "dialog_title_bar", None),
+            getattr(dlg, "body_widget", None),
+            getattr(getattr(dlg, "scroll_area", None), "viewport", lambda: None)(),
+            getattr(dlg, "content_label", None),
+        ):
+            if _target is not None:
+                _target.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                _target.customContextMenuRequested.connect(
+                    lambda pos, w=_target: _show_about_context_menu(pos, w)
+                )
+
         dlg.exec()
 
     def show_warning_dialog(self):

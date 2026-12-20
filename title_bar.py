@@ -1177,6 +1177,8 @@ if _HAS_PYQT6:
             )
             content_lbl.setStyleSheet("background: transparent; padding: 2px 4px;")
             scroll.setWidget(content_lbl)
+            self.scroll_area = scroll
+            self.content_label = content_lbl
 
             self.body_layout.addWidget(scroll, stretch=1)
 
