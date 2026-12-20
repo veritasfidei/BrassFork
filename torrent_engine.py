@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import libtorrent_installer
@@ -54,6 +55,60 @@ def default_torrent_settings() -> Dict[str, Any]:
         "upload_limit_mb_s": 0.0,       # 0.0 = unlimited
         "seed_ratio_limit": 0.0,        # 0.0 = stop seeding immediately after completion
     }
+
+
+_VALID_ENCRYPTION_MODES = frozenset({"required", "preferred", "allowed"})
+_VALID_PROXY_TYPES = frozenset({"none", "socks5", "socks5_pw", "http", "http_pw"})
+
+
+def sanitize_torrent_settings(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Merge and clamp BitTorrent settings against hardened defaults."""
+    cfg = default_torrent_settings()
+    if isinstance(raw, dict):
+        cfg.update(raw)
+
+    cfg["bind_interface"] = str(cfg.get("bind_interface", "") or "").strip()
+    try:
+        cfg["listen_port"] = max(0, min(65535, int(cfg.get("listen_port", 6881) or 0)))
+    except (TypeError, ValueError):
+        cfg["listen_port"] = 6881
+
+    enc = str(cfg.get("encryption_mode", "required") or "required").strip().lower()
+    cfg["encryption_mode"] = enc if enc in _VALID_ENCRYPTION_MODES else "required"
+
+    cfg["anonymous_mode"] = bool(cfg.get("anonymous_mode", True))
+    cfg["enable_dht"] = bool(cfg.get("enable_dht", True))
+    cfg["enable_pex"] = bool(cfg.get("enable_pex", True))
+    cfg["enable_lsd"] = bool(cfg.get("enable_lsd", False))
+    cfg["enable_upnp"] = bool(cfg.get("enable_upnp", False))
+
+    p_type = str(cfg.get("proxy_type", "none") or "none").strip().lower()
+    cfg["proxy_type"] = p_type if p_type in _VALID_PROXY_TYPES else "none"
+    cfg["proxy_host"] = str(cfg.get("proxy_host", "") or "").strip()
+    try:
+        cfg["proxy_port"] = max(1, min(65535, int(cfg.get("proxy_port", 1080) or 1080)))
+    except (TypeError, ValueError):
+        cfg["proxy_port"] = 1080
+    cfg["proxy_username"] = str(cfg.get("proxy_username", "") or "")
+    cfg["proxy_password"] = str(cfg.get("proxy_password", "") or "")
+    cfg["proxy_hostnames"] = bool(cfg.get("proxy_hostnames", True))
+    cfg["proxy_peer_connections"] = bool(cfg.get("proxy_peer_connections", True))
+    cfg["proxy_tracker_connections"] = bool(cfg.get("proxy_tracker_connections", True))
+
+    try:
+        cfg["max_connections"] = max(10, min(2000, int(cfg.get("max_connections", 200) or 200)))
+    except (TypeError, ValueError):
+        cfg["max_connections"] = 200
+    try:
+        cfg["upload_limit_mb_s"] = round(max(0.0, min(1000.0, float(cfg.get("upload_limit_mb_s", 0.0) or 0.0))), 2)
+    except (TypeError, ValueError):
+        cfg["upload_limit_mb_s"] = 0.0
+    try:
+        cfg["seed_ratio_limit"] = round(max(0.0, min(50.0, float(cfg.get("seed_ratio_limit", 0.0) or 0.0))), 2)
+    except (TypeError, ValueError):
+        cfg["seed_ratio_limit"] = 0.0
+
+    return cfg
 
 
 def list_network_interfaces() -> List[Tuple[str, str]]:
@@ -329,9 +384,7 @@ class TorrentEngine:
         self._tasks_by_uid: Dict[str, Any] = {}     # task.uid -> DownloadTask
         self._uid_by_handle_key: Dict[str, str] = {}
         self._bandwidth_limit_mb_s: float = 0.0
-        self._torrent_config: Dict[str, Any] = default_torrent_settings()
-        if torrent_config:
-            self._torrent_config.update(torrent_config)
+        self._torrent_config: Dict[str, Any] = sanitize_torrent_settings(torrent_config)
 
         self._stop_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
@@ -384,7 +437,10 @@ class TorrentEngine:
     def update_torrent_config(self, config: Dict[str, Any]) -> None:
         """Update BrassFork's BitTorrent security/privacy config and apply live."""
         with self._lock:
-            self._torrent_config.update(config or {})
+            merged = dict(self._torrent_config)
+            if isinstance(config, dict):
+                merged.update(config)
+            self._torrent_config = sanitize_torrent_settings(merged)
             if self._session is not None and self._lt is not None:
                 pack = build_libtorrent_settings_pack(
                     config=self._torrent_config,
@@ -392,6 +448,20 @@ class TorrentEngine:
                     download_limit_mb_s=self._bandwidth_limit_mb_s,
                 )
                 self._session.apply_settings(pack)
+                tflags = getattr(self._lt, "torrent_flags", None)
+                disable_pex = getattr(tflags, "disable_pex", 0)
+                if disable_pex:
+                    pex_on = bool(self._torrent_config.get("enable_pex", True))
+                    for handle in list(self._handles.values()):
+                        if not handle.is_valid():
+                            continue
+                        try:
+                            if pex_on and hasattr(handle, "unset_flags"):
+                                handle.unset_flags(disable_pex)
+                            elif not pex_on and hasattr(handle, "set_flags"):
+                                handle.set_flags(disable_pex)
+                        except Exception:
+                            pass
 
     def apply_bandwidth_limit(self, limit_mb_s: float) -> None:
         """Apply global download rate cap in MB/s (0 = unlimited)."""
@@ -762,3 +832,208 @@ class TorrentEngine:
             self._uid_by_handle_key.clear()
             self._session = None
             self._worker_thread = None
+
+
+def parse_torrent_display_name(source: str) -> str:
+    """Extract a clean human-readable name from a magnet URI or .torrent file path."""
+    text = (source or "").strip().strip('"').strip("'")
+    if not text:
+        return "Torrent"
+    low = text.lower()
+    if low.startswith("magnet:?"):
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(text).query)
+            dn_list = qs.get("dn") or []
+            if dn_list and dn_list[0].strip():
+                return urllib.parse.unquote_plus(dn_list[0]).strip()
+            for xt in qs.get("xt") or []:
+                m = re.search(r"urn:bt(?:ih|mh):([A-Za-z0-9]+)", xt, re.IGNORECASE)
+                if m:
+                    return f"Torrent ({m.group(1)[:12]})"
+        except Exception:
+            pass
+        return "Magnet Torrent"
+    if low.startswith("file://"):
+        try:
+            text = urllib.parse.unquote(urllib.parse.urlsplit(text).path)
+            if sys.platform == "win32" and text.startswith("/") and len(text) > 2 and text[2] == ":":
+                text = text[1:]
+        except Exception:
+            pass
+    base = os.path.basename(text.rstrip("/\\"))
+    if base.lower().endswith(".torrent"):
+        base = base[:-8]
+    return base.strip() or "Torrent"
+
+
+def inspect_torrent_file(
+    torrent_path: str,
+    save_dir: str = ".",
+    lt_module: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Validate and inspect a .torrent file, returning name, info_hash, total_size, and files."""
+    if not torrent_path or not os.path.isfile(torrent_path):
+        raise FileNotFoundError(f"Torrent file not found: {torrent_path}")
+
+    if lt_module is not None:
+        lt = lt_module
+    else:
+        libtorrent_installer.activate_installed_libtorrent()
+        import libtorrent as lt
+
+    ti = lt.torrent_info(torrent_path)
+    validate_torrent_info_paths(ti, save_dir or ".")
+
+    files_out: List[Dict[str, Any]] = []
+    total_size = 0
+    files_obj = ti.files() if hasattr(ti, "files") else None
+    if files_obj is not None and hasattr(files_obj, "num_files"):
+        for idx in range(files_obj.num_files()):
+            rel_path = files_obj.file_path(idx)
+            fsize = int(files_obj.file_size(idx)) if hasattr(files_obj, "file_size") else 0
+            files_out.append({"index": idx, "path": rel_path, "size": max(0, fsize)})
+            total_size += max(0, fsize)
+
+    if total_size == 0 and hasattr(ti, "total_size"):
+        try:
+            total_size = int(ti.total_size())
+        except Exception:
+            pass
+
+    name = ""
+    if hasattr(ti, "name"):
+        try:
+            name = str(ti.name() or "").strip()
+        except Exception:
+            name = ""
+    if not name:
+        name = parse_torrent_display_name(torrent_path)
+
+    return {
+        "name": name,
+        "info_hash": _format_info_hash(ti),
+        "total_size": total_size,
+        "files": files_out,
+    }
+
+
+def _default_windows_launch_command() -> Tuple[str, str, str]:
+    """Return (exe_path, open_command, icon_path) for registering BrassFork on Windows."""
+    if getattr(sys, "frozen", False):
+        exe = os.path.abspath(sys.executable)
+        cmd = f'"{exe}" "%1"'
+        icon = f'"{exe}",0'
+        return exe, cmd, icon
+    py_exe = os.path.abspath(sys.executable)
+    script = os.path.abspath(os.path.join(os.path.dirname(__file__), "pyqt_downloader.py"))
+    cmd = f'"{py_exe}" "{script}" "%1"'
+    ico_file = os.path.abspath(os.path.join(os.path.dirname(__file__), "BrassFork.ico"))
+    icon = f'"{ico_file}",0' if os.path.isfile(ico_file) else f'"{py_exe}",0'
+    return py_exe, cmd, icon
+
+
+def register_windows_torrent_associations(
+    open_command: Optional[str] = None,
+    icon_path: Optional[str] = None,
+    winreg_module: Optional[Any] = None,
+) -> Tuple[bool, str]:
+    """Register BrassFork in HKCU for .torrent files and magnet: links (no admin required)."""
+    if winreg_module is None and sys.platform != "win32":
+        return False, "Default app registration is only supported on Windows."
+
+    try:
+        wr = winreg_module
+        if wr is None:
+            import winreg as wr
+        _, default_cmd, default_icon = _default_windows_launch_command()
+        cmd = open_command or default_cmd
+        icon = icon_path or default_icon
+        root = wr.HKEY_CURRENT_USER
+
+        def _set_val(subkey: str, name: str, value: str) -> None:
+            with wr.CreateKey(root, subkey) as k:
+                wr.SetValueEx(k, name, 0, wr.REG_SZ, value)
+
+        # 1. .torrent ProgID + OpenWithProgids
+        _set_val(r"Software\Classes\BrassFork.Torrent", "", "BitTorrent File")
+        _set_val(r"Software\Classes\BrassFork.Torrent\DefaultIcon", "", icon)
+        _set_val(r"Software\Classes\BrassFork.Torrent\shell\open\command", "", cmd)
+        _set_val(r"Software\Classes\.torrent\OpenWithProgids", "BrassFork.Torrent", "")
+
+        # 2. magnet: ProgID + direct HKCU protocol handler
+        _set_val(r"Software\Classes\BrassFork.Magnet", "", "URL:Magnet Protocol")
+        _set_val(r"Software\Classes\BrassFork.Magnet", "URL Protocol", "")
+        _set_val(r"Software\Classes\BrassFork.Magnet\DefaultIcon", "", icon)
+        _set_val(r"Software\Classes\BrassFork.Magnet\shell\open\command", "", cmd)
+
+        _set_val(r"Software\Classes\magnet", "", "URL:Magnet Protocol")
+        _set_val(r"Software\Classes\magnet", "URL Protocol", "")
+        _set_val(r"Software\Classes\magnet\DefaultIcon", "", icon)
+        _set_val(r"Software\Classes\magnet\shell\open\command", "", cmd)
+
+        # 3. Windows Default Apps Capabilities + RegisteredApplications
+        _set_val(r"Software\BrassFork\Capabilities", "ApplicationName", "BrassFork")
+        _set_val(
+            r"Software\BrassFork\Capabilities",
+            "ApplicationDescription",
+            "BrassFork Download Manager and BitTorrent Client",
+        )
+        _set_val(r"Software\BrassFork\Capabilities\FileAssociations", ".torrent", "BrassFork.Torrent")
+        _set_val(r"Software\BrassFork\Capabilities\URLAssociations", "magnet", "BrassFork.Magnet")
+        _set_val(r"Software\RegisteredApplications", "BrassFork", r"Software\BrassFork\Capabilities")
+
+        # Notify Explorer / Windows Settings of association changes
+        if winreg_module is None and sys.platform == "win32":
+            try:
+                import ctypes
+                ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+            except Exception:
+                pass
+
+        return True, "BrassFork is registered for .torrent files and magnet: links."
+    except Exception as exc:
+        return False, f"Failed to register Windows associations: {exc}"
+
+
+def get_windows_association_status(winreg_module: Optional[Any] = None) -> Dict[str, bool]:
+    """Return {'registered': bool, 'torrent': bool, 'magnet': bool} for HKCU registrations."""
+    status = {"registered": False, "torrent": False, "magnet": False}
+    if winreg_module is None and sys.platform != "win32":
+        return status
+    try:
+        wr = winreg_module
+        if wr is None:
+            import winreg as wr
+        root = wr.HKEY_CURRENT_USER
+        try:
+            with wr.OpenKey(root, r"Software\RegisteredApplications") as k:
+                val, _ = wr.QueryValueEx(k, "BrassFork")
+                status["registered"] = bool(val)
+        except OSError:
+            pass
+        try:
+            with wr.OpenKey(root, r"Software\Classes\BrassFork.Torrent\shell\open\command") as k:
+                val, _ = wr.QueryValueEx(k, "")
+                status["torrent"] = bool(val)
+        except OSError:
+            pass
+        try:
+            with wr.OpenKey(root, r"Software\Classes\magnet\shell\open\command") as k:
+                val, _ = wr.QueryValueEx(k, "")
+                status["magnet"] = "brassfork" in str(val).lower() or "pyqt_downloader.py" in str(val).lower()
+        except OSError:
+            pass
+    except Exception:
+        pass
+    return status
+
+
+def open_windows_default_apps_settings() -> bool:
+    """Open Windows Settings -> Apps -> Default Apps."""
+    if sys.platform != "win32":
+        return False
+    try:
+        os.startfile("ms-settings:defaultapps")
+        return True
+    except Exception:
+        return False

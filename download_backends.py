@@ -195,12 +195,21 @@ class TorrentDownloadBackend(DownloadBackend):
         self._install_root = install_root
         self._engine = engine
         self.bandwidth_limit_mb_s: float = 0.0
+        self._torrent_config: Optional[Dict[str, Any]] = None
 
     def attach_engine(self, engine: Any) -> None:
-        """Attach a live torrent engine instance and sync current rate limits."""
+        """Attach a live torrent engine instance and sync current rate limits and config."""
         self._engine = engine
         if self._engine is not None and hasattr(self._engine, "apply_bandwidth_limit"):
             self._engine.apply_bandwidth_limit(self.bandwidth_limit_mb_s)
+        if self._engine is not None and self._torrent_config is not None and hasattr(self._engine, "update_torrent_config"):
+            self._engine.update_torrent_config(self._torrent_config)
+
+    def update_torrent_config(self, config: Dict[str, Any]) -> None:
+        """Store and apply updated BitTorrent security, privacy, and seeding settings."""
+        self._torrent_config = dict(config or {})
+        if self._engine is not None and hasattr(self._engine, "update_torrent_config"):
+            self._engine.update_torrent_config(self._torrent_config)
 
     def is_available(self) -> bool:
         return libtorrent_installer.is_libtorrent_installed(override_root=self._install_root)
@@ -337,6 +346,11 @@ class BackendRegistry:
     def apply_bandwidth_limit(self, limit_mb_s: float) -> None:
         for backend in self._backends.values():
             backend.apply_bandwidth_limit(limit_mb_s)
+
+    def update_torrent_config(self, config: Dict[str, Any]) -> None:
+        torrent_backend = self._backends.get(BackendType.TORRENT)
+        if torrent_backend is not None and hasattr(torrent_backend, "update_torrent_config"):
+            torrent_backend.update_torrent_config(config)
 
     def total_download_bps(self, tasks: Optional[Iterable[Any]] = None) -> float:
         task_list = list(tasks) if tasks is not None else None

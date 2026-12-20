@@ -108,7 +108,7 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QTextEdit, QTreeWidget,
     QTreeWidgetItem, QHeaderView, QColorDialog, QFileDialog, QAbstractItemView,
-    QCheckBox, QDialog, QFormLayout, QSpinBox, QDialogButtonBox,
+    QCheckBox, QDialog, QFormLayout, QSpinBox, QDoubleSpinBox, QDialogButtonBox,
     QMessageBox, QInputDialog, QSplashScreen, QMenu, QStyledItemDelegate,
     QComboBox, QFrame, QGridLayout, QProgressBar, QSizePolicy,
     QDateEdit, QRadioButton, QButtonGroup, QGroupBox,
@@ -123,6 +123,11 @@ from PyQt6.QtCore import (
     Qt, QTimer, QUrl, QEvent, QRectF, QSize, QPoint, QPointF, QDate,
     QByteArray, pyqtSignal, pyqtProperty, QLockFile, QPropertyAnimation, QEasingCurve
 )
+try:
+    from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+except Exception:
+    QLocalServer = None
+    QLocalSocket = None
 from theme_styles import DARK_THEME_QSS, LIGHT_THEME_QSS
 import layout_manager
 import queue_manager
@@ -672,7 +677,17 @@ from download_backends import (
     TorrentDownloadBackend,
     detect_backend_type,
 )
-from torrent_engine import TorrentEngine, default_torrent_settings
+from torrent_engine import (
+    TorrentEngine,
+    default_torrent_settings,
+    get_windows_association_status,
+    inspect_torrent_file,
+    list_network_interfaces,
+    open_windows_default_apps_settings,
+    parse_torrent_display_name,
+    register_windows_torrent_associations,
+    sanitize_torrent_settings,
+)
 from chromium_updater import (
     apply_pending_chromium_update,
     ChromiumUpdaterThread,
@@ -694,6 +709,56 @@ from segmented import SegmentedDownload, probe as probe_ranges, state_path as se
 CURRENT_VERSION = "v1.0.2.3_01"
 UPSTREAM_SILVERSPOON_VERSION = "v1.6.0"
 GITHUB_REPO = "veritasfidei/BrassFork"
+_IPC_SERVER_NAME = "BrassFork_SingleInstance_IPC"
+
+
+def _normalize_ingest_source(raw: str) -> str:
+    text = (raw or "").strip().strip('"').strip("'")
+    if not text:
+        return ""
+    if text.lower().startswith("file://"):
+        try:
+            path = urllib.parse.unquote(urllib.parse.urlsplit(text).path)
+            if sys.platform == "win32" and path.startswith("/") and len(path) > 2 and path[2] == ":":
+                path = path[1:]
+            return os.path.normpath(path)
+        except Exception:
+            return text
+    return text
+
+
+def _extract_cli_sources(argv_list) -> list:
+    """Extract magnet URIs, .torrent file paths, or HTTP URLs from CLI arguments."""
+    sources = []
+    for arg in argv_list or []:
+        if not isinstance(arg, str):
+            continue
+        cleaned = _normalize_ingest_source(arg)
+        if not cleaned or cleaned.startswith("-"):
+            continue
+        low = cleaned.lower()
+        if low.startswith(("magnet:?", "http://", "https://")) or low.endswith(".torrent"):
+            sources.append(cleaned)
+    return sources
+
+
+def _send_ipc_sources(sources: list, timeout_ms: int = 1200) -> bool:
+    """Forward CLI sources (or an activation ping) to an already-running BrassFork instance."""
+    if QLocalSocket is None:
+        return False
+    try:
+        sock = QLocalSocket()
+        sock.connectToServer(_IPC_SERVER_NAME)
+        if not sock.waitForConnected(timeout_ms):
+            return False
+        payload = json.dumps({"sources": list(sources or [])}).encode("utf-8")
+        sock.write(payload)
+        sock.flush()
+        sock.waitForBytesWritten(timeout_ms)
+        sock.disconnectFromServer()
+        return True
+    except Exception:
+        return False
 
 def get_settings_path():
     return os.path.expanduser("~/.silverspoon_settings.json")
@@ -746,6 +811,9 @@ def load_settings():
         except Exception:
             pass
 
+    default_settings["torrent_settings"] = sanitize_torrent_settings(
+        default_settings.get("torrent_settings")
+    )
     save_settings(default_settings)
     
     return default_settings
@@ -1362,6 +1430,114 @@ class WarningDialog(ThemedModalDialog):
             self.settings["show_warning_dialog"] = False
         super().accept()
 
+class TorrentFileSelectionDialog(ThemedModalDialog):
+    """Themed modal letting the user choose which files to download from a .torrent."""
+
+    def __init__(self, torrent_info_dict, parent=None):
+        base_dir = getattr(parent, "base_dir", "") if parent is not None else ""
+        icon_path = os.path.join(base_dir, "BrassFork.png") if base_dir else ""
+        if icon_path and not os.path.exists(icon_path):
+            icon_path = os.path.join(base_dir, "BrassFork.ico")
+        super().__init__(
+            title="Select Torrent Files",
+            theme_spec=get_active_theme(),
+            icon_path=icon_path,
+            parent=parent,
+        )
+        self.setMinimumSize(560, 420)
+        self._info = torrent_info_dict or {}
+        self._files = list(self._info.get("files") or [])
+
+        header = QLabel(f"<b>{self._info.get('name', 'Torrent')}</b>")
+        header.setWordWrap(True)
+        header.setStyleSheet("font-size: 13px; background: transparent;")
+        self.body_layout.addWidget(header)
+
+        self.summary_label = QLabel("")
+        self.summary_label.setStyleSheet("background: transparent;")
+        self.body_layout.addWidget(self.summary_label)
+
+        self.file_tree = QTreeWidget()
+        self.file_tree.setHeaderLabels(["File", "Size"])
+        self.file_tree.setRootIsDecorated(False)
+        self.file_tree.setAlternatingRowColors(True)
+        self.file_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.file_tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+
+        for entry in self._files:
+            item = QTreeWidgetItem([entry["path"], self._fmt_bytes(entry.get("size", 0))])
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(0, Qt.CheckState.Checked)
+            item.setData(0, Qt.ItemDataRole.UserRole, int(entry["index"]))
+            item.setData(1, Qt.ItemDataRole.UserRole, int(entry.get("size", 0)))
+            self.file_tree.addTopLevelItem(item)
+
+        self.file_tree.itemChanged.connect(self._update_summary)
+        self.body_layout.addWidget(self.file_tree, 1)
+
+        btn_row = QHBoxLayout()
+        select_all_btn = QPushButton("Select All")
+        select_all_btn.clicked.connect(lambda: self._set_all_checked(True))
+        select_none_btn = QPushButton("Select None")
+        select_none_btn.clicked.connect(lambda: self._set_all_checked(False))
+        btn_row.addWidget(select_all_btn)
+        btn_row.addWidget(select_none_btn)
+        btn_row.addStretch()
+
+        self.add_btn = QPushButton("Add to Queue")
+        self.add_btn.setProperty("accent", True)
+        self.add_btn.clicked.connect(self.accept)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(self.add_btn)
+        self.body_layout.addLayout(btn_row)
+
+        self._update_summary()
+
+    @staticmethod
+    def _fmt_bytes(size_bytes: int) -> str:
+        val = float(max(0, int(size_bytes or 0)))
+        for unit in ("B", "KB", "MB", "GB", "TB"):
+            if val < 1024.0 or unit == "TB":
+                return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+            val /= 1024.0
+        return f"{val:.1f} TB"
+
+    def _set_all_checked(self, checked: bool):
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        self.file_tree.blockSignals(True)
+        for i in range(self.file_tree.topLevelItemCount()):
+            self.file_tree.topLevelItem(i).setCheckState(0, state)
+        self.file_tree.blockSignals(False)
+        self._update_summary()
+
+    def _update_summary(self):
+        sel_count = 0
+        sel_bytes = 0
+        total_count = self.file_tree.topLevelItemCount()
+        total_bytes = 0
+        for i in range(total_count):
+            item = self.file_tree.topLevelItem(i)
+            sz = int(item.data(1, Qt.ItemDataRole.UserRole) or 0)
+            total_bytes += sz
+            if item.checkState(0) == Qt.CheckState.Checked:
+                sel_count += 1
+                sel_bytes += sz
+        self.summary_label.setText(
+            f"Selected {sel_count} of {total_count} files ({self._fmt_bytes(sel_bytes)} / {self._fmt_bytes(total_bytes)})"
+        )
+        self.add_btn.setEnabled(sel_count > 0)
+
+    def get_selected_indices(self):
+        indices = []
+        for i in range(self.file_tree.topLevelItemCount()):
+            item = self.file_tree.topLevelItem(i)
+            if item.checkState(0) == Qt.CheckState.Checked:
+                indices.append(int(item.data(0, Qt.ItemDataRole.UserRole)))
+        return indices
+
+
 class SettingsDialog(ThemedModalDialog):
     def __init__(self, current_settings, parent=None):
         base_dir = getattr(parent, "base_dir", "") if parent is not None else ""
@@ -1374,7 +1550,7 @@ class SettingsDialog(ThemedModalDialog):
             icon_path=icon_path,
             parent=parent,
         )
-        self.setMinimumWidth(500)
+        self.setMinimumWidth(560)
         
         self.current_settings = current_settings
         self._bt_worker = None
@@ -1482,14 +1658,23 @@ class SettingsDialog(ThemedModalDialog):
             "You will only be notified if an update is available.")
         layout.addRow("Check for updates on startup:", self.auto_check_updates_checkbox)
         
-        # BitTorrent Tab
+        # BitTorrent Tab (scrollable so all controls fit cleanly on any display)
+        bt_scroll = QScrollArea()
+        bt_scroll.setWidgetResizable(True)
+        bt_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        bt_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
         bt_tab = QWidget()
+        bt_tab.setStyleSheet("QWidget#btTabContainer { background: transparent; }")
+        bt_tab.setObjectName("btTabContainer")
         bt_layout = QVBoxLayout(bt_tab)
         bt_layout.setSpacing(10)
+        bt_layout.setContentsMargins(6, 6, 10, 6)
 
-        bt_title = QLabel("<b>BitTorrent Support</b>")
-        bt_title.setStyleSheet("font-size: 13px; background: transparent;")
-        bt_layout.addWidget(bt_title)
+        # --- Add-on Status & Installer ---
+        addon_group = QGroupBox("BitTorrent Add-on")
+        addon_layout = QVBoxLayout(addon_group)
+        addon_layout.setSpacing(6)
 
         bt_desc = QLabel(
             "Optional add-on for opening magnet links and .torrent files directly in BrassFork. "
@@ -1497,18 +1682,18 @@ class SettingsDialog(ThemedModalDialog):
         )
         bt_desc.setWordWrap(True)
         bt_desc.setStyleSheet("background: transparent;")
-        bt_layout.addWidget(bt_desc)
+        addon_layout.addWidget(bt_desc)
 
         self.bt_status_label = QLabel("")
         self.bt_status_label.setWordWrap(True)
         self.bt_status_label.setStyleSheet("background: transparent;")
-        bt_layout.addWidget(self.bt_status_label)
+        addon_layout.addWidget(self.bt_status_label)
 
         self.bt_progress_bar = QProgressBar()
         self.bt_progress_bar.setRange(0, 100)
         self.bt_progress_bar.setValue(0)
         self.bt_progress_bar.setVisible(False)
-        bt_layout.addWidget(self.bt_progress_bar)
+        addon_layout.addWidget(self.bt_progress_bar)
 
         bt_btn_row = QHBoxLayout()
         self.bt_install_btn = QPushButton("Download && Install")
@@ -1525,22 +1710,176 @@ class SettingsDialog(ThemedModalDialog):
         self.bt_uninstall_btn.clicked.connect(self._uninstall_bt)
         bt_btn_row.addWidget(self.bt_uninstall_btn)
         bt_btn_row.addStretch()
-        bt_layout.addLayout(bt_btn_row)
+        addon_layout.addLayout(bt_btn_row)
 
         self.show_bt_prompt_checkbox = QCheckBox("Ask to install BitTorrent support on startup if not installed")
         self.show_bt_prompt_checkbox.setChecked(not self.current_settings.get("hide_bittorrent_prompt", False))
-        bt_layout.addWidget(self.show_bt_prompt_checkbox)
+        addon_layout.addWidget(self.show_bt_prompt_checkbox)
 
-        bt_note = QLabel(
-            "Network interface binding (VPN kill-switch), encryption, proxy, and seeding limits "
-            "will appear here once BitTorrent downloads are enabled."
+        # Windows Default App registration for .torrent files and magnet: links
+        self.bt_assoc_status_label = QLabel("")
+        self.bt_assoc_status_label.setWordWrap(True)
+        self.bt_assoc_status_label.setStyleSheet("background: transparent;")
+        addon_layout.addWidget(self.bt_assoc_status_label)
+
+        assoc_row = QHBoxLayout()
+        self.bt_register_assoc_btn = QPushButton("Set as Default for .torrent && Magnet Links")
+        self.bt_register_assoc_btn.setToolTip(
+            "Register BrassFork in Windows so clicking magnet: links or opening .torrent files launches BrassFork."
         )
-        bt_note.setWordWrap(True)
-        bt_note.setStyleSheet("background: transparent; opacity: 0.75;")
-        bt_layout.addWidget(bt_note)
+        self.bt_register_assoc_btn.clicked.connect(self._register_bt_associations)
+        assoc_row.addWidget(self.bt_register_assoc_btn)
+
+        self.bt_open_default_apps_btn = QPushButton("Windows Default Apps...")
+        self.bt_open_default_apps_btn.setToolTip("Open Windows Settings -> Apps -> Default apps.")
+        self.bt_open_default_apps_btn.clicked.connect(self._open_windows_default_apps)
+        assoc_row.addWidget(self.bt_open_default_apps_btn)
+        assoc_row.addStretch()
+        addon_layout.addLayout(assoc_row)
+        if sys.platform != "win32":
+            self.bt_assoc_status_label.setVisible(False)
+            self.bt_register_assoc_btn.setVisible(False)
+            self.bt_open_default_apps_btn.setVisible(False)
+        bt_layout.addWidget(addon_group)
+
+        # --- Privacy & Network ---
+        net_group = QGroupBox("Privacy && Network")
+        net_form = QFormLayout(net_group)
+        net_form.setSpacing(6)
+
+        iface_row = QHBoxLayout()
+        self.bt_interface_combo = QComboBox()
+        self.bt_interface_combo.setToolTip(
+            "Lock all BitTorrent traffic to a specific network adapter (such as your VPN). "
+            "If that adapter disconnects, torrent traffic stops automatically."
+        )
+        self.bt_interface_combo.currentIndexChanged.connect(self._on_bt_interface_changed)
+        self.bt_refresh_ifaces_btn = QPushButton("Refresh")
+        self.bt_refresh_ifaces_btn.setToolTip("Re-scan available network adapters")
+        self.bt_refresh_ifaces_btn.clicked.connect(lambda: self._populate_bt_interfaces())
+        iface_row.addWidget(self.bt_interface_combo, 1)
+        iface_row.addWidget(self.bt_refresh_ifaces_btn)
+        net_form.addRow("Network Adapter (VPN Lock):", iface_row)
+
+        self.bt_port_spin = QSpinBox()
+        self.bt_port_spin.setRange(0, 65535)
+        self.bt_port_spin.setSpecialValueText("Random")
+        self.bt_port_spin.setToolTip("Port used for incoming peer connections. Set to 0 for a random port.")
+        net_form.addRow("Listening Port:", self.bt_port_spin)
+
+        self.bt_encryption_combo = QComboBox()
+        self.bt_encryption_combo.addItem("Required (recommended)", "required")
+        self.bt_encryption_combo.addItem("Preferred", "preferred")
+        self.bt_encryption_combo.addItem("Allowed (fallback to unencrypted)", "allowed")
+        self.bt_encryption_combo.setToolTip(
+            "Controls encrypted peer connections. 'Required' rejects unencrypted peers."
+        )
+        net_form.addRow("Connection Encryption:", self.bt_encryption_combo)
+
+        self.bt_anon_checkbox = QCheckBox("Hide client name && version from peers (Anonymous Mode)")
+        self.bt_anon_checkbox.setToolTip(
+            "Stops BrassFork from sending its app name, version, or local host info to peers and trackers."
+        )
+        net_form.addRow("", self.bt_anon_checkbox)
+
+        disc_grid = QGridLayout()
+        disc_grid.setContentsMargins(0, 2, 0, 2)
+        disc_grid.setHorizontalSpacing(12)
+        disc_grid.setVerticalSpacing(4)
+        self.bt_dht_checkbox = QCheckBox("DHT (trackerless peers)")
+        self.bt_dht_checkbox.setToolTip("Find peers without relying only on trackers.")
+        self.bt_pex_checkbox = QCheckBox("PEX (peer exchange)")
+        self.bt_pex_checkbox.setToolTip("Share peer lists directly with connected peers.")
+        self.bt_lsd_checkbox = QCheckBox("Local network (LSD)")
+        self.bt_lsd_checkbox.setToolTip("Look for peers on your local Wi-Fi or LAN.")
+        self.bt_upnp_checkbox = QCheckBox("Auto port-forward (UPnP)")
+        self.bt_upnp_checkbox.setToolTip(
+            "Ask your router to open the torrent port automatically. Disabled when locked to a VPN adapter."
+        )
+        disc_grid.addWidget(self.bt_dht_checkbox, 0, 0)
+        disc_grid.addWidget(self.bt_pex_checkbox, 0, 1)
+        disc_grid.addWidget(self.bt_lsd_checkbox, 1, 0)
+        disc_grid.addWidget(self.bt_upnp_checkbox, 1, 1)
+        net_form.addRow("Peer Discovery:", disc_grid)
+        bt_layout.addWidget(net_group)
+
+        # --- Proxy (Optional) ---
+        proxy_group = QGroupBox("Proxy (Optional)")
+        proxy_form = QFormLayout(proxy_group)
+        proxy_form.setSpacing(6)
+
+        self.bt_proxy_type_combo = QComboBox()
+        self.bt_proxy_type_combo.addItem("None (Direct)", "none")
+        self.bt_proxy_type_combo.addItem("SOCKS5", "socks5")
+        self.bt_proxy_type_combo.addItem("SOCKS5 (with login)", "socks5_pw")
+        self.bt_proxy_type_combo.addItem("HTTP", "http")
+        self.bt_proxy_type_combo.addItem("HTTP (with login)", "http_pw")
+        self.bt_proxy_type_combo.currentIndexChanged.connect(self._on_bt_proxy_type_changed)
+        proxy_form.addRow("Proxy Type:", self.bt_proxy_type_combo)
+
+        proxy_addr_row = QHBoxLayout()
+        self.bt_proxy_host_input = QLineEdit()
+        self.bt_proxy_host_input.setPlaceholderText("e.g. 127.0.0.1 or proxy.example.com")
+        self.bt_proxy_port_spin = QSpinBox()
+        self.bt_proxy_port_spin.setRange(1, 65535)
+        self.bt_proxy_port_spin.setPrefix("Port: ")
+        proxy_addr_row.addWidget(self.bt_proxy_host_input, 1)
+        proxy_addr_row.addWidget(self.bt_proxy_port_spin)
+        proxy_form.addRow("Server && Port:", proxy_addr_row)
+
+        proxy_auth_row = QHBoxLayout()
+        self.bt_proxy_user_input = QLineEdit()
+        self.bt_proxy_user_input.setPlaceholderText("Username")
+        self.bt_proxy_pass_input = QLineEdit()
+        self.bt_proxy_pass_input.setPlaceholderText("Password")
+        self.bt_proxy_pass_input.setEchoMode(QLineEdit.EchoMode.Password)
+        proxy_auth_row.addWidget(self.bt_proxy_user_input, 1)
+        proxy_auth_row.addWidget(self.bt_proxy_pass_input, 1)
+        proxy_form.addRow("Credentials:", proxy_auth_row)
+
+        self.bt_proxy_dns_checkbox = QCheckBox("Route DNS lookups, peers, and trackers through proxy")
+        self.bt_proxy_dns_checkbox.setToolTip(
+            "Prevents DNS and direct peer IP leaks when a proxy is active."
+        )
+        proxy_form.addRow("", self.bt_proxy_dns_checkbox)
+        bt_layout.addWidget(proxy_group)
+
+        # --- Speed & Seeding ---
+        limits_group = QGroupBox("Speed && Seeding")
+        limits_form = QFormLayout(limits_group)
+        limits_form.setSpacing(6)
+
+        self.bt_max_conns_spin = QSpinBox()
+        self.bt_max_conns_spin.setRange(10, 2000)
+        self.bt_max_conns_spin.setSingleStep(25)
+        self.bt_max_conns_spin.setToolTip("Maximum total peer connections across all active torrents.")
+        limits_form.addRow("Max Peer Connections:", self.bt_max_conns_spin)
+
+        self.bt_upload_limit_spin = QDoubleSpinBox()
+        self.bt_upload_limit_spin.setRange(0.0, 1000.0)
+        self.bt_upload_limit_spin.setDecimals(1)
+        self.bt_upload_limit_spin.setSingleStep(0.5)
+        self.bt_upload_limit_spin.setSuffix(" MB/s")
+        self.bt_upload_limit_spin.setSpecialValueText("Unlimited")
+        self.bt_upload_limit_spin.setToolTip("Cap total BitTorrent upload speed. 0.0 means unlimited.")
+        limits_form.addRow("Upload Speed Limit:", self.bt_upload_limit_spin)
+
+        self.bt_seed_ratio_spin = QDoubleSpinBox()
+        self.bt_seed_ratio_spin.setRange(0.0, 50.0)
+        self.bt_seed_ratio_spin.setDecimals(2)
+        self.bt_seed_ratio_spin.setSingleStep(0.25)
+        self.bt_seed_ratio_spin.setSpecialValueText("0.00 (Stop immediately)")
+        self.bt_seed_ratio_spin.setToolTip(
+            "Automatically stop seeding once a torrent reaches this upload-to-download ratio. "
+            "0.00 stops seeding as soon as the download completes."
+        )
+        limits_form.addRow("Stop Seeding at Ratio:", self.bt_seed_ratio_spin)
+        bt_layout.addWidget(limits_group)
         bt_layout.addStretch()
 
-        self.tabs.addTab(bt_tab, "BitTorrent")
+        bt_scroll.setWidget(bt_tab)
+        self.tabs.addTab(bt_scroll, "BitTorrent")
+        self._load_bt_settings(self.current_settings.get("torrent_settings"))
         self._refresh_bt_tab_state()
 
         # Buttons (shared below tabs)
@@ -1582,6 +1921,7 @@ class SettingsDialog(ThemedModalDialog):
             self.auto_verify_checkbox.setChecked(False)
             self.auto_check_updates_checkbox.setChecked(True)
             self.show_bt_prompt_checkbox.setChecked(True)
+            self._load_bt_settings(default_torrent_settings())
             
             # Reset background invisible settings as well
             self.current_settings["column_widths"] = {}
@@ -1613,11 +1953,115 @@ class SettingsDialog(ThemedModalDialog):
             "auto_verify_archives": self.auto_verify_checkbox.isChecked(),
             "auto_check_updates": self.auto_check_updates_checkbox.isChecked(),
             "hide_bittorrent_prompt": not self.show_bt_prompt_checkbox.isChecked(),
-            "torrent_settings": self.current_settings.get("torrent_settings", default_torrent_settings()),
+            "torrent_settings": self._collect_bt_settings(),
             "floating_panel_geometries": self.current_settings.get("floating_panel_geometries", {}),
             "queue_sort_mode": self.current_settings.get("queue_sort_mode", "auto:smart_default"),
             "queue_toolbar_v1022_restored": self.current_settings.get("queue_toolbar_v1022_restored", True)
         }
+
+    def _populate_bt_interfaces(self, selected_iface=None):
+        """Populate network adapter dropdown while preserving any disconnected saved adapter."""
+        if selected_iface is None:
+            selected_iface = self.bt_interface_combo.currentData() or ""
+        selected_iface = str(selected_iface or "").strip()
+
+        self.bt_interface_combo.blockSignals(True)
+        self.bt_interface_combo.clear()
+        self.bt_interface_combo.addItem("Any network (no VPN lock)", "")
+
+        seen_names = set()
+        for name, ip in list_network_interfaces():
+            if not name or name in seen_names:
+                continue
+            seen_names.add(name)
+            label = f"{name} ({ip})" if ip else name
+            self.bt_interface_combo.addItem(label, name)
+
+        if selected_iface and selected_iface not in seen_names:
+            self.bt_interface_combo.addItem(f"{selected_iface} (currently disconnected)", selected_iface)
+
+        idx = self.bt_interface_combo.findData(selected_iface)
+        self.bt_interface_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.bt_interface_combo.blockSignals(False)
+        self._on_bt_interface_changed()
+
+    def _on_bt_interface_changed(self):
+        bound = bool(self.bt_interface_combo.currentData())
+        self.bt_upnp_checkbox.setEnabled(not bound)
+        if bound:
+            self.bt_upnp_checkbox.setToolTip(
+                "Disabled automatically while locked to a specific network adapter (VPN lock)."
+            )
+        else:
+            self.bt_upnp_checkbox.setToolTip(
+                "Ask your router to open the torrent port automatically. Disabled when locked to a VPN adapter."
+            )
+
+    def _on_bt_proxy_type_changed(self):
+        p_type = str(self.bt_proxy_type_combo.currentData() or "none")
+        active = p_type != "none"
+        needs_auth = p_type in ("socks5_pw", "http_pw")
+        self.bt_proxy_host_input.setEnabled(active)
+        self.bt_proxy_port_spin.setEnabled(active)
+        self.bt_proxy_dns_checkbox.setEnabled(active)
+        self.bt_proxy_user_input.setEnabled(needs_auth)
+        self.bt_proxy_pass_input.setEnabled(needs_auth)
+
+    def _load_bt_settings(self, raw_cfg):
+        cfg = sanitize_torrent_settings(raw_cfg)
+        self._populate_bt_interfaces(cfg.get("bind_interface", ""))
+        self.bt_port_spin.setValue(int(cfg.get("listen_port", 6881)))
+
+        enc_idx = self.bt_encryption_combo.findData(cfg.get("encryption_mode", "required"))
+        self.bt_encryption_combo.setCurrentIndex(enc_idx if enc_idx >= 0 else 0)
+
+        self.bt_anon_checkbox.setChecked(bool(cfg.get("anonymous_mode", True)))
+        self.bt_dht_checkbox.setChecked(bool(cfg.get("enable_dht", True)))
+        self.bt_pex_checkbox.setChecked(bool(cfg.get("enable_pex", True)))
+        self.bt_lsd_checkbox.setChecked(bool(cfg.get("enable_lsd", False)))
+        self.bt_upnp_checkbox.setChecked(bool(cfg.get("enable_upnp", False)))
+
+        proxy_idx = self.bt_proxy_type_combo.findData(cfg.get("proxy_type", "none"))
+        self.bt_proxy_type_combo.setCurrentIndex(proxy_idx if proxy_idx >= 0 else 0)
+        self.bt_proxy_host_input.setText(str(cfg.get("proxy_host", "")))
+        self.bt_proxy_port_spin.setValue(int(cfg.get("proxy_port", 1080)))
+        self.bt_proxy_user_input.setText(str(cfg.get("proxy_username", "")))
+        self.bt_proxy_pass_input.setText(str(cfg.get("proxy_password", "")))
+        dns_route = (
+            bool(cfg.get("proxy_hostnames", True))
+            and bool(cfg.get("proxy_peer_connections", True))
+            and bool(cfg.get("proxy_tracker_connections", True))
+        )
+        self.bt_proxy_dns_checkbox.setChecked(dns_route)
+        self._on_bt_proxy_type_changed()
+
+        self.bt_max_conns_spin.setValue(int(cfg.get("max_connections", 200)))
+        self.bt_upload_limit_spin.setValue(float(cfg.get("upload_limit_mb_s", 0.0)))
+        self.bt_seed_ratio_spin.setValue(float(cfg.get("seed_ratio_limit", 0.0)))
+
+    def _collect_bt_settings(self):
+        dns_route = self.bt_proxy_dns_checkbox.isChecked()
+        return sanitize_torrent_settings({
+            "bind_interface": self.bt_interface_combo.currentData() or "",
+            "listen_port": self.bt_port_spin.value(),
+            "encryption_mode": self.bt_encryption_combo.currentData() or "required",
+            "anonymous_mode": self.bt_anon_checkbox.isChecked(),
+            "enable_dht": self.bt_dht_checkbox.isChecked(),
+            "enable_pex": self.bt_pex_checkbox.isChecked(),
+            "enable_lsd": self.bt_lsd_checkbox.isChecked(),
+            "enable_upnp": self.bt_upnp_checkbox.isChecked(),
+            "proxy_type": self.bt_proxy_type_combo.currentData() or "none",
+            "proxy_host": self.bt_proxy_host_input.text().strip(),
+            "proxy_port": self.bt_proxy_port_spin.value(),
+            "proxy_username": self.bt_proxy_user_input.text(),
+            "proxy_password": self.bt_proxy_pass_input.text(),
+            "proxy_hostnames": dns_route,
+            "proxy_peer_connections": dns_route,
+            "proxy_tracker_connections": dns_route,
+            "max_connections": self.bt_max_conns_spin.value(),
+            "upload_limit_mb_s": self.bt_upload_limit_spin.value(),
+            "seed_ratio_limit": self.bt_seed_ratio_spin.value(),
+        })
 
     def _refresh_bt_tab_state(self):
         installed, ver_or_code, detail = get_libtorrent_status()
@@ -1633,6 +2077,44 @@ class SettingsDialog(ThemedModalDialog):
         self.bt_install_btn.setEnabled(True)
         self.bt_uninstall_btn.setEnabled(True)
         self.bt_cancel_btn.setVisible(False)
+        self._refresh_bt_assoc_status()
+
+    def _refresh_bt_assoc_status(self):
+        if sys.platform != "win32":
+            return
+        st = get_windows_association_status()
+        if st.get("registered") and st.get("magnet"):
+            self.bt_assoc_status_label.setText(
+                "<b>Windows Default App:</b> Registered for .torrent files &amp; magnet: links"
+            )
+            self.bt_register_assoc_btn.setText("Re-register .torrent && Magnet Links")
+        else:
+            self.bt_assoc_status_label.setText(
+                "<b>Windows Default App:</b> Not registered yet"
+            )
+            self.bt_register_assoc_btn.setText("Set as Default for .torrent && Magnet Links")
+
+    def _register_bt_associations(self):
+        ok, msg = register_windows_torrent_associations()
+        self._refresh_bt_assoc_status()
+        if ok:
+            QMessageBox.information(
+                self,
+                "Default App Registered",
+                f"{msg}\n\n"
+                "Magnet links now open directly in BrassFork. If Windows still asks which app to use "
+                "for .torrent files, click 'Windows Default Apps...' and pick BrassFork.",
+            )
+        else:
+            QMessageBox.warning(self, "Registration Failed", msg)
+
+    def _open_windows_default_apps(self):
+        if not open_windows_default_apps_settings():
+            QMessageBox.information(
+                self,
+                "Default Apps",
+                "Open Windows Settings -> Apps -> Default apps and search for BrassFork.",
+            )
 
     def _start_bt_install(self):
         if self._bt_worker is not None and self._bt_worker.isRunning():
@@ -1887,7 +2369,11 @@ class DownloadTask:
         self.link = link.strip()
         self.base_save_dir = base_save_dir
 
-        self.filename = filename_from_link(self.link)
+        self.backend_type = detect_backend_type(self.link)
+        if self.backend_type == "torrent":
+            self.filename = parse_torrent_display_name(self.link)
+        else:
+            self.filename = filename_from_link(self.link)
         self.file_id = self.link.rstrip('/').split('/')[-1].split('#')[0]
         
         if folder_name:
@@ -1928,7 +2414,6 @@ class DownloadTask:
         # task's "Install Update" menu item.
         self.install_handled = False
         self.auto_start = False
-        self.backend_type = detect_backend_type(self.link)
         # Optional BitTorrent telemetry/metadata (unused for HTTP tasks)
         self.upload_speed = 0.0
         self.peers = 0
@@ -2652,6 +3137,11 @@ class MainWindow(QMainWindow):
                 logging.error("Close-to-tray failed, exiting normally: %s", exc)
 
         self._closing = True
+        if getattr(self, "_ipc_server", None) is not None:
+            try:
+                self._ipc_server.close()
+            except Exception:
+                pass
         if getattr(self, "_resize_helper", None) is not None:
             try:
                 _app_inst = QApplication.instance()
@@ -2699,6 +3189,11 @@ class MainWindow(QMainWindow):
 
         file_menu = menu_bar.addMenu("&File")
         
+        open_torrent_action = QAction("&Open .torrent File...", self)
+        open_torrent_action.setShortcut(QKeySequence("Ctrl+O"))
+        open_torrent_action.triggered.connect(self.open_torrent_file_dialog)
+        file_menu.addAction(open_torrent_action)
+
         import_action = QAction("&Import Links from File...", self)
         import_action.triggered.connect(self.import_links_from_file)
         file_menu.addAction(import_action)
@@ -2983,13 +3478,19 @@ class MainWindow(QMainWindow):
         left_header.addWidget(left_title)
         left_header.addStretch()
 
+        open_tor_btn = QPushButton("Open .torrent...")
+        open_tor_btn.setToolTip("Open one or more .torrent files from your computer")
+        open_tor_btn.clicked.connect(self.open_torrent_file_dialog)
+        left_header.addWidget(open_tor_btn)
+
         paste_btn = QPushButton("Paste Clipboard")
         paste_btn.clicked.connect(self.paste_from_clipboard)
         left_header.addWidget(paste_btn)
         left_layout.addLayout(left_header)
 
         self.text_links = QTextEdit()
-        self.text_links.setPlaceholderText("Paste FuckingFast / DataNodes / FileKeeper / BZZHR links or any direct download URLs here...")
+        self.text_links.setPlaceholderText("Paste download URLs, magnet:? links, or drop .torrent files here...")
+        self.setAcceptDrops(True)
         self.text_links.setAcceptRichText(False)
         self.text_links.setMinimumHeight(68)
         self.text_links.installEventFilter(self)
@@ -3191,6 +3692,16 @@ class MainWindow(QMainWindow):
         if source == self.text_links and event.type() == QEvent.Type.KeyPress:
             if event.matches(QKeySequence.StandardKey.Paste):
                 self.paste_from_clipboard()
+                return True
+        if source == self.text_links and event.type() == QEvent.Type.DragEnter:
+            if self._mime_has_ingest_sources(event.mimeData()):
+                event.acceptProposedAction()
+                return True
+        if source == self.text_links and event.type() == QEvent.Type.Drop:
+            sources = self._sources_from_mime(event.mimeData())
+            if sources:
+                event.acceptProposedAction()
+                self.ingest_sources(sources, from_external=True)
                 return True
         if hasattr(self, 'tree') and source == self.tree and event.type() == QEvent.Type.KeyPress:
             if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
@@ -4953,6 +5464,7 @@ class MainWindow(QMainWindow):
             self._sync_tray_behavior()
             if hasattr(self, "backend_registry"):
                 self.backend_registry.apply_bandwidth_limit(self.settings.get("bandwidth_limit", 0))
+                self.backend_registry.update_torrent_config(self.settings.get("torrent_settings", {}))
 
     # ------------------------------------------------------------------
     # Download scheduling
@@ -5167,8 +5679,8 @@ class MainWindow(QMainWindow):
             import re
             links = re.findall(r'href=[\'"]?([^\'" >]+)', html)
             if links:
-                # Filter out anything that clearly isn't an http link
-                text = "\n".join(link for link in links if link.startswith('http'))
+                # Keep http(s) and magnet links from rich HTML clipboard data
+                text = "\n".join(link for link in links if link.lower().startswith(('http://', 'https://', 'magnet:?')))
         
         # Fallback to plain text if no links were found in HTML or if it's just plain text
         if not text and mime_data.hasText():
@@ -5181,47 +5693,233 @@ class MainWindow(QMainWindow):
             else:
                 self.text_links.setText(text)
 
+    def _start_ipc_server(self):
+        """Listen for magnet/.torrent launches from a second BrassFork invocation."""
+        if QLocalServer is None:
+            return
+        try:
+            QLocalServer.removeServer(_IPC_SERVER_NAME)
+            self._ipc_server = QLocalServer(self)
+            self._ipc_server.newConnection.connect(self._on_ipc_connection)
+            self._ipc_server.listen(_IPC_SERVER_NAME)
+        except Exception as exc:
+            logging.debug("IPC server unavailable: %s", exc)
+            self._ipc_server = None
+
+    def _on_ipc_connection(self):
+        server = getattr(self, "_ipc_server", None)
+        if server is None:
+            return
+        while server.hasPendingConnections():
+            sock = server.nextPendingConnection()
+            if sock is None:
+                continue
+            try:
+                sock.waitForReadyRead(500)
+                raw = bytes(sock.readAll()).decode("utf-8", errors="replace").strip()
+                sock.disconnectFromServer()
+                if not raw:
+                    continue
+                payload = json.loads(raw)
+                sources = [s for s in payload.get("sources", []) if s and s != "__ACTIVATE__"]
+                self._restore_and_activate_window()
+                if sources:
+                    self.ingest_sources(sources, from_external=True)
+            except Exception as exc:
+                logging.debug("Failed reading IPC payload: %s", exc)
+
+    def _restore_and_activate_window(self):
+        if self.isHidden():
+            self.show()
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _mime_has_ingest_sources(self, mime_data) -> bool:
+        if mime_data is None:
+            return False
+        if mime_data.hasUrls():
+            for url in mime_data.urls():
+                if url.isLocalFile() and url.toLocalFile().lower().endswith(".torrent"):
+                    return True
+                if url.scheme().lower() in ("magnet", "http", "https"):
+                    return True
+        if mime_data.hasText():
+            for line in mime_data.text().splitlines():
+                cleaned = _normalize_ingest_source(line.lstrip("- "))
+                low = cleaned.lower()
+                if low.startswith(("magnet:?", "http://", "https://")) or low.endswith(".torrent"):
+                    return True
+        return False
+
+    def _sources_from_mime(self, mime_data) -> list:
+        found = []
+        if mime_data is None:
+            return found
+        if mime_data.hasUrls():
+            for url in mime_data.urls():
+                if url.isLocalFile():
+                    path = url.toLocalFile()
+                    if path.lower().endswith(".torrent"):
+                        found.append(path)
+                elif url.scheme().lower() in ("magnet", "http", "https"):
+                    found.append(url.toString())
+        if not found and mime_data.hasText():
+            for line in mime_data.text().splitlines():
+                cleaned = _normalize_ingest_source(line.lstrip("- "))
+                low = cleaned.lower()
+                if low.startswith(("magnet:?", "http://", "https://")) or low.endswith(".torrent"):
+                    found.append(cleaned)
+        return found
+
+    def dragEnterEvent(self, event):
+        if self._mime_has_ingest_sources(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        sources = self._sources_from_mime(event.mimeData())
+        if sources:
+            event.acceptProposedAction()
+            self.ingest_sources(sources, from_external=True)
+        else:
+            super().dropEvent(event)
+
+    def open_torrent_file_dialog(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Open .torrent File(s)",
+            self.settings.get("default_save_dir", os.path.expanduser("~")),
+            "BitTorrent Files (*.torrent);;All Files (*)",
+        )
+        if paths:
+            self.ingest_sources(paths, from_external=True)
+
+    def _ensure_bittorrent_ready_for_ingest(self) -> bool:
+        if is_libtorrent_installed():
+            return True
+        dlg = BitTorrentSetupDialog(self)
+        dlg.exec()
+        if dlg.dont_show_again_checked():
+            self.settings["hide_bittorrent_prompt"] = True
+            save_settings(self.settings)
+        return is_libtorrent_installed()
+
+    def _add_single_torrent_source(self, source: str, save_dir: str) -> bool:
+        cleaned = _normalize_ingest_source(source)
+        low = cleaned.lower()
+        if low.startswith("magnet:?"):
+            display_name = parse_torrent_display_name(cleaned)
+            task = DownloadTask(cleaned, save_dir, folder_name=display_name)
+            self.add_task_to_ui(task)
+            return True
+
+        if not os.path.isfile(cleaned):
+            QMessageBox.warning(self, "Torrent File Not Found", f"Could not find torrent file:\n{cleaned}")
+            return False
+
+        try:
+            info = inspect_torrent_file(cleaned, save_dir=save_dir)
+        except ValueError as sec_exc:
+            QMessageBox.warning(
+                self,
+                "Blocked Unsafe Torrent",
+                f"BrassFork blocked this torrent file for safety:\n\n{sec_exc}",
+            )
+            return False
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "Invalid Torrent File",
+                f"Could not read torrent file:\n{cleaned}\n\n{exc}",
+            )
+            return False
+
+        selected_indices = None
+        if len(info.get("files") or []) > 1:
+            picker = TorrentFileSelectionDialog(info, parent=self)
+            if not picker.exec():
+                return False
+            selected_indices = picker.get_selected_indices()
+            if not selected_indices:
+                return False
+
+        folder_name = info.get("name") or parse_torrent_display_name(cleaned)
+        task = DownloadTask(cleaned, save_dir, folder_name=folder_name)
+        task.filename = folder_name
+        task.info_hash = info.get("info_hash", "")
+        task.selected_files = selected_indices
+        if selected_indices is not None:
+            sel_set = set(selected_indices)
+            task.total_bytes = sum(
+                int(f.get("size", 0)) for f in info.get("files", []) if f.get("index") in sel_set
+            )
+        else:
+            task.total_bytes = int(info.get("total_size", 0) or 0)
+        self.add_task_to_ui(task)
+        return True
+
+    def ingest_sources(self, sources, from_external: bool = False) -> bool:
+        """Ingest a mixed list of HTTP URLs, magnet:? links, and local .torrent files."""
+        http_links = []
+        torrent_sources = []
+        for raw in sources or []:
+            cleaned = _normalize_ingest_source(raw)
+            if not cleaned:
+                continue
+            low = cleaned.lower()
+            if detect_backend_type(cleaned) == "torrent":
+                torrent_sources.append(cleaned)
+            elif low.startswith(("http://", "https://")):
+                http_links.append(cleaned)
+
+        if not http_links and not torrent_sources:
+            return False
+
+        save_dir = os.path.abspath(self.dir_input.text())
+        added_any = False
+
+        if torrent_sources:
+            if self._ensure_bittorrent_ready_for_ingest():
+                for src_item in torrent_sources:
+                    if self._add_single_torrent_source(src_item, save_dir):
+                        added_any = True
+
+        if http_links:
+            first_link = http_links[0]
+            first_filename = filename_from_link(first_link)
+            match = re.search(r'(.*?)(\.part\d+\.rar|\.rar)$', first_filename, re.IGNORECASE)
+            if match:
+                suggested_folder = match.group(1).strip('._-')
+            else:
+                suggested_folder = first_filename.rsplit('.', 1)[0]
+            suggested_folder = suggested_folder.replace('_--_fitgirl-repacks.site', '').replace('_--_', ' ').replace('_', ' ').strip()
+
+            folder_name, ok = QInputDialog.getText(
+                self,
+                "Batch Folder Name",
+                "Enter a folder name for these files:\n(This groups main game and optional files together)",
+                QLineEdit.EchoMode.Normal,
+                suggested_folder,
+            )
+            if ok and folder_name.strip():
+                folder_name = folder_name.strip()
+                for link in http_links:
+                    task = DownloadTask(link, save_dir, folder_name)
+                    self.add_task_to_ui(task)
+                added_any = True
+
+        return added_any
+
     def add_links(self):
         text = self.text_links.toPlainText().strip()
         if not text:
             return
-            
-        links = [line.strip().lstrip("- ") for line in text.split('\n') if line.strip() and line.lstrip("- ").startswith('http')]
-        if not links:
-            return
-            
-        save_dir = os.path.abspath(self.dir_input.text())
-        
-        # Try to guess a folder name from the first link
-        suggested_folder = ""
-        first_link = links[0]
-        first_filename = filename_from_link(first_link)
-        match = re.search(r'(.*?)(\.part\d+\.rar|\.rar)$', first_filename, re.IGNORECASE)
-        if match:
-            suggested_folder = match.group(1).strip('._-')
-        else:
-            suggested_folder = first_filename.rsplit('.', 1)[0]
-            
-        suggested_folder = suggested_folder.replace('_--_fitgirl-repacks.site', '').replace('_--_', ' ').replace('_', ' ').strip()
-
-        folder_name, ok = QInputDialog.getText(
-            self, 
-            "Batch Folder Name", 
-            "Enter a folder name for these files:\n(This groups main game and optional files together)",
-            QLineEdit.EchoMode.Normal,
-            suggested_folder
-        )
-        
-        if not ok or not folder_name.strip():
-            return
-            
-        folder_name = folder_name.strip()
-        
-        for link in links:
-            task = DownloadTask(link, save_dir, folder_name)
-            self.add_task_to_ui(task)
-            
-        self.text_links.clear()
+        raw_sources = [line.strip().lstrip("- ") for line in text.splitlines() if line.strip()]
+        if self.ingest_sources(raw_sources, from_external=False):
+            self.text_links.clear()
 
     def toggle_select_all(self):
         all_checked = True
@@ -6651,6 +7349,7 @@ if __name__ == "__main__":
 
     # Single-instance guard: prevent two copies from corrupting shared state
     _background_launch = "--background" in sys.argv
+    _cli_sources = _extract_cli_sources(sys.argv[1:])
     # Lives next to the settings/history files it protects, so it is per-user
     # (a shared /tmp would let one user's instance block another's).
     _lock_path = os.path.expanduser("~/.silverspoon.lock")
@@ -6662,7 +7361,9 @@ if __name__ == "__main__":
     _lock.setStaleLockTime(30 * 1000)  # treat locks older than 30 s (after a crash) as stale
     if not _lock.tryLock(0):
         if _lock.error() == QLockFile.LockError.LockFailedError:
-            # Another live instance owns the lock.
+            # Forward magnet/.torrent CLI arguments (or window activation) to the running instance.
+            if _send_ipc_sources(_cli_sources or ["__ACTIVATE__"]):
+                sys.exit(0)
             if not _background_launch:
                 from PyQt6.QtWidgets import QMessageBox
                 msg = QMessageBox()
@@ -6713,8 +7414,12 @@ if __name__ == "__main__":
         except OSError:
             pass
     
+    window._start_ipc_server()
+
     # After 1 second (1000 ms), close splash and show main window
     QTimer.singleShot(1000, splash.close)
     QTimer.singleShot(1000, window.show)
+    if _cli_sources:
+        QTimer.singleShot(1150, lambda: window.ingest_sources(_cli_sources, from_external=True))
     
     sys.exit(app.exec())

@@ -68,6 +68,9 @@ class _MockTorrentEngine:
     def get_aggregate_download_bps(self):
         return self.agg_bps
 
+    def update_torrent_config(self, cfg):
+        self.last_config = dict(cfg)
+
     def shutdown(self):
         self.shut_down = True
 
@@ -137,6 +140,10 @@ class TestDownloadBackends(unittest.TestCase):
         reg.apply_bandwidth_limit(30.0)
         self.assertEqual(http_b.bandwidth_limit_mb_s, 30.0)
         self.assertEqual(engine.limit, 30.0)
+
+        reg.update_torrent_config({"bind_interface": "wg0", "seed_ratio_limit": 1.5})
+        self.assertEqual(engine.last_config["bind_interface"], "wg0")
+        self.assertEqual(engine.last_config["seed_ratio_limit"], 1.5)
 
         # 4.0 MB/s HTTP + 8.0 MB/s Torrent = 12.0 MB/s combined
         self.assertAlmostEqual(reg.total_download_mb_s([http_task, tor_task]), 12.0, places=3)

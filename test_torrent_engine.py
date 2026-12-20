@@ -9,6 +9,11 @@ from torrent_engine import (
     TorrentEngine,
     build_libtorrent_settings_pack,
     default_torrent_settings,
+    get_windows_association_status,
+    inspect_torrent_file,
+    parse_torrent_display_name,
+    register_windows_torrent_associations,
+    sanitize_torrent_settings,
     validate_torrent_info_paths,
     validate_torrent_relative_path,
 )
@@ -56,6 +61,8 @@ class _FakeHandle:
         self._valid = True
         self._status = _FakeStatus()
         self.resume_requests = 0
+        self.flags_set = 0
+        self.flags_unset = 0
 
     def is_valid(self):
         return self._valid
@@ -71,6 +78,12 @@ class _FakeHandle:
 
     def resume(self):
         self._status.paused = False
+
+    def set_flags(self, flag):
+        self.flags_set |= flag
+
+    def unset_flags(self, flag):
+        self.flags_unset |= flag
 
     def save_resume_data(self, flags=0):
         self.resume_requests += 1
@@ -122,6 +135,9 @@ class _FakeLibtorrent:
     class enc_level:
         rc4 = 2
         both = 3
+
+    class torrent_flags:
+        disable_pex = 1 << 7
 
     class proxy_type_t:
         none = 0
@@ -291,6 +307,172 @@ class TestTorrentEngine(unittest.TestCase):
             self.assertFalse(os.path.exists(resume_file))
             eng2.shutdown(timeout_sec=1.0)
 
+
+    def test_sanitize_torrent_settings_merges_and_clamps(self):
+        cleaned = sanitize_torrent_settings(
+            {
+                "bind_interface": "  Mullvad  ",
+                "listen_port": 999999,
+                "encryption_mode": "INVALID",
+                "proxy_type": "bogus",
+                "proxy_port": -5,
+                "max_connections": 5,
+                "upload_limit_mb_s": -3.5,
+                "seed_ratio_limit": 999.0,
+            }
+        )
+        self.assertEqual(cleaned["bind_interface"], "Mullvad")
+        self.assertEqual(cleaned["listen_port"], 65535)
+        self.assertEqual(cleaned["encryption_mode"], "required")
+        self.assertEqual(cleaned["proxy_type"], "none")
+        self.assertEqual(cleaned["proxy_port"], 1)
+        self.assertEqual(cleaned["max_connections"], 10)
+        self.assertEqual(cleaned["upload_limit_mb_s"], 0.0)
+        self.assertEqual(cleaned["seed_ratio_limit"], 50.0)
+        self.assertTrue(cleaned["anonymous_mode"])
+        self.assertTrue(cleaned["enable_dht"])
+
+    def test_update_torrent_config_applies_settings_and_pex_flags_live(self):
+        lt = _FakeLibtorrent()
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = TorrentEngine(state_dir=tmp, lt_module=lt)
+            task = _make_task(tmp)
+            self.assertTrue(engine.start_task(task))
+            handle = engine._handles[task.uid]
+
+            engine.update_torrent_config(
+                {
+                    "bind_interface": "wg0",
+                    "enable_pex": False,
+                    "upload_limit_mb_s": 1.5,
+                }
+            )
+            self.assertEqual(engine._session.settings["outgoing_interfaces"], "wg0")
+            self.assertEqual(engine._session.settings["upload_rate_limit"], int(1.5 * 1024 * 1024))
+            self.assertEqual(handle.flags_set & lt.torrent_flags.disable_pex, lt.torrent_flags.disable_pex)
+
+            engine.update_torrent_config({"enable_pex": True})
+            self.assertEqual(handle.flags_unset & lt.torrent_flags.disable_pex, lt.torrent_flags.disable_pex)
+            engine.shutdown()
+
+    def test_parse_torrent_display_name_variants(self):
+        self.assertEqual(
+            parse_torrent_display_name("magnet:?xt=urn:btih:0123456789abcdef&dn=Ubuntu+24.04+LTS"),
+            "Ubuntu 24.04 LTS",
+        )
+        self.assertEqual(
+            parse_torrent_display_name("magnet:?xt=urn:btih:abcdef1234567890fedcba"),
+            "Torrent (abcdef123456)",
+        )
+        self.assertEqual(
+            parse_torrent_display_name("/tmp/MyGame.Repack.torrent"),
+            "MyGame.Repack",
+        )
+
+    def test_inspect_torrent_file_returns_files_and_blocks_traversal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tor_path = os.path.join(tmp, "sample.torrent")
+            with open(tor_path, "wb") as fh:
+                fh.write(b"fake")
+
+            class _FakeInspectFiles:
+                flag_symlink = 1
+
+                def __init__(self, items):
+                    self._items = items
+
+                def num_files(self):
+                    return len(self._items)
+
+                def file_path(self, i):
+                    return self._items[i][0]
+
+                def file_size(self, i):
+                    return self._items[i][1]
+
+                def file_flags(self, i):
+                    return 0
+
+            good_ti = SimpleNamespace(
+                name=lambda: "SamplePack",
+                info_hash=lambda: "deadbeef1234",
+                files=lambda: _FakeInspectFiles([("SamplePack/a.bin", 1024), ("SamplePack/b.bin", 2048)]),
+            )
+            good_lt = SimpleNamespace(torrent_info=lambda p: good_ti)
+            info = inspect_torrent_file(tor_path, save_dir=tmp, lt_module=good_lt)
+            self.assertEqual(info["name"], "SamplePack")
+            self.assertEqual(info["info_hash"], "deadbeef1234")
+            self.assertEqual(info["total_size"], 3072)
+            self.assertEqual(len(info["files"]), 2)
+
+            bad_ti = SimpleNamespace(
+                name=lambda: "EvilPack",
+                info_hash=lambda: "bad000",
+                files=lambda: _FakeInspectFiles([("../evil.exe", 512)]),
+            )
+            bad_lt = SimpleNamespace(torrent_info=lambda p: bad_ti)
+            with self.assertRaises(ValueError):
+                inspect_torrent_file(tor_path, save_dir=tmp, lt_module=bad_lt)
+
+    def test_windows_torrent_and_magnet_registration_and_status(self):
+        store = {}
+
+        class _FakeKey:
+            def __init__(self, path):
+                self.path = path
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _FakeWinreg:
+            HKEY_CURRENT_USER = "HKCU"
+            REG_SZ = 1
+
+            @staticmethod
+            def CreateKey(root, subkey):
+                store.setdefault(subkey, {})
+                return _FakeKey(subkey)
+
+            @staticmethod
+            def OpenKey(root, subkey):
+                if subkey not in store:
+                    raise OSError("not found")
+                return _FakeKey(subkey)
+
+            @staticmethod
+            def SetValueEx(key, name, reserved, rtype, value):
+                store[key.path][name] = value
+
+            @staticmethod
+            def QueryValueEx(key, name):
+                if name not in store[key.path]:
+                    raise OSError("value not found")
+                return store[key.path][name], 1
+
+        before = get_windows_association_status(winreg_module=_FakeWinreg)
+        self.assertFalse(before["registered"])
+
+        ok, _ = register_windows_torrent_associations(
+            open_command='"C:\\BrassFork\\BrassFork.exe" "%1"',
+            icon_path='"C:\\BrassFork\\BrassFork.exe",0',
+            winreg_module=_FakeWinreg,
+        )
+        self.assertTrue(ok)
+        after = get_windows_association_status(winreg_module=_FakeWinreg)
+        self.assertTrue(after["registered"])
+        self.assertTrue(after["torrent"])
+        self.assertTrue(after["magnet"])
+        self.assertEqual(
+            store[r"Software\BrassFork\Capabilities\FileAssociations"][".torrent"],
+            "BrassFork.Torrent",
+        )
+        self.assertEqual(
+            store[r"Software\BrassFork\Capabilities\URLAssociations"]["magnet"],
+            "BrassFork.Magnet",
+        )
 
 if __name__ == "__main__":
     unittest.main()
