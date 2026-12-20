@@ -9,14 +9,29 @@ theme-matched gradient.
 from theme_manager import parse_color_rgba
 
 try:
-    from PyQt6.QtCore import QEvent, QObject, QPoint, Qt
-    from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPen, QPixmap
+    from PyQt6.QtCore import (
+        QEasingCurve,
+        QEvent,
+        QObject,
+        QPoint,
+        QPropertyAnimation,
+        QRect,
+        QTimer,
+        Qt,
+        pyqtProperty,
+    )
+    from PyQt6.QtGui import QColor, QCursor, QLinearGradient, QPainter, QPen, QPixmap
     from PyQt6.QtWidgets import (
+        QApplication,
+        QDialog,
         QHBoxLayout,
         QLabel,
         QMenuBar,
+        QDialogButtonBox,
         QPushButton,
+        QScrollArea,
         QSizePolicy,
+        QVBoxLayout,
         QWidget,
     )
     _HAS_PYQT6 = True
@@ -26,6 +41,43 @@ except ImportError:
 
 TITLEBAR_HEIGHT = 34
 RESIZE_MARGIN = 6
+MODAL_FADE_IN_MS = 200
+MODAL_FADE_OUT_MS = 420
+MODAL_BACKDROP_ALPHA = 145
+MENU_TARGET_OPACITY = 0.92
+MENU_FADE_IN_MS = 160
+MENU_BACKDROP_ALPHA = 85
+MENU_DIM_FADE_OUT_MS = 220
+
+
+def compute_resized_geometry(
+    start_rect,
+    dx: int,
+    dy: int,
+    left_edge: bool,
+    right_edge: bool,
+    top_edge: bool,
+    bottom_edge: bool,
+    min_w: int = 160,
+    min_h: int = 60,
+):
+    """Pure-Python 8-direction resize rectangle calculation respecting minimum size."""
+    sx, sy, sw, sh = (int(v) for v in start_rect)
+    l, t, r, b = sx, sy, sx + sw, sy + sh
+    mw = max(1, int(min_w))
+    mh = max(1, int(min_h))
+
+    if left_edge:
+        l = min(r - mw, l + int(dx))
+    elif right_edge:
+        r = max(l + mw, r + int(dx))
+
+    if top_edge:
+        t = min(b - mh, t + int(dy))
+    elif bottom_edge:
+        b = max(t + mh, b + int(dy))
+
+    return (l, t, r - l, b - t)
 
 
 def _blend_rgba(c1, c2, ratio: float):
@@ -142,9 +194,10 @@ if _HAS_PYQT6:
             self._is_maximized = False
             self._palette = compute_titlebar_palette({})
 
-            self.setFixedSize(46, TITLEBAR_HEIGHT)
+            self.setFixedSize(46, TITLEBAR_HEIGHT - 1)
             self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             self.setFlat(True)
+            self.setStyleSheet("QPushButton { background: transparent; border: none; padding: 0; margin: 0; }")
             self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
             self.setCursor(Qt.CursorShape.ArrowCursor)
 
@@ -290,9 +343,9 @@ if _HAS_PYQT6:
             self.max_btn.clicked.connect(self._on_toggle_maximize)
             self.close_btn.clicked.connect(self._on_close)
 
-            layout.addWidget(self.min_btn)
-            layout.addWidget(self.max_btn)
-            layout.addWidget(self.close_btn)
+            layout.addWidget(self.min_btn, 0, Qt.AlignmentFlag.AlignTop)
+            layout.addWidget(self.max_btn, 0, Qt.AlignmentFlag.AlignTop)
+            layout.addWidget(self.close_btn, 0, Qt.AlignmentFlag.AlignTop)
 
         def _load_icon(self, icon_path: str):
             pm = QPixmap()
@@ -427,17 +480,116 @@ if _HAS_PYQT6:
             painter.setPen(QPen(self._palette["border"], 1))
             painter.drawLine(0, rect.height() - 1, rect.width(), rect.height() - 1)
 
-    class FramelessResizeHelper(QObject):
-        """Provides smooth 8-direction edge/corner resizing for a frameless window."""
+    class FloatingResizeModeOverlay(QWidget):
+        """Visual border, corner grips, and hint pill shown during interactive Resize Window mode."""
 
-        def __init__(self, window, margin: int = RESIZE_MARGIN):
+        def __init__(self, window):
+            super().__init__(window)
+            self._window = window
+            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+            self.setGeometry(window.rect())
+
+        def paintEvent(self, event):
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            r = self.rect()
+            accent = QColor(212, 162, 76, 235)
+            pen = QPen(accent, 2, Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.drawRect(1, 1, max(1, r.width() - 3), max(1, r.height() - 3))
+
+            # Crisp corner grip markers
+            grip = 10
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(accent)
+            for gx, gy in (
+                (0, 0),
+                (r.width() - grip, 0),
+                (0, r.height() - grip),
+                (r.width() - grip, r.height() - grip),
+            ):
+                painter.drawRect(gx, gy, grip, grip)
+
+            # Bottom hint pill
+            hint = "Move mouse to resize  •  Click / Enter to finish  •  Esc to cancel"
+            fm = painter.fontMetrics()
+            tw = fm.horizontalAdvance(hint) + 22
+            th = fm.height() + 10
+            px = max(8, (r.width() - tw) // 2)
+            py = max(8, r.height() - th - 12)
+            pill = QRect(px, py, min(tw, max(40, r.width() - 16)), th)
+            painter.setBrush(QColor(13, 17, 23, 225))
+            painter.setPen(QPen(accent, 1))
+            painter.drawRoundedRect(pill, 6, 6)
+            painter.setPen(QColor(240, 246, 252, 255))
+            painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, hint)
+
+    class FramelessResizeHelper(QObject):
+        """Provides smooth 8-direction edge/corner resizing for frameless windows and floating docks."""
+
+        def __init__(self, window, margin: int = RESIZE_MARGIN, only_when_floating: bool = False):
             super().__init__(window)
             self._window = window
             self._margin = margin
+            self._only_when_floating = bool(only_when_floating)
             self._cursor_overridden = False
+            self._manual_edges = Qt.Edge(0)
+            self._manual_start_pos = None
+            self._manual_start_geom = None
+            self._interactive_active = False
+            self._interactive_orig_geom = None
+            self._interactive_start_pos = None
+            self._interactive_overlay = None
+
+        def start_interactive_resize(self):
+            """Enter immediate mouse-follow resize mode (triggered via right-click -> Resize Window)."""
+            if not self._is_active():
+                return
+            self._interactive_active = True
+            self._interactive_orig_geom = self._window.geometry()
+            self._interactive_start_pos = QCursor.pos()
+            if self._interactive_overlay is None:
+                self._interactive_overlay = FloatingResizeModeOverlay(self._window)
+            self._interactive_overlay.setGeometry(self._window.rect())
+            self._interactive_overlay.show()
+            self._interactive_overlay.raise_()
+            self._window.setCursor(Qt.CursorShape.SizeFDiagCursor)
+            self._cursor_overridden = True
+            self._window.activateWindow()
+
+        def finish_interactive_resize(self, cancel: bool = False):
+            if not self._interactive_active:
+                return
+            self._interactive_active = False
+            if cancel and self._interactive_orig_geom is not None:
+                self._window.setGeometry(self._interactive_orig_geom)
+            self._interactive_orig_geom = None
+            self._interactive_start_pos = None
+            if self._interactive_overlay is not None:
+                self._interactive_overlay.hide()
+                self._interactive_overlay.deleteLater()
+                self._interactive_overlay = None
+            self._clear_cursor()
+
+        def _is_active(self) -> bool:
+            if self._window is None or not self._window.isVisible():
+                return False
+            if self._only_when_floating:
+                if not hasattr(self._window, "isFloating") or not self._window.isFloating():
+                    return False
+            if self._window.isMaximized() or self._window.isFullScreen():
+                return False
+            return True
+
+        def _clear_cursor(self):
+            if self._cursor_overridden and self._window is not None:
+                self._window.unsetCursor()
+                self._cursor_overridden = False
 
         def _edges_at(self, local_pos: QPoint):
-            if self._window.isMaximized() or self._window.isFullScreen():
+            if not self._is_active():
                 return Qt.Edge(0)
             r = self._window.rect()
             x, y = local_pos.x(), local_pos.y()
@@ -470,20 +622,103 @@ if _HAS_PYQT6:
             return None
 
         def eventFilter(self, obj, event):
-            if self._window is None or not self._window.isVisible():
+            if not self._is_active():
+                if self._manual_edges != Qt.Edge(0):
+                    self._manual_edges = Qt.Edge(0)
+                self._clear_cursor()
                 return False
+
             etype = event.type()
-            if etype not in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress, QEvent.Type.HoverMove):
+
+            # Interactive Resize Mode (Right-Click -> Resize Window)
+            if self._interactive_active:
+                if etype == QEvent.Type.KeyPress:
+                    key = event.key()
+                    if key == Qt.Key.Key_Escape:
+                        self.finish_interactive_resize(cancel=True)
+                        return True
+                    if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+                        self.finish_interactive_resize(cancel=False)
+                        return True
+                elif etype == QEvent.Type.MouseButtonPress:
+                    cancel = (event.button() == Qt.MouseButton.RightButton)
+                    self.finish_interactive_resize(cancel=cancel)
+                    return True
+                elif etype in (QEvent.Type.MouseMove, QEvent.Type.HoverMove):
+                    gpos = QCursor.pos()
+                    dx = gpos.x() - self._interactive_start_pos.x()
+                    dy = gpos.y() - self._interactive_start_pos.y()
+                    g = self._interactive_orig_geom
+                    min_w = max(160, self._window.minimumWidth())
+                    min_h = max(60, self._window.minimumHeight())
+                    nx, ny, nw, nh = compute_resized_geometry(
+                        (g.x(), g.y(), g.width(), g.height()),
+                        dx,
+                        dy,
+                        False,
+                        True,
+                        False,
+                        True,
+                        min_w=min_w,
+                        min_h=min_h,
+                    )
+                    self._window.setGeometry(nx, ny, nw, nh)
+                    if self._interactive_overlay is not None:
+                        self._interactive_overlay.setGeometry(self._window.rect())
+                        self._interactive_overlay.raise_()
+                    return True
                 return False
+
+            if etype not in (
+                QEvent.Type.MouseMove,
+                QEvent.Type.MouseButtonPress,
+                QEvent.Type.MouseButtonRelease,
+                QEvent.Type.HoverMove,
+            ):
+                return False
+
+            # Handle active manual drag-resize regardless of child widget under cursor
+            if self._manual_edges != Qt.Edge(0):
+                if etype == QEvent.Type.MouseButtonRelease:
+                    self._manual_edges = Qt.Edge(0)
+                    self._manual_start_pos = None
+                    self._manual_start_geom = None
+                    self._clear_cursor()
+                    return True
+                if etype == QEvent.Type.MouseMove:
+                    if not (event.buttons() & Qt.MouseButton.LeftButton):
+                        self._manual_edges = Qt.Edge(0)
+                        self._clear_cursor()
+                        return False
+                    try:
+                        gpos = event.globalPosition().toPoint()
+                    except Exception:
+                        return False
+                    dx = gpos.x() - self._manual_start_pos.x()
+                    dy = gpos.y() - self._manual_start_pos.y()
+                    g = self._manual_start_geom
+                    min_w = max(160, self._window.minimumWidth())
+                    min_h = max(60, self._window.minimumHeight())
+                    nx, ny, nw, nh = compute_resized_geometry(
+                        (g.x(), g.y(), g.width(), g.height()),
+                        dx,
+                        dy,
+                        bool(self._manual_edges & Qt.Edge.LeftEdge),
+                        bool(self._manual_edges & Qt.Edge.RightEdge),
+                        bool(self._manual_edges & Qt.Edge.TopEdge),
+                        bool(self._manual_edges & Qt.Edge.BottomEdge),
+                        min_w=min_w,
+                        min_h=min_h,
+                    )
+                    self._window.setGeometry(nx, ny, nw, nh)
+                    return True
 
             if not isinstance(obj, QWidget) or obj.window() is not self._window:
                 return False
 
             # Never hijack clicks/hovers on the Minimize / Maximize / Close buttons
             if isinstance(obj, _WindowControlButton):
-                if self._cursor_overridden:
-                    self._window.unsetCursor()
-                    self._cursor_overridden = False
+                self._clear_cursor()
                 return False
 
             try:
@@ -499,14 +734,528 @@ if _HAS_PYQT6:
                 if cursor is not None:
                     self._window.setCursor(cursor)
                     self._cursor_overridden = True
-                elif self._cursor_overridden:
-                    self._window.unsetCursor()
-                    self._cursor_overridden = False
+                else:
+                    self._clear_cursor()
                 return False
 
             if etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
                 if edges != Qt.Edge(0):
-                    handle = self._window.windowHandle()
-                    if handle is not None and handle.startSystemResize(edges):
-                        return True
+                    if not self._only_when_floating:
+                        handle = self._window.windowHandle()
+                        if handle is not None and handle.startSystemResize(edges):
+                            return True
+                    # Reliable manual drag-resize (always used for floating QDockWidgets and as fallback)
+                    self._manual_edges = edges
+                    self._manual_start_pos = global_pos
+                    self._manual_start_geom = self._window.geometry()
+                    return True
             return False
+
+    class DialogTitleBar(QWidget):
+        """Themed frameless title bar for standalone modal dialogs matching CustomTitleBar."""
+
+        def __init__(self, dialog, title: str = "", icon_path: str = "", parent=None):
+            super().__init__(parent or dialog)
+            self._dialog = dialog
+            self._palette = compute_titlebar_palette({})
+            self._drag_pos = None
+
+            self.setObjectName("dialogTitleBar")
+            self.setFixedHeight(TITLEBAR_HEIGHT)
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+            layout = QHBoxLayout(self)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(0)
+
+            self.icon_label = QLabel(self)
+            self.icon_label.setObjectName("dialogTitleBarIcon")
+            self.icon_label.setFixedSize(34, TITLEBAR_HEIGHT)
+            self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.icon_label.setStyleSheet("background: transparent; border: none;")
+            self._load_icon(icon_path)
+            layout.addWidget(self.icon_label)
+
+            self.title_label = QLabel(title, self)
+            self.title_label.setObjectName("dialogTitleBarText")
+            self.title_label.setStyleSheet(
+                "background: transparent; border: none; font-size: 12px; font-weight: 600;"
+            )
+            layout.addWidget(self.title_label, 0, Qt.AlignmentFlag.AlignVCenter)
+
+            layout.addStretch(1)
+
+            self.close_btn = _WindowControlButton("close", self)
+            self.close_btn.clicked.connect(self._on_close)
+            layout.addWidget(self.close_btn, 0, Qt.AlignmentFlag.AlignTop)
+
+        def _load_icon(self, icon_path: str):
+            pm = QPixmap()
+            if icon_path:
+                pm = QPixmap(icon_path)
+            if pm.isNull() and self._dialog is not None:
+                icon = self._dialog.windowIcon()
+                if not icon.isNull():
+                    pm = icon.pixmap(18, 18)
+            if not pm.isNull():
+                scaled = pm.scaled(
+                    18,
+                    18,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                self.icon_label.setPixmap(scaled)
+
+        def set_title_text(self, title: str):
+            self.title_label.setText(title)
+
+        def apply_theme_spec(self, spec: dict):
+            self._palette = compute_titlebar_palette(spec)
+            self.close_btn.set_palette_data(self._palette)
+            self.title_label.setStyleSheet(
+                f"background: transparent; border: none; font-size: 12px; font-weight: 600; "
+                f"color: {self._palette['menu_hover_text']};"
+            )
+            self.update()
+
+        def _on_close(self):
+            if self._dialog is not None:
+                self._dialog.reject()
+
+        def mousePressEvent(self, event):
+            if event.button() == Qt.MouseButton.LeftButton:
+                child = self.childAt(event.position().toPoint())
+                if not isinstance(child, QPushButton) and self._dialog is not None:
+                    handle = self._dialog.windowHandle()
+                    if handle is not None and handle.startSystemMove():
+                        event.accept()
+                        return
+                    self._drag_pos = event.globalPosition().toPoint() - self._dialog.frameGeometry().topLeft()
+                    event.accept()
+                    return
+            super().mousePressEvent(event)
+
+        def mouseMoveEvent(self, event):
+            if self._drag_pos is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+                if self._dialog is not None:
+                    self._dialog.move(event.globalPosition().toPoint() - self._drag_pos)
+                    event.accept()
+                    return
+            super().mouseMoveEvent(event)
+
+        def mouseReleaseEvent(self, event):
+            self._drag_pos = None
+            super().mouseReleaseEvent(event)
+
+        def paintEvent(self, event):
+            painter = QPainter(self)
+            rect = self.rect()
+
+            grad = QLinearGradient(0, 0, max(1, rect.width()), 0)
+            grad.setColorAt(0.0, self._palette["grad_start"])
+            grad.setColorAt(0.45, self._palette["grad_mid"])
+            grad.setColorAt(1.0, self._palette["grad_end"])
+            painter.fillRect(rect, grad)
+
+            sheen = QLinearGradient(0, 0, 0, rect.height())
+            if self._palette["is_light"]:
+                sheen.setColorAt(0.0, QColor(255, 255, 255, 40))
+                sheen.setColorAt(1.0, QColor(0, 0, 0, 8))
+            else:
+                sheen.setColorAt(0.0, QColor(255, 255, 255, 10))
+                sheen.setColorAt(1.0, QColor(0, 0, 0, 18))
+            painter.fillRect(rect, sheen)
+
+            painter.setPen(QPen(self._palette["border"], 1))
+            painter.drawLine(0, rect.height() - 1, rect.width(), rect.height() - 1)
+
+    class ModalBackdropOverlay(QWidget):
+        """Animated semi-transparent black scrim painted over the parent window behind a modal."""
+
+        def __init__(
+            self,
+            target_window,
+            max_alpha: int = MODAL_BACKDROP_ALPHA,
+            top_offset: int = 0,
+            mouse_passthrough: bool = False,
+        ):
+            super().__init__(target_window)
+            self._target = target_window
+            self._max_alpha = max(0, min(255, int(max_alpha)))
+            self._top_offset = max(0, int(top_offset))
+            self._opacity = 0.0
+            self._anim = None
+            self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+            if mouse_passthrough:
+                self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            self._sync_geometry()
+            target_window.installEventFilter(self)
+
+        def _sync_geometry(self):
+            r = self._target.rect()
+            y = min(self._top_offset, r.height())
+            self.setGeometry(QRect(0, y, r.width(), max(0, r.height() - y)))
+
+        def _get_opacity(self) -> float:
+            return self._opacity
+
+        def _set_opacity(self, value: float):
+            self._opacity = max(0.0, min(1.0, float(value)))
+            self.update()
+
+        opacity = pyqtProperty(float, fget=_get_opacity, fset=_set_opacity)
+
+        def eventFilter(self, obj, event):
+            if obj is self._target and event.type() == QEvent.Type.Resize:
+                self._sync_geometry()
+            return super().eventFilter(obj, event)
+
+        def paintEvent(self, event):
+            alpha = int(round(self._max_alpha * self._opacity))
+            if alpha <= 0:
+                return
+            painter = QPainter(self)
+            painter.fillRect(self.rect(), QColor(0, 0, 0, alpha))
+
+        def fade_in(self, duration_ms: int = MODAL_FADE_IN_MS):
+            self._sync_geometry()
+            self.show()
+            self.raise_()
+            if self._anim is not None:
+                self._anim.stop()
+            anim = QPropertyAnimation(self, b"opacity", self)
+            anim.setDuration(max(1, int(duration_ms)))
+            anim.setStartValue(self._opacity)
+            anim.setEndValue(1.0)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._anim = anim
+            anim.start()
+
+        def fade_out(self, duration_ms: int = MODAL_FADE_OUT_MS, on_finished=None):
+            if self._anim is not None:
+                self._anim.stop()
+            anim = QPropertyAnimation(self, b"opacity", self)
+            anim.setDuration(max(1, int(duration_ms)))
+            anim.setStartValue(self._opacity)
+            anim.setEndValue(0.0)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            if on_finished is not None:
+                anim.finished.connect(on_finished)
+            self._anim = anim
+            anim.start()
+
+        def cleanup(self):
+            try:
+                if self._anim is not None:
+                    self._anim.stop()
+            except Exception:
+                pass
+            try:
+                if self._target is not None:
+                    self._target.removeEventFilter(self)
+            except Exception:
+                pass
+            self.hide()
+            self.deleteLater()
+
+    class _DialogBorderOverlay(QWidget):
+        """Mouse-transparent top overlay that draws an unbroken 1px outer border over all children."""
+
+        def __init__(self, dialog):
+            super().__init__(dialog)
+            self._dialog = dialog
+            self._border_color = QColor(48, 54, 61, 255)
+            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+            self.setGeometry(dialog.rect())
+
+        def set_border_color(self, color: QColor):
+            self._border_color = color
+            self.update()
+
+        def paintEvent(self, event):
+            painter = QPainter(self)
+            painter.setPen(QPen(self._border_color, 1))
+            painter.drawRect(0, 0, self.width() - 1, self.height() - 1)
+
+    class ThemedModalDialog(QDialog):
+        """Frameless modal dialog with BrassFork themed title bar, dim backdrop, and slow fade-out."""
+
+        def __init__(self, title: str, theme_spec: dict, icon_path: str = "", parent=None):
+            super().__init__(parent)
+            self._backdrop_parent = parent.window() if parent is not None else None
+            self._backdrop = None
+            self._theme_spec = theme_spec or {}
+            self._closing_anim = False
+            self._pending_result = None
+            self._fade_anim = None
+            self._has_shown = False
+
+            self.setWindowFlags(
+                Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint
+            )
+            self.setWindowTitle(title)
+            self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+            self._root_layout = QVBoxLayout(self)
+            self._root_layout.setContentsMargins(1, 1, 1, 1)
+            self._root_layout.setSpacing(0)
+
+            self.dialog_title_bar = DialogTitleBar(self, title=title, icon_path=icon_path, parent=self)
+            self._root_layout.addWidget(self.dialog_title_bar)
+
+            self.body_widget = QWidget(self)
+            self.body_widget.setObjectName("themedModalBody")
+            self.body_widget.setStyleSheet("QWidget#themedModalBody { background: transparent; }")
+            self.body_layout = QVBoxLayout(self.body_widget)
+            self.body_layout.setContentsMargins(18, 14, 18, 16)
+            self.body_layout.setSpacing(10)
+            self._root_layout.addWidget(self.body_widget, stretch=1)
+
+            self._resize_helper = FramelessResizeHelper(self, margin=RESIZE_MARGIN)
+            app = QApplication.instance()
+            if app is not None:
+                app.installEventFilter(self._resize_helper)
+                self.destroyed.connect(lambda _=None, h=self._resize_helper, a=app: a.removeEventFilter(h))
+
+            self._border_overlay = _DialogBorderOverlay(self)
+            self._border_overlay.raise_()
+
+            self.apply_dialog_theme(self._theme_spec)
+
+        def apply_dialog_theme(self, spec: dict):
+            self._theme_spec = spec or {}
+            self.dialog_title_bar.apply_theme_spec(self._theme_spec)
+            colors = self._theme_spec.get("colors", {})
+            border_rgba = parse_color_rgba(
+                colors.get("border_hover", colors.get("menubar_border")), (48, 54, 61, 255)
+            )
+            if getattr(self, "_border_overlay", None) is not None:
+                self._border_overlay.set_border_color(_to_qcolor(border_rgba))
+                self._border_overlay.raise_()
+            self.update()
+
+        def resizeEvent(self, event):
+            super().resizeEvent(event)
+            if getattr(self, "_border_overlay", None) is not None:
+                self._border_overlay.setGeometry(self.rect())
+                self._border_overlay.raise_()
+
+        def paintEvent(self, event):
+            painter = QPainter(self)
+            colors = (self._theme_spec or {}).get("colors", {})
+            bg_rgba = parse_color_rgba(colors.get("window_bg"), (13, 17, 23, 255))
+            painter.fillRect(self.rect(), _to_qcolor(bg_rgba))
+
+        def showEvent(self, event):
+            super().showEvent(event)
+            if getattr(self, "_border_overlay", None) is not None:
+                self._border_overlay.setGeometry(self.rect())
+                self._border_overlay.raise_()
+            if not self._has_shown:
+                self._has_shown = True
+                if self._backdrop_parent is not None and self._backdrop_parent.isVisible():
+                    self._backdrop = ModalBackdropOverlay(self._backdrop_parent, max_alpha=MODAL_BACKDROP_ALPHA)
+                    self._backdrop.fade_in(MODAL_FADE_IN_MS)
+                self.setWindowOpacity(0.0)
+                anim = QPropertyAnimation(self, b"windowOpacity", self)
+                anim.setDuration(MODAL_FADE_IN_MS)
+                anim.setStartValue(0.0)
+                anim.setEndValue(1.0)
+                anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+                self._fade_anim = anim
+                anim.start()
+
+        def done(self, result_code: int):
+            if self._closing_anim:
+                return
+            self._closing_anim = True
+            self._pending_result = result_code
+            self.setEnabled(False)
+
+            if self._fade_anim is not None:
+                try:
+                    self._fade_anim.stop()
+                except Exception:
+                    pass
+
+            if self._backdrop is not None:
+                self._backdrop.fade_out(MODAL_FADE_OUT_MS)
+
+            anim = QPropertyAnimation(self, b"windowOpacity", self)
+            anim.setDuration(MODAL_FADE_OUT_MS)
+            anim.setStartValue(self.windowOpacity())
+            anim.setEndValue(0.0)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            anim.finished.connect(self._finish_close_animation)
+            self._fade_anim = anim
+            anim.start()
+
+        def _finish_close_animation(self):
+            if self._backdrop is not None:
+                self._backdrop.cleanup()
+                self._backdrop = None
+            super().done(self._pending_result if self._pending_result is not None else 0)
+
+    class ThemedInfoDialog(ThemedModalDialog):
+        """Frameless themed rich-text info dialog (About, Contributing, etc.) with dim backdrop & slow fade-out."""
+
+        def __init__(
+            self,
+            title: str,
+            html_content: str,
+            theme_spec: dict,
+            icon_path: str = "",
+            parent=None,
+            min_width: int = 480,
+            max_height: int = 560,
+        ):
+            super().__init__(title=title, theme_spec=theme_spec, icon_path=icon_path, parent=parent)
+            self.setMinimumWidth(min_width)
+
+            scroll = QScrollArea(self)
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+            scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
+            content_lbl = QLabel(html_content, self)
+            content_lbl.setTextFormat(Qt.TextFormat.RichText)
+            content_lbl.setWordWrap(True)
+            content_lbl.setOpenExternalLinks(True)
+            content_lbl.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextBrowserInteraction
+                | Qt.TextInteractionFlag.TextSelectableByMouse
+            )
+            content_lbl.setStyleSheet("background: transparent; padding: 2px 4px;")
+            scroll.setWidget(content_lbl)
+
+            self.body_layout.addWidget(scroll, stretch=1)
+
+            btn_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok, self)
+            btn_box.accepted.connect(self.accept)
+            self.body_layout.addWidget(btn_box)
+
+            self.adjustSize()
+            if self.height() > max_height:
+                self.resize(max(min_width, self.width()), max_height)
+
+    class TopMenuBackdropCoordinator(QObject):
+        """Coordinates a lighter dim overlay below the title bar while any top menu is open."""
+
+        def __init__(
+            self,
+            main_window,
+            max_alpha: int = MENU_BACKDROP_ALPHA,
+            fade_in_ms: int = MENU_FADE_IN_MS,
+            fade_out_ms: int = MENU_DIM_FADE_OUT_MS,
+        ):
+            super().__init__(main_window)
+            self._window = main_window
+            self._max_alpha = max_alpha
+            self._fade_in_ms = fade_in_ms
+            self._fade_out_ms = fade_out_ms
+            self._open_menus = set()
+            self._overlay = None
+            self._hide_timer = QTimer(self)
+            self._hide_timer.setSingleShot(True)
+            self._hide_timer.setInterval(35)
+            self._hide_timer.timeout.connect(self._do_fade_out)
+
+        def on_menu_shown(self, menu):
+            self._hide_timer.stop()
+            was_empty = len(self._open_menus) == 0
+            self._open_menus.add(menu)
+            if self._window is None or not self._window.isVisible():
+                return
+            if self._overlay is None:
+                self._overlay = ModalBackdropOverlay(
+                    self._window,
+                    max_alpha=self._max_alpha,
+                    top_offset=TITLEBAR_HEIGHT,
+                    mouse_passthrough=True,
+                )
+            if was_empty or not self._overlay.isVisible() or self._overlay.opacity < 0.99:
+                self._overlay.fade_in(self._fade_in_ms)
+
+        def on_menu_hidden(self, menu):
+            self._open_menus.discard(menu)
+            if not self._open_menus:
+                self._hide_timer.start()
+
+        def _do_fade_out(self):
+            if self._open_menus or self._overlay is None:
+                return
+            overlay = self._overlay
+            overlay.fade_out(
+                self._fade_out_ms,
+                on_finished=lambda ov=overlay: self._hide_if_idle(ov),
+            )
+
+        def _hide_if_idle(self, overlay):
+            if not self._open_menus and overlay is self._overlay:
+                overlay.hide()
+
+    class MenuFadeController(QObject):
+        """Applies subtle translucency, fade-in, and optional window dimming whenever a QMenu opens."""
+
+        def __init__(
+            self,
+            menu,
+            target_opacity: float = MENU_TARGET_OPACITY,
+            duration_ms: int = MENU_FADE_IN_MS,
+            backdrop_coordinator=None,
+        ):
+            super().__init__(menu)
+            self._menu = menu
+            self._target_opacity = max(0.3, min(1.0, float(target_opacity)))
+            self._duration_ms = max(1, int(duration_ms))
+            self._backdrop = backdrop_coordinator
+            self._anim = None
+            menu.aboutToShow.connect(self._on_about_to_show)
+            menu.aboutToHide.connect(self._on_about_to_hide)
+
+        def _on_about_to_show(self):
+            if self._backdrop is not None:
+                self._backdrop.on_menu_shown(self._menu)
+            if self._anim is not None:
+                try:
+                    self._anim.stop()
+                except Exception:
+                    pass
+            self._menu.setWindowOpacity(0.0)
+            anim = QPropertyAnimation(self._menu, b"windowOpacity", self)
+            anim.setDuration(self._duration_ms)
+            anim.setStartValue(0.0)
+            anim.setEndValue(self._target_opacity)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._anim = anim
+            anim.start()
+
+        def _on_about_to_hide(self):
+            if self._anim is not None:
+                try:
+                    self._anim.stop()
+                except Exception:
+                    pass
+            if self._backdrop is not None:
+                self._backdrop.on_menu_hidden(self._menu)
+
+    def install_menu_fade(
+        menu,
+        target_opacity: float = MENU_TARGET_OPACITY,
+        duration_ms: int = MENU_FADE_IN_MS,
+        backdrop_coordinator=None,
+    ):
+        """Attach translucent fade-in (and optional window dim) to a QMenu (idempotent)."""
+        if menu is None:
+            return None
+        if getattr(menu, "_brassfork_fade_ctrl", None) is None:
+            menu._brassfork_fade_ctrl = MenuFadeController(
+                menu,
+                target_opacity=target_opacity,
+                duration_ms=duration_ms,
+                backdrop_coordinator=backdrop_coordinator,
+            )
+        return menu._brassfork_fade_ctrl

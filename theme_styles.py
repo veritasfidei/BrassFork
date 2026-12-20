@@ -500,6 +500,23 @@ QLabel#dockDragTitle {
     background-color: transparent;
 }
 
+QPushButton#dockPopoutBtn {
+    background-color: transparent;
+    color: #8b949e;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    padding: 1px 7px;
+    font-size: 10px;
+    font-weight: 600;
+    min-height: 18px;
+}
+
+QPushButton#dockPopoutBtn:hover {
+    background-color: #30363d;
+    color: #f0f6fc;
+    border-color: #58a6ff;
+}
+
 QFrame#customizeBanner {
     background-color: #161f2e;
     border: 1px solid #388bfd;
@@ -1047,6 +1064,23 @@ QLabel#dockDragTitle {
     letter-spacing: 1px;
     color: #0969da;
     background-color: transparent;
+}
+
+QPushButton#dockPopoutBtn {
+    background-color: transparent;
+    color: #57606a;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    padding: 1px 7px;
+    font-size: 10px;
+    font-weight: 600;
+    min-height: 18px;
+}
+
+QPushButton#dockPopoutBtn:hover {
+    background-color: #d8dee4;
+    color: #1f2328;
+    border-color: #0969da;
 }
 
 QFrame#customizeBanner {

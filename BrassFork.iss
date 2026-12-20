@@ -1,14 +1,14 @@
 [Setup]
 AppId={{9E5B7C3F-4A2D-4F8B-B3E2-6D0F4C8E2B51}
 AppName=BrassFork
-AppVersion=1.0.2.1
+AppVersion=1.0.2.2
 AppPublisher=BrassFork
 DefaultDirName={localappdata}\Programs\BrassFork
 DefaultGroupName=BrassFork
 AllowNoIcons=yes
 PrivilegesRequired=lowest
 OutputDir=installer_output
-OutputBaseFilename=BrassFork-1.0.2.1-Setup
+OutputBaseFilename=BrassFork-1.0.2.2-Setup
 SetupIconFile=BrassFork.ico
 UninstallDisplayIcon={app}\BrassFork.exe
 Compression=lzma2/normal

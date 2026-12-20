@@ -908,6 +908,23 @@ QLabel#dockDragTitle {{
     background-color: transparent;
 }}
 
+QPushButton#dockPopoutBtn {{
+    background-color: transparent;
+    color: {c['text_secondary']};
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 1px 7px;
+    font-size: 10px;
+    font-weight: 600;
+    min-height: 18px;
+}}
+
+QPushButton#dockPopoutBtn:hover {{
+    background-color: {c['surface']};
+    color: {c['text']};
+    border-color: {c['accent']};
+}}
+
 QFrame#customizeBanner {{
     background-color: {c['surface']};
     border: 1px solid {c['accent']};

@@ -117,10 +117,11 @@ from PyQt6.QtGui import (
     QKeySequence, QPalette, QPainter, QLinearGradient, QPen, QFont,
     QPainterPath
 )
-from PyQt6.QtCore import Qt, QTimer, QUrl, QEvent, QRectF, QSize, QPointF, QDate, QByteArray, pyqtSignal, QLockFile
+from PyQt6.QtCore import Qt, QTimer, QUrl, QEvent, QRectF, QSize, QPoint, QPointF, QDate, QByteArray, pyqtSignal, QLockFile
 from theme_styles import DARK_THEME_QSS, LIGHT_THEME_QSS
 import layout_manager
-from title_bar import CustomTitleBar, FramelessResizeHelper
+import queue_manager
+from title_bar import CustomTitleBar, FramelessResizeHelper, ThemedModalDialog, ThemedInfoDialog, TopMenuBackdropCoordinator, install_menu_fade
 import integrity
 from theme_manager import (
     BUILTIN_THEMES, get_active_theme, set_active_theme,
@@ -550,7 +551,7 @@ from providers import (
 from extraction import list_archive, is_extracted, run_with_progress, ExtractionCancelled
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
-CURRENT_VERSION = "v1.0.2.1"
+CURRENT_VERSION = "v1.0.2.2"
 UPSTREAM_SILVERSPOON_VERSION = "v1.6.0"
 GITHUB_REPO = "veritasfidei/BrassFork"
 
@@ -589,7 +590,9 @@ def load_settings():
         "first_launch_setup_done": False,
         "separate_completed_downloads": True,
         "auto_start_on_boot": False,
-        "auto_verify_archives": False
+        "auto_verify_archives": False,
+        "floating_panel_geometries": {},
+        "queue_sort_mode": "auto:smart_default"
     }
     settings_path = get_settings_path()
     if os.path.exists(settings_path):
@@ -666,14 +669,22 @@ def format_error_message(error, max_length=160):
     return f"{error_type}: {text}"
 
 
-class WarningDialog(QDialog):
+class WarningDialog(ThemedModalDialog):
     def __init__(self, settings, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Welcome to BrassFork!")
-        self.setMinimumWidth(480)
+        base_dir = getattr(parent, "base_dir", "") if parent is not None else ""
+        icon_path = os.path.join(base_dir, "BrassFork.png") if base_dir else ""
+        if icon_path and not os.path.exists(icon_path):
+            icon_path = os.path.join(base_dir, "BrassFork.ico")
+        super().__init__(
+            title="Welcome to BrassFork!",
+            theme_spec=get_active_theme(),
+            icon_path=icon_path,
+            parent=parent,
+        )
+        self.setMinimumWidth(490)
         self.settings = settings
         
-        layout = QVBoxLayout(self)
+        layout = self.body_layout
         
         # Shortcuts Section
         shortcuts_label = QLabel("<b>Keyboard Shortcuts:</b>")
@@ -720,15 +731,24 @@ class WarningDialog(QDialog):
             self.settings["show_warning_dialog"] = False
         super().accept()
 
-class SettingsDialog(QDialog):
+class SettingsDialog(ThemedModalDialog):
     def __init__(self, current_settings, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Settings")
-        self.setMinimumWidth(400)
+        base_dir = getattr(parent, "base_dir", "") if parent is not None else ""
+        icon_path = os.path.join(base_dir, "BrassFork.png") if base_dir else ""
+        if icon_path and not os.path.exists(icon_path):
+            icon_path = os.path.join(base_dir, "BrassFork.ico")
+        super().__init__(
+            title="Settings",
+            theme_spec=get_active_theme(),
+            icon_path=icon_path,
+            parent=parent,
+        )
+        self.setMinimumWidth(440)
         
         self.current_settings = current_settings
         
-        layout = QFormLayout(self)
+        layout = QFormLayout()
+        self.body_layout.addLayout(layout)
         
         # Save Directory
         dir_layout = QHBoxLayout()
@@ -883,7 +903,10 @@ class SettingsDialog(QDialog):
             "first_launch_setup_done": self.current_settings.get("first_launch_setup_done", False),
             "separate_completed_downloads": self.current_settings.get("separate_completed_downloads", True),
             "auto_start_on_boot": self.auto_start_boot_checkbox.isChecked(),
-            "auto_verify_archives": self.auto_verify_checkbox.isChecked()
+            "auto_verify_archives": self.auto_verify_checkbox.isChecked(),
+            "floating_panel_geometries": self.current_settings.get("floating_panel_geometries", {}),
+            "queue_sort_mode": self.current_settings.get("queue_sort_mode", "auto:smart_default"),
+            "queue_toolbar_v1022_restored": self.current_settings.get("queue_toolbar_v1022_restored", True)
         }
 
 
@@ -920,15 +943,23 @@ class TimePicker(QWidget):
                                 self.ampm.currentText())
 
 
-class DownloadSchedulerDialog(QDialog):
+class DownloadSchedulerDialog(ThemedModalDialog):
     """Configure a recurring (or one-off) download window, either for the whole
     queue or for a specific set of selected downloads (scope_label)."""
 
     def __init__(self, schedule, scope_label="entire queue", parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Download Scheduler")
-        self.setMinimumWidth(420)
-        layout = QVBoxLayout(self)
+        base_dir = getattr(parent, "base_dir", "") if parent is not None else ""
+        icon_path = os.path.join(base_dir, "BrassFork.png") if base_dir else ""
+        if icon_path and not os.path.exists(icon_path):
+            icon_path = os.path.join(base_dir, "BrassFork.ico")
+        super().__init__(
+            title="Download Scheduler",
+            theme_spec=get_active_theme(),
+            icon_path=icon_path,
+            parent=parent,
+        )
+        self.setMinimumWidth(440)
+        layout = self.body_layout
 
         scope = QLabel(f"Scheduling: <b>{scope_label}</b>")
         layout.addWidget(scope)
@@ -1237,11 +1268,24 @@ class LayoutThumbnailWidget(QWidget):
             block(5, 46, 82, 7)              # Controls
 
 
-class AppearanceSetupDialog(QDialog):
+class AppearanceSetupDialog(ThemedModalDialog):
     """First-launch & on-demand Theme + Layout Preset picker with live preview."""
 
     def __init__(self, main_window, is_first_launch=False, parent=None):
-        super().__init__(parent or main_window)
+        base_dir = getattr(main_window, "base_dir", "")
+        icon_path = os.path.join(base_dir, "BrassFork.png") if base_dir else ""
+        if icon_path and not os.path.exists(icon_path):
+            icon_path = os.path.join(base_dir, "BrassFork.ico")
+        dlg_title = (
+            "Welcome to BrassFork — Appearance & Layout"
+            if is_first_launch else "Appearance & Layout Setup"
+        )
+        super().__init__(
+            title=dlg_title,
+            theme_spec=get_active_theme(),
+            icon_path=icon_path,
+            parent=parent or main_window,
+        )
         self.main_window = main_window
         self.is_first_launch = is_first_launch
         self.orig_theme = main_window.settings.get("theme", "Dark")
@@ -1254,15 +1298,11 @@ class AppearanceSetupDialog(QDialog):
             else layout_manager.DEFAULT_PRESET
         )
 
-        self.setWindowTitle(
-            "Welcome to BrassFork — Appearance & Layout"
-            if is_first_launch else "Appearance & Layout Setup"
-        )
-        self.setMinimumSize(660, 520)
-        self.resize(700, 560)
+        self.setMinimumSize(660, 540)
+        self.resize(700, 585)
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(18, 16, 18, 16)
+        outer = self.body_layout
+        outer.setContentsMargins(18, 14, 18, 16)
         outer.setSpacing(12)
 
         # Header
@@ -1439,6 +1479,7 @@ class AppearanceSetupDialog(QDialog):
     def _preview_theme(self, theme_name):
         self.selected_theme = theme_name
         self.main_window.switch_theme(theme_name)
+        self.apply_dialog_theme(get_active_theme())
         for t in self._thumbs:
             t.update()
 
@@ -1453,6 +1494,7 @@ class AppearanceSetupDialog(QDialog):
     def reject(self):
         if self.selected_theme != self.orig_theme:
             self.main_window.switch_theme(self.orig_theme)
+            self.apply_dialog_theme(get_active_theme())
         if self.selected_layout != self.orig_layout:
             if self.orig_layout in layout_manager.LAYOUT_PRESETS:
                 self.main_window.apply_layout_preset(self.orig_layout, save=False)
@@ -1461,6 +1503,109 @@ class AppearanceSetupDialog(QDialog):
         if self.selected_separate_completed != self.orig_separate_completed:
             self.main_window.set_separate_completed_downloads(self.orig_separate_completed, save=False)
         super().reject()
+
+
+class DockDragHandle(QFrame):
+    """Custom dock title bar shown in Customize Mode and on popped-out floating panels.
+
+    Supports native Qt drag-to-move/dock, double-click to pop out or dock back in,
+    right-click context menu, and a one-click Pop Out / Dock button.
+    """
+
+    def __init__(self, panel_id, title_text, is_floating, on_toggle_popout, on_context_menu, parent=None):
+        super().__init__(parent)
+        self.panel_id = panel_id
+        self._on_toggle_popout = on_toggle_popout
+        self._on_context_menu = on_context_menu
+        self.setObjectName("dockDragHandle")
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setToolTip(
+            "Drag to move or dock — double-click to dock back into main window"
+            if is_floating
+            else "Drag to move or stack — double-click to pop out as its own window"
+        )
+
+        hl = QHBoxLayout(self)
+        hl.setContentsMargins(10, 4, 6, 4)
+        hl.setSpacing(6)
+
+        lbl = QLabel(title_text, self)
+        lbl.setObjectName("dockDragTitle")
+        lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        hl.addWidget(lbl)
+        hl.addStretch()
+
+        btn = QPushButton("↙ Dock" if is_floating else "↗ Pop Out", self)
+        btn.setObjectName("dockPopoutBtn")
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn.setToolTip("Dock back into main window" if is_floating else "Pop out into an independent resizable window")
+        btn.clicked.connect(lambda: self._on_toggle_popout(self.panel_id))
+        hl.addWidget(btn)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._on_toggle_popout(self.panel_id)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def contextMenuEvent(self, event):
+        self._on_context_menu(self.panel_id, event.globalPos())
+        event.accept()
+
+
+class ModularDockWidget(QDockWidget):
+    """Theme-aware resizable QDockWidget that docks cleanly back on close when floating."""
+
+    def __init__(self, panel_id, title, main_window):
+        super().__init__(title, main_window)
+        self.panel_id = panel_id
+        self._main_window = main_window
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
+        self._resize_helper = FramelessResizeHelper(self, margin=10, only_when_floating=True)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self._resize_helper)
+            self.destroyed.connect(lambda _=None, h=self._resize_helper, a=app: a.removeEventFilter(h))
+
+    def paintEvent(self, event):
+        if self.isFloating():
+            spec = get_active_theme()
+            colors = spec.get("colors", {})
+            painter = QPainter(self)
+            bg = _qcolor(colors.get("window_bg"), "#0d1117")
+            painter.fillRect(self.rect(), bg)
+            border = _qcolor(colors.get("border_hover", colors.get("menubar_border")), "#30363d")
+            painter.setPen(QPen(border, 1))
+            painter.drawRect(0, 0, self.width() - 1, self.height() - 1)
+            return
+        super().paintEvent(event)
+
+    def closeEvent(self, event):
+        if self.isFloating() and not getattr(self._main_window, "_closing", False):
+            event.ignore()
+            self._main_window.dock_panel_back(self.panel_id)
+            return
+        super().closeEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.isFloating() and not getattr(self._main_window, "_applying_layout", False):
+            self._main_window._record_floating_geometry(self.panel_id)
+            if self.panel_id == "controls":
+                orient = (
+                    Qt.DockWidgetArea.LeftDockWidgetArea
+                    if self.height() > self.width() * 1.15
+                    else Qt.DockWidgetArea.BottomDockWidgetArea
+                )
+                self._main_window._adapt_controls_orientation(orient)
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if self.isFloating() and not getattr(self._main_window, "_applying_layout", False):
+            self._main_window._record_floating_geometry(self.panel_id)
 
 
 class MainWindow(QMainWindow):
@@ -1520,8 +1665,8 @@ class MainWindow(QMainWindow):
         self.load_tasks_from_history()
         QTimer.singleShot(900, self._run_boot_auto_start)
         
-        if self.settings.get("show_warning_dialog", True):
-            QTimer.singleShot(100, self.show_warning_dialog)
+        # Coordinate first-boot Welcome -> Appearance & Layout Setup sequentially
+        QTimer.singleShot(150, self._run_first_boot_sequence)
 
         if sys.platform == "win32" and hasattr(sys, 'frozen'):
             self.update_checker = UpdateCheckerThread(CURRENT_VERSION, GITHUB_REPO, get_settings_path())
@@ -1556,9 +1701,7 @@ class MainWindow(QMainWindow):
         # Offer to finish installing an update that was deferred to "next open".
         QTimer.singleShot(1200, self._check_pending_update)
 
-        # Show first-launch Theme & Layout setup once on initial run
-        if not self.settings.get("first_launch_setup_done", False):
-            QTimer.singleShot(1150, self._maybe_show_first_launch_setup)
+        # First-launch Appearance & Layout Setup is chained after Welcome in _run_first_boot_sequence
 
     def _setup_tray_icon(self):
         try:
@@ -1732,6 +1875,10 @@ class MainWindow(QMainWindow):
         schedule_action.triggered.connect(self.open_queue_scheduler)
         file_menu.addAction(schedule_action)
 
+        manage_queue_action = QAction("&Manage Queue Order...", self)
+        manage_queue_action.triggered.connect(self.open_queue_manager)
+        file_menu.addAction(manage_queue_action)
+
         file_menu.addSeparator()
 
         exit_action = QAction("&Exit", self)
@@ -1803,6 +1950,10 @@ class MainWindow(QMainWindow):
 
         self.layout_menu.addSeparator()
 
+        dock_all_action = QAction("Dock All Floating Panels", self)
+        dock_all_action.triggered.connect(self.dock_all_floating_panels)
+        self.layout_menu.addAction(dock_all_action)
+
         reset_layout_action = QAction("Reset Current Layout", self)
         reset_layout_action.triggered.connect(self.reset_current_layout)
         self.layout_menu.addAction(reset_layout_action)
@@ -1837,6 +1988,19 @@ class MainWindow(QMainWindow):
         about_action = QAction("&About BrassFork", self)
         about_action.triggered.connect(self.show_about_dialog)
         about_menu.addAction(about_action)
+
+        # Apply subtle translucency, fade-in, and lighter window dim to all top dropdown menus and submenus
+        self._menu_backdrop_coordinator = TopMenuBackdropCoordinator(self)
+        for _top_menu in (
+            file_menu,
+            view_menu,
+            self.theme_menu,
+            self.layout_menu,
+            self.panels_menu,
+            help_menu,
+            about_menu,
+        ):
+            install_menu_fade(_top_menu, backdrop_coordinator=self._menu_backdrop_coordinator)
         
         # Enable modern nested & tabbed drag-and-drop docking
         self.setDockOptions(
@@ -1869,7 +2033,7 @@ class MainWindow(QMainWindow):
         banner_layout = QHBoxLayout(self.customize_banner)
         banner_layout.setContentsMargins(12, 6, 10, 6)
         banner_layout.setSpacing(10)
-        banner_lbl = QLabel("Customize Mode: Drag any panel by its ⋮⋮ handle to move, dock, or stack — drag edges to resize.")
+        banner_lbl = QLabel("Customize Mode: Drag any panel by its ⋮⋮ handle to move or stack — double-click a handle (or right-click any panel) to pop it out as its own window.")
         banner_lbl.setObjectName("customizeBannerText")
         banner_lbl.setWordWrap(True)
         banner_layout.addWidget(banner_lbl, stretch=1)
@@ -1909,6 +2073,11 @@ class MainWindow(QMainWindow):
             self._filter_btn_group.addButton(pill)
             qt_layout.addWidget(pill)
             self.filter_pills[cat] = pill
+
+        self.manage_queue_btn = QPushButton("Manage Queue")
+        self.manage_queue_btn.setToolTip("Open Download Queue Manager to drag-and-drop folders or files, or auto-sort")
+        self.manage_queue_btn.clicked.connect(self.open_queue_manager)
+        qt_layout.addWidget(self.manage_queue_btn)
 
         main_layout.addWidget(self.queue_toolbar)
 
@@ -2131,26 +2300,38 @@ class MainWindow(QMainWindow):
 
         controls_wrap_l.addWidget(controls_card)
 
-        # Register modular QDockWidgets
+        # Register modular pop-out QDockWidgets
         self.docks = {}
         self._dock_drag_handles = {}
+        self._popout_in_progress = set()
+        panel_ctx_targets = {
+            "ingest": (ingest_wrap, left_card, left_title),
+            "telemetry": (telemetry_wrap, right_card, right_title),
+            "controls": (controls_wrap, controls_card),
+        }
         for pid, content_widget in (
             ("ingest", ingest_wrap),
             ("telemetry", telemetry_wrap),
             ("controls", controls_wrap),
         ):
             meta = layout_manager.PANEL_META[pid]
-            dock = QDockWidget(meta["title"], self)
+            dock = ModularDockWidget(pid, f"BrassFork — {meta['title']}", self)
             dock.setObjectName(meta["object_name"])
             dock.setWidget(content_widget)
             dock.setAllowedAreas(Qt.DockWidgetArea.AllDockWidgetAreas)
             dock.setFeatures(
                 QDockWidget.DockWidgetFeature.DockWidgetMovable
                 | QDockWidget.DockWidgetFeature.DockWidgetFloatable
+                | QDockWidget.DockWidgetFeature.DockWidgetClosable
             )
             dock.dockLocationChanged.connect(lambda area, p=pid: self._on_dock_changed(p, area))
-            dock.topLevelChanged.connect(lambda floating, p=pid: self._on_dock_changed(p, None))
+            dock.topLevelChanged.connect(lambda floating, p=pid: self._on_dock_top_level_changed(p, floating))
             dock.visibilityChanged.connect(lambda vis, p=pid: self._sync_panel_check(p, vis))
+            for ctx_w in (dock, *panel_ctx_targets[pid]):
+                ctx_w.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                ctx_w.customContextMenuRequested.connect(
+                    lambda pos, p=pid, w=ctx_w: self._show_panel_context_menu(p, w.mapToGlobal(pos))
+                )
             self.docks[pid] = dock
 
         # Restore saved layout or apply Modern Sidebar preset
@@ -2263,6 +2444,9 @@ class MainWindow(QMainWindow):
                 self._bg_pixmap = None
         if getattr(self, "custom_title_bar", None) is not None:
             self.custom_title_bar.apply_theme_spec(spec)
+        for dock in getattr(self, "docks", {}).values():
+            if dock.isFloating():
+                dock.update()
         self.update()
 
     def paintEvent(self, event):
@@ -2349,40 +2533,214 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Modular Layout Presets, Click-and-Drag Customize Mode & Filtering
     # ------------------------------------------------------------------
-    def _make_drag_handle(self, pid, parent=None):
-        handle = QFrame(parent)
-        handle.setObjectName("dockDragHandle")
-        handle.setCursor(Qt.CursorShape.OpenHandCursor)
-        hl = QHBoxLayout(handle)
-        hl.setContentsMargins(10, 4, 10, 4)
-        hl.setSpacing(6)
-        lbl = QLabel(layout_manager.PANEL_META[pid]["handle"], handle)
-        lbl.setObjectName("dockDragTitle")
-        hl.addWidget(lbl)
-        hl.addStretch()
-        return handle
+    def _make_drag_handle(self, pid, is_floating=False, parent=None):
+        return DockDragHandle(
+            panel_id=pid,
+            title_text=layout_manager.PANEL_META[pid]["handle"],
+            is_floating=is_floating,
+            on_toggle_popout=self.toggle_panel_popout,
+            on_context_menu=self._show_panel_context_menu,
+            parent=parent,
+        )
+
+    def _apply_single_dock_chrome(self, pid, customize_enabled):
+        if getattr(self, "_closing", False):
+            return
+        dock = self.docks.get(pid)
+        if dock is None:
+            return
+        try:
+            old = dock.titleBarWidget()
+            is_floating = dock.isFloating()
+            if customize_enabled or is_floating:
+                new_bar = self._make_drag_handle(pid, is_floating=is_floating, parent=dock)
+            else:
+                # Zero-height title bar keeps the UI crisp and modern when docked & locked
+                new_bar = QWidget(dock)
+                new_bar.setMinimumHeight(0)
+                new_bar.setMaximumHeight(0)
+            dock.setTitleBarWidget(new_bar)
+            self._dock_drag_handles[pid] = new_bar
+            if old is not None and old is not new_bar:
+                old.hide()
+                old.setParent(None)
+                old.deleteLater()
+        except Exception as exc:
+            logging.error("Failed to update dock chrome for %s: %s", pid, exc)
 
     def _apply_dock_chrome(self, customize_enabled):
         if getattr(self, "_closing", False):
             return
-        for pid, dock in self.docks.items():
-            try:
-                old = dock.titleBarWidget()
-                if customize_enabled:
-                    new_bar = self._make_drag_handle(pid, parent=dock)
-                else:
-                    # Zero-height title bar keeps the UI crisp and modern when locked
-                    new_bar = QWidget(dock)
-                    new_bar.setMinimumHeight(0)
-                    new_bar.setMaximumHeight(0)
-                dock.setTitleBarWidget(new_bar)
-                self._dock_drag_handles[pid] = new_bar
-                if old is not None and old is not new_bar:
-                    old.hide()
-                    old.setParent(None)
-                    old.deleteLater()
-            except Exception as exc:
-                logging.error("Failed to update dock chrome for %s: %s", pid, exc)
+        for pid in self.docks:
+            self._apply_single_dock_chrome(pid, customize_enabled)
+
+    def _record_floating_geometry(self, pid):
+        dock = self.docks.get(pid)
+        if dock is None or not dock.isFloating():
+            return
+        geom = dock.geometry()
+        if geom.width() <= 0 or geom.height() <= 0:
+            return
+        saved = dict(self.settings.get("floating_panel_geometries") or {})
+        saved[pid] = {
+            "x": geom.x(),
+            "y": geom.y(),
+            "w": geom.width(),
+            "h": geom.height(),
+        }
+        self.settings["floating_panel_geometries"] = saved
+
+    def _get_screen_avail_rect(self, widget):
+        try:
+            scr = widget.screen() or self.screen() or QApplication.primaryScreen()
+            if scr is not None:
+                ag = scr.availableGeometry()
+                return (ag.x(), ag.y(), ag.width(), ag.height())
+        except Exception:
+            pass
+        return None
+
+    def _apply_floating_window_bounds(self, pid, dock, target_rect):
+        if getattr(self, "_closing", False) or not dock.isFloating():
+            return
+        tx, ty, tw, th = target_rect
+        is_vertical = (pid == "controls" and th > tw)
+        min_w, min_h = layout_manager.get_panel_min_size(pid, is_vertical=is_vertical)
+        dock.setMinimumSize(min_w, min_h)
+        dock.setMaximumSize(16777215, 16777215)
+        if not self.windowIcon().isNull():
+            dock.setWindowIcon(self.windowIcon())
+        dock.resize(tw, th)
+        dock.move(tx, ty)
+        if pid == "controls":
+            orient = (
+                Qt.DockWidgetArea.LeftDockWidgetArea
+                if th > tw * 1.15
+                else Qt.DockWidgetArea.BottomDockWidgetArea
+            )
+            self._adapt_controls_orientation(orient)
+        dock.update()
+
+    def pop_out_panel(self, pid):
+        dock = self.docks.get(pid)
+        if dock is None or getattr(self, "_closing", False):
+            return
+        if not dock.isVisible():
+            dock.setVisible(True)
+        if dock.isFloating():
+            dock.raise_()
+            dock.activateWindow()
+            return
+
+        # Capture current docked size & screen coordinates before detaching
+        top_left = dock.mapToGlobal(QPoint(0, 0))
+        current_rect = (top_left.x(), top_left.y(), max(1, dock.width()), max(1, dock.height()))
+        saved_geom = (self.settings.get("floating_panel_geometries") or {}).get(pid)
+        screen_rect = self._get_screen_avail_rect(dock)
+        target_rect = layout_manager.compute_popout_geometry(
+            pid, current_rect, saved_geom=saved_geom, screen_rect=screen_rect
+        )
+
+        self._popout_in_progress.add(pid)
+        try:
+            dock.setFloating(True)
+            self._apply_single_dock_chrome(pid, self._customize_mode)
+            self._apply_floating_window_bounds(pid, dock, target_rect)
+            # Re-apply once after Qt's floating layout pass so size is strictly preserved
+            QTimer.singleShot(0, lambda p=pid, d=dock, r=target_rect: self._apply_floating_window_bounds(p, d, r))
+            dock.raise_()
+            dock.activateWindow()
+        finally:
+            self._popout_in_progress.discard(pid)
+
+        self._record_floating_geometry(pid)
+        self._on_dock_changed(pid, None)
+
+    def dock_panel_back(self, pid):
+        dock = self.docks.get(pid)
+        if dock is None or getattr(self, "_closing", False):
+            return
+        if dock.isFloating():
+            self._record_floating_geometry(pid)
+            dock.setMinimumSize(0, 0)
+            dock.setFloating(False)
+            self._apply_single_dock_chrome(pid, self._customize_mode)
+            area = self.dockWidgetArea(dock)
+            if pid == "controls":
+                self._adapt_controls_orientation(area)
+            self._on_dock_changed(pid, area)
+
+    def toggle_panel_popout(self, pid):
+        dock = self.docks.get(pid)
+        if dock is None:
+            return
+        if dock.isFloating():
+            self.dock_panel_back(pid)
+        else:
+            self.pop_out_panel(pid)
+
+    def dock_all_floating_panels(self):
+        for pid, dock in list(self.docks.items()):
+            if dock.isFloating():
+                self.dock_panel_back(pid)
+
+    def _on_dock_top_level_changed(self, pid, floating):
+        if getattr(self, "_closing", False):
+            return
+        dock = self.docks.get(pid)
+        if dock is None:
+            return
+        if floating and pid not in self._popout_in_progress and not self._applying_layout:
+            # User dragged panel out by hand -> ensure themed chrome & resizable bounds
+            top_left = dock.mapToGlobal(QPoint(0, 0))
+            current_rect = (top_left.x(), top_left.y(), max(1, dock.width()), max(1, dock.height()))
+            screen_rect = self._get_screen_avail_rect(dock)
+            target_rect = layout_manager.compute_popout_geometry(
+                pid, current_rect, saved_geom=None, screen_rect=screen_rect
+            )
+            self._apply_single_dock_chrome(pid, self._customize_mode)
+            QTimer.singleShot(0, lambda p=pid, d=dock, r=target_rect: self._apply_floating_window_bounds(p, d, r))
+        elif not floating:
+            dock.setMinimumSize(0, 0)
+            self._apply_single_dock_chrome(pid, self._customize_mode)
+        self._on_dock_changed(pid, None if floating else self.dockWidgetArea(dock))
+
+    def _show_panel_context_menu(self, pid, global_pos):
+        dock = self.docks.get(pid)
+        if dock is None:
+            return
+        menu = QMenu(self)
+        if dock.isFloating():
+            resize_act = QAction("Resize Window", menu)
+            resize_act.triggered.connect(lambda: dock._resize_helper.start_interactive_resize())
+            menu.addAction(resize_act)
+
+            dock_act = QAction("Dock Back into Main Window", menu)
+            dock_act.triggered.connect(lambda: self.dock_panel_back(pid))
+            menu.addAction(dock_act)
+        else:
+            pop_act = QAction("Pop Out to Window", menu)
+            pop_act.triggered.connect(lambda: self.pop_out_panel(pid))
+            menu.addAction(pop_act)
+
+        menu.addSeparator()
+        cust_act = QAction("Customize Layout (Drag && Drop)", menu)
+        cust_act.setCheckable(True)
+        cust_act.setChecked(self._customize_mode)
+        cust_act.triggered.connect(lambda checked: self.set_customize_mode(checked))
+        menu.addAction(cust_act)
+
+        if any(d.isFloating() for d in self.docks.values()):
+            dock_all_act = QAction("Dock All Floating Panels", menu)
+            dock_all_act.triggered.connect(self.dock_all_floating_panels)
+            menu.addAction(dock_all_act)
+
+        menu.addSeparator()
+        hide_act = QAction("Hide Panel", menu)
+        hide_act.triggered.connect(lambda: self._toggle_panel_visibility(pid, False))
+        menu.addAction(hide_act)
+
+        menu.exec(global_pos)
 
     def set_customize_mode(self, enabled):
         self._customize_mode = bool(enabled)
@@ -2472,8 +2830,8 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         try:
-            vis = {pid: dock.isVisible() for pid, dock in self.docks.items()}
-            vis["search_bar"] = self.queue_toolbar.isVisible() if hasattr(self, "queue_toolbar") else True
+            vis = {pid: (not dock.isHidden()) for pid, dock in self.docks.items()}
+            vis["search_bar"] = (not self.queue_toolbar.isHidden()) if hasattr(self, "queue_toolbar") else True
             self.settings["panel_visibility"] = vis
         except Exception:
             pass
@@ -2542,6 +2900,17 @@ class MainWindow(QMainWindow):
             self._capture_layout_state()
             save_settings(self.settings)
 
+    def _run_first_boot_sequence(self):
+        if getattr(self, "_closing", False):
+            return
+        for step in layout_manager.get_first_boot_dialog_sequence(self.settings):
+            if getattr(self, "_closing", False):
+                return
+            if step == "welcome":
+                self.show_warning_dialog()
+            elif step == "appearance_setup":
+                self.open_appearance_setup_dialog(is_first_launch=True)
+
     def _maybe_show_first_launch_setup(self):
         if self.settings.get("first_launch_setup_done", False) or getattr(self, "_closing", False):
             return
@@ -2577,19 +2946,43 @@ class MainWindow(QMainWindow):
                 raw = QByteArray.fromBase64(saved_state.encode("ascii"))
                 if self.restoreState(raw):
                     self._update_layout_menu_checks("Custom")
-                    ctrl_area = self.dockWidgetArea(self.docks["controls"])
-                    self._adapt_controls_orientation(ctrl_area)
+                    ctrl_dock = self.docks["controls"]
+                    if ctrl_dock.isFloating():
+                        orient = (
+                            Qt.DockWidgetArea.LeftDockWidgetArea
+                            if ctrl_dock.height() > ctrl_dock.width() * 1.15
+                            else Qt.DockWidgetArea.BottomDockWidgetArea
+                        )
+                        self._adapt_controls_orientation(orient)
+                    else:
+                        self._adapt_controls_orientation(self.dockWidgetArea(ctrl_dock))
+                    self._apply_dock_chrome(self._customize_mode)
+                    for pid, dock in self.docks.items():
+                        if dock.isFloating():
+                            saved_g = (self.settings.get("floating_panel_geometries") or {}).get(pid)
+                            g = dock.geometry()
+                            cur_rect = (g.x(), g.y(), max(1, g.width()), max(1, g.height()))
+                            scr = self._get_screen_avail_rect(dock)
+                            target_rect = layout_manager.compute_popout_geometry(
+                                pid, cur_rect, saved_geom=saved_g, screen_rect=scr
+                            )
+                            self._apply_floating_window_bounds(pid, dock, target_rect)
             except Exception as exc:
                 logging.error("restoreState failed, using preset fallback: %s", exc)
             finally:
                 self._applying_layout = False
 
-        vis = self.settings.get("panel_visibility") or {}
-        if isinstance(vis, dict) and "search_bar" in vis:
-            self.queue_toolbar.setVisible(bool(vis["search_bar"]))
-            self.search_bar_toggle_action.blockSignals(True)
-            self.search_bar_toggle_action.setChecked(bool(vis["search_bar"]))
-            self.search_bar_toggle_action.blockSignals(False)
+        vis = dict(self.settings.get("panel_visibility") or {})
+        if not self.settings.get("queue_toolbar_v1022_restored", False):
+            vis["search_bar"] = True
+            self.settings["panel_visibility"] = vis
+            self.settings["queue_toolbar_v1022_restored"] = True
+            save_settings(self.settings)
+        show_bar = bool(vis.get("search_bar", True))
+        self.queue_toolbar.setVisible(show_bar)
+        self.search_bar_toggle_action.blockSignals(True)
+        self.search_bar_toggle_action.setChecked(show_bar)
+        self.search_bar_toggle_action.blockSignals(False)
 
     def _set_queue_filter_category(self, category):
         self._queue_filter_category = category
@@ -2813,9 +3206,105 @@ class MainWindow(QMainWindow):
             autostart_act.triggered.connect(self.toggle_autostart_selected)
             menu.addAction(autostart_act)
         menu.addAction("Schedule download at specific interval", self.schedule_selected_downloads)
+        menu.addAction("Manage Queue Order...", self.open_queue_manager)
         menu.addSeparator()
         menu.addAction("Delete", self.delete_selected)
         menu.exec(self.tree.viewport().mapToGlobal(position))
+
+    def open_queue_manager(self):
+        if not self.tasks:
+            dlg = ThemedInfoDialog(
+                title="Download Queue Manager",
+                html_content="<p>Your download queue is currently empty. Add links first to arrange or auto-sort them.</p>",
+                theme_spec=get_active_theme(),
+                icon_path=self._resolve_dialog_icon_path(),
+                parent=self,
+                min_width=420,
+            )
+            dlg.exec()
+            return
+
+        dlg = queue_manager.QueueManagerDialog(
+            main_window=self,
+            tasks=self.tasks,
+            theme_spec=get_active_theme(),
+            icon_path=self._resolve_dialog_icon_path(),
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.apply_queue_order(
+                dlg.result_folder_order,
+                dlg.result_files_by_folder,
+                sort_mode=dlg.result_sort_mode,
+            )
+
+    def apply_queue_order(self, folder_order, files_by_folder, sort_mode="manual"):
+        """Apply macro folder order and micro per-folder file order to both self.tasks and self.tree."""
+        new_tasks = queue_manager.build_reordered_tasks(
+            self.tasks, folder_order, files_by_folder
+        )
+        self.tasks[:] = new_tasks
+
+        # Sync self.tree in-place without destroying any task.tree_item pointers
+        self.tree.blockSignals(True)
+        try:
+            # Remove completed separator temporarily so we reorder pure batch items cleanly
+            sep_item = getattr(self, "_completed_separator_item", None)
+            if sep_item is not None:
+                s_idx = self.tree.indexOfTopLevelItem(sep_item)
+                if s_idx >= 0:
+                    self.tree.takeTopLevelItem(s_idx)
+                self._completed_separator_item = None
+
+            # Map existing top-level batch items by folder name and preserve expanded state
+            batch_by_name = {}
+            expanded_by_name = {}
+            while self.tree.topLevelItemCount() > 0:
+                it = self.tree.takeTopLevelItem(0)
+                if self._is_separator_item(it):
+                    continue
+                name = it.text(0)
+                batch_by_name[name] = it
+                expanded_by_name[name] = it.isExpanded()
+
+            grouped = queue_manager.group_tasks_by_folder(self.tasks)
+            placed_batches = set()
+            for folder_name, ftasks in grouped:
+                batch_item = batch_by_name.get(folder_name)
+                if batch_item is None:
+                    continue
+                placed_batches.add(folder_name)
+
+                # Reorder child tree items inside this folder
+                existing_children = []
+                while batch_item.childCount() > 0:
+                    existing_children.append(batch_item.takeChild(0))
+                existing_set = set(existing_children)
+                added = set()
+                for t in ftasks:
+                    ti = getattr(t, "tree_item", None)
+                    if ti is not None and ti in existing_set and ti not in added:
+                        batch_item.addChild(ti)
+                        added.add(ti)
+                for ch in existing_children:
+                    if ch not in added:
+                        batch_item.addChild(ch)
+
+                self.tree.addTopLevelItem(batch_item)
+                batch_item.setExpanded(expanded_by_name.get(folder_name, True))
+
+            # Append any orphan batch items (defensive)
+            for name, batch_item in batch_by_name.items():
+                if name not in placed_batches:
+                    self.tree.addTopLevelItem(batch_item)
+                    batch_item.setExpanded(expanded_by_name.get(name, True))
+        finally:
+            self.tree.blockSignals(False)
+
+        self.settings["queue_sort_mode"] = sort_mode
+        save_settings(self.settings)
+        self._reorganize_completed_section(force=True)
+        self.trigger_history_save()
 
     def get_or_create_batch_item(self, folder_name):
         sep_idx = None
@@ -2971,8 +3460,15 @@ class MainWindow(QMainWindow):
     def open_github_link(self):
         QDesktopServices.openUrl(QUrl(f"https://github.com/{GITHUB_REPO}"))
         
+    def _resolve_dialog_icon_path(self):
+        png = os.path.join(self.base_dir, "BrassFork.png")
+        if os.path.exists(png):
+            return png
+        ico = os.path.join(self.base_dir, "BrassFork.ico")
+        return ico if os.path.exists(ico) else ""
+
     def show_contributing_dialog(self):
-        QMessageBox.information(self, "Contributing Guide",
+        html = (
             "<h3>Contributing to BrassFork</h3>"
             "<p>We welcome contributions! Please see the <b>CONTRIBUTING.md</b> file in the repository for full details.</p>"
             "<p><b>Quick Rules:</b></p>"
@@ -2982,9 +3478,18 @@ class MainWindow(QMainWindow):
             "<li>Report bugs via the GitHub Issues tab.</li>"
             "</ul>"
         )
+        dlg = ThemedInfoDialog(
+            title="Contributing Guide",
+            html_content=html,
+            theme_spec=get_active_theme(),
+            icon_path=self._resolve_dialog_icon_path(),
+            parent=self,
+            min_width=460,
+        )
+        dlg.exec()
 
     def show_about_dialog(self):
-        QMessageBox.about(self, "About BrassFork",
+        html = (
             f"<h3>BrassFork {CURRENT_VERSION}</h3>"
             "<p>A modern, customizable bulk downloader for FuckingFast, DataNodes, FileKeeper, BZZHR, and direct links.</p>"
             f"<p><b>Credits:</b> Forked from the <a href='https://github.com/billysams21/SilverSpoon'>SilverSpoon</a> project "
@@ -2993,6 +3498,10 @@ class MainWindow(QMainWindow):
             "<hr>"
             f"<h4>What's New in BrassFork {CURRENT_VERSION}:</h4>"
             "<ul>"
+            "<li><b>Download Queue Manager:</b> Reorder entire archive folders (macro) and individual parts inside each folder (micro) via drag-and-drop or nudge controls, with resizable columns, Default (Active + Smallest First) auto-sort, and one-click Revert / Reset to Auto-Sort (Queue toolbar, Queue right-click, or File → Manage Queue Order).</li>"
+            "<li><b>Pop-Out Modular Windows &amp; Interactive Resize:</b> Right-click any panel (or double-click its handle in Customize Mode) to pop it out into a themed, resizable floating window, with right-click Resize Window mode and automatic dock-back on close.</li>"
+            "<li><b>Unified Themed Modals &amp; Menu Effects:</b> Welcome, Appearance &amp; Layout Setup, Settings, Download Scheduler, Queue Manager, Contributing, and About dialogs now share BrassFork's themed title bar, dimmed backdrop overlay, and smooth slow fade-out; top dropdown menus feature subtle translucency, fade-in, and a lighter window dim.</li>"
+            "<li><b>Chained First-Boot Flow:</b> First launch now presents Welcome first and smoothly transitions into Appearance &amp; Layout Setup once dismissed.</li>"
             "<li><b>Custom Theme Engine:</b> Drop-in JSON/QSS themes with wallpaper scrims, plus bundled <b>Sanctuary Nocturne</b> and <b>Vespers Twilight</b> themes (View → Theme).</li>"
             "<li><b>Modular Layouts &amp; Drag-and-Drop:</b> 4 presets (Modern Sidebar, Classic Bento, Command Center, Compact Focus), live queue search/filter pills, and freeform panel docking (Ctrl+Shift+L).</li>"
             "<li><b>First-Launch Setup:</b> Visual Appearance &amp; Layout Setup screen on first launch and anytime via View → Appearance &amp; Layout Setup.</li>"
@@ -3006,6 +3515,16 @@ class MainWindow(QMainWindow):
             "<hr>"
             "<p><i>See CHANGELOG.md for the full BrassFork &amp; upstream SilverSpoon history.</i></p>"
         )
+        dlg = ThemedInfoDialog(
+            title="About BrassFork",
+            html_content=html,
+            theme_spec=get_active_theme(),
+            icon_path=self._resolve_dialog_icon_path(),
+            parent=self,
+            min_width=560,
+            max_height=580,
+        )
+        dlg.exec()
 
     def show_warning_dialog(self):
         dialog = WarningDialog(self.settings, self)

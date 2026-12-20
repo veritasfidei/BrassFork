@@ -45,6 +45,24 @@ class TestCustomTitleBarPalette(unittest.TestCase):
         self.assertEqual(pal["grad_end_hex"], "#0a0a12")
 
 
+    def test_compute_resized_geometry_all_edges_and_minimums(self):
+        # Expand right & bottom
+        self.assertEqual(
+            title_bar.compute_resized_geometry((100, 100, 300, 200), 50, 40, False, True, False, True, 200, 150),
+            (100, 100, 350, 240),
+        )
+        # Drag left & top inward, clamped at minimum size
+        self.assertEqual(
+            title_bar.compute_resized_geometry((100, 100, 300, 200), 250, 180, True, False, True, False, 200, 150),
+            (200, 150, 200, 150),
+        )
+        # Modal animation timing & backdrop alpha sanity
+        self.assertGreater(title_bar.MODAL_FADE_OUT_MS, title_bar.MODAL_FADE_IN_MS)
+        self.assertGreaterEqual(title_bar.MODAL_FADE_OUT_MS, 350)
+        self.assertTrue(80 <= title_bar.MODAL_BACKDROP_ALPHA <= 200)
+        self.assertTrue(30 <= title_bar.MENU_BACKDROP_ALPHA < title_bar.MODAL_BACKDROP_ALPHA)
+
+
 @unittest.skipUnless(title_bar._HAS_PYQT6, "PyQt6 not installed in this environment")
 class TestCustomTitleBarWidgets(unittest.TestCase):
     @classmethod

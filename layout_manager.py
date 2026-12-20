@@ -244,3 +244,79 @@ def select_boot_autostart_tasks(all_tasks, global_autostart: bool):
     for fn in ordered_folders:
         ordered_tasks.extend(eligible_by_folder[fn])
     return ordered_tasks
+PANEL_MIN_SIZES: Dict[str, Tuple[int, int]] = {
+    "ingest": (300, 240),
+    "telemetry": (260, 175),
+    "controls": (520, 68),
+}
+
+CONTROLS_VERTICAL_MIN_SIZE: Tuple[int, int] = (190, 320)
+
+
+def get_panel_min_size(panel_id: str, is_vertical: bool = False) -> Tuple[int, int]:
+    """Return sensible (min_width, min_height) for a popped-out panel window."""
+    if panel_id == "controls" and is_vertical:
+        return CONTROLS_VERTICAL_MIN_SIZE
+    return PANEL_MIN_SIZES.get(panel_id, (280, 180))
+
+
+def compute_popout_geometry(
+    panel_id: str,
+    current_rect: Tuple[int, int, int, int],
+    saved_geom: Dict | None = None,
+    screen_rect: Tuple[int, int, int, int] | None = None,
+) -> Tuple[int, int, int, int]:
+    """Compute (x, y, width, height) for popping out a dock panel into a standalone window.
+
+    Preserves the panel's current docked size (or reuses valid saved floating dimensions),
+    enforces per-panel minimums so controls never clip, offsets slightly from the docked
+    position for clear visual separation, and clamps inside the available screen bounds.
+    """
+    cx, cy, cw, ch = (int(v) for v in current_rect)
+    is_vertical = (panel_id == "controls" and ch > cw)
+    min_w, min_h = get_panel_min_size(panel_id, is_vertical=is_vertical)
+
+    if isinstance(saved_geom, dict) and all(k in saved_geom for k in ("x", "y", "w", "h")):
+        try:
+            sw_saved = int(saved_geom["w"])
+            sh_saved = int(saved_geom["h"])
+            sx_saved = int(saved_geom["x"])
+            sy_saved = int(saved_geom["y"])
+            saved_vertical = (panel_id == "controls" and sh_saved > sw_saved)
+            smin_w, smin_h = get_panel_min_size(panel_id, is_vertical=saved_vertical)
+            w = max(sw_saved, smin_w)
+            h = max(sh_saved, smin_h)
+            x, y = sx_saved, sy_saved
+        except (TypeError, ValueError):
+            w = max(cw, min_w)
+            h = max(ch, min_h)
+            x, y = cx + 24, cy + 24
+    else:
+        w = max(cw, min_w)
+        h = max(ch, min_h)
+        x, y = cx + 24, cy + 24
+
+    if screen_rect is not None:
+        sx, sy, sw, sh = (int(v) for v in screen_rect)
+        max_w = max(min_w, sw - 40)
+        max_h = max(min_h, sh - 40)
+        w = min(w, max_w)
+        h = min(h, max_h)
+        x = max(sx + 10, min(x, sx + sw - w - 10))
+        y = max(sy + 10, min(y, sy + sh - h - 10))
+
+    return (x, y, w, h)
+
+
+def get_first_boot_dialog_sequence(settings: Dict) -> List[str]:
+    """Return the ordered list of first-boot dialogs to present sequentially.
+
+    On a fresh launch, always shows 'welcome' first, followed by 'appearance_setup'
+    immediately after the user dismisses the Welcome dialog.
+    """
+    seq: List[str] = []
+    if settings.get("show_warning_dialog", True):
+        seq.append("welcome")
+    if not settings.get("first_launch_setup_done", False):
+        seq.append("appearance_setup")
+    return seq

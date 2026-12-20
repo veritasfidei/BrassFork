@@ -2,6 +2,17 @@
 
 All notable changes to **BrassFork** (and its upstream **SilverSpoon** foundation by **billysams21**) are documented in this file.
 
+## [BrassFork v1.0.2.2] - 2026-12-19
+
+### Added
+* **Download Queue Manager (`queue_manager.py`)**: Full macro (archive folder) and micro (individual file/part) drag-and-drop queue ordering, Up/Down/Top/Bottom nudge buttons, interactively resizable columns with full-name tooltips, **Default (Active + Smallest First)** auto-sort (plus Smallest, Largest, and Natural Name modes), **Revert Changes**, and **Reset to Auto-Sort**—accessible from the Queue toolbar (**Manage Queue**), Queue right-click menu, and **File → Manage Queue Order...**.
+* **Pop-Out Modular Windows & Interactive Resize**: Right-click any panel (or double-click its `⋮⋮` handle in Customize Mode) to pop it out as an independent themed floating window that preserves its size, supports 8-way edge/corner resizing plus right-click **Resize Window** mode, remembers floating dimensions, and docks cleanly back on close.
+* **Unified Themed Modals & Translucent Menus**: Applied BrassFork's themed gradient title bar, unbroken outer border overlay, dimmed black backdrop, and slow `420ms` fade-out across **Welcome**, **Appearance & Layout Setup**, **Settings**, **Download Scheduler**, **Queue Manager**, **Contributing Guide**, and **About BrassFork**; added translucent fade-in and a lighter dim overlay for top dropdown menus (**File**, **View**, **Help**, **About**).
+
+### Fixed
+* **Queue Toolbar Persistence**: Fixed `_capture_layout_state` checking `.isVisible()` instead of `not .isHidden()`, which could accidentally hide the Download Queue toolbar when saving state while hidden or closing to tray.
+* **First-Boot Dialog Ordering**: Chained **Welcome** → **Appearance & Layout Setup** sequentially on first launch instead of firing overlapping timers.
+
 ## [BrassFork v1.0.2.1] - 2026-12-19
 
 ### UI & Polish
