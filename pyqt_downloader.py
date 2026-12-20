@@ -11,12 +11,8 @@ import logging.handlers
 import tempfile
 import textwrap
 import contextlib
-import zipfile
 import shutil
 import uuid
-import urllib.request
-import urllib.error
-import urllib.parse
 import traceback
 import faulthandler
 from collections import deque
@@ -167,14 +163,12 @@ from title_bar import (
     CustomTitleBar, FramelessResizeHelper, ThemedModalDialog, ThemedInfoDialog,
     TopMenuBackdropCoordinator, WindowAnimator, install_menu_fade,
 )
-import integrity
 from theme_manager import (
     BUILTIN_THEMES, get_active_theme, set_active_theme,
     list_theme_names, resolve_theme, invalidate_theme_cache,
     get_bundled_themes_dir, get_user_themes_dir, parse_color_rgba,
     has_custom_background_paint,
 )
-from telemetry_runner import TelemetryRunnerEngine, paint_telemetry_runner
 
 def _qcolor(value, fallback="#ffffff", alpha_override=None):
     r, g, b, a = parse_color_rgba(value, parse_color_rgba(fallback))
@@ -198,7 +192,8 @@ class LiveSpeedGraph(QWidget):
         # ClickFocus so Tab navigation and app hotkeys are never intercepted unless clicked
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self._downloads_active = False
-        self._runner = TelemetryRunnerEngine()
+        self._runner = None
+        self._paint_telemetry_runner = None
         self._runner_timer = QTimer(self)
         self._runner_timer.setInterval(16)
         self._runner_timer.timeout.connect(self._on_runner_tick)
@@ -214,18 +209,25 @@ class LiveSpeedGraph(QWidget):
     def set_downloads_active(self, active: bool):
         active = bool(active)
         self._downloads_active = active
-        if active and self._runner.is_active:
+        if active and self._runner is not None and self._runner.is_active:
             self._runner_timer.stop()
             self._runner.disarm()
             if self.hasFocus():
                 self.clearFocus()
             self.update()
 
+    def _ensure_runner(self):
+        if self._runner is None:
+            from telemetry_runner import TelemetryRunnerEngine, paint_telemetry_runner
+            self._runner = TelemetryRunnerEngine()
+            self._paint_telemetry_runner = paint_telemetry_runner
+        return self._runner
+
     def _can_play_runner(self) -> bool:
         return not self._downloads_active
 
     def _on_runner_tick(self):
-        if not self._can_play_runner() or not self._runner.needs_tick:
+        if not self._can_play_runner() or self._runner is None or not self._runner.needs_tick:
             self._runner_timer.stop()
             return
         now = time.perf_counter()
@@ -238,7 +240,7 @@ class LiveSpeedGraph(QWidget):
         if event.button() == Qt.MouseButton.LeftButton and self._can_play_runner():
             # Stay completely invisible on click; runner only reveals on an arrow key press
             self.setFocus(Qt.FocusReason.MouseFocusReason)
-            if self._runner.state == "game_over":
+            if self._runner is not None and self._runner.state == "game_over":
                 self._runner.handle_arrow_press("up")
                 if self._runner.needs_tick and not self._runner_timer.isActive():
                     self._last_tick_time = time.perf_counter()
@@ -253,7 +255,7 @@ class LiveSpeedGraph(QWidget):
             return
 
         key = event.key()
-        if key == Qt.Key.Key_Escape and self._runner.is_active:
+        if key == Qt.Key.Key_Escape and self._runner is not None and self._runner.is_active:
             self._runner_timer.stop()
             self._runner.disarm()
             self.clearFocus()
@@ -261,7 +263,7 @@ class LiveSpeedGraph(QWidget):
             event.accept()
             return
 
-        if key == Qt.Key.Key_M and self._runner.is_active and not event.isAutoRepeat():
+        if key == Qt.Key.Key_M and self._runner is not None and self._runner.is_active and not event.isAutoRepeat():
             self._runner.toggle_mute()
             self.update()
             event.accept()
@@ -270,7 +272,7 @@ class LiveSpeedGraph(QWidget):
         direction = self._ARROW_KEYS.get(key)
         if direction is not None:
             if not event.isAutoRepeat() or direction == "down":
-                self._runner.handle_arrow_press(direction)
+                self._ensure_runner().handle_arrow_press(direction)
                 if self._runner.needs_tick and not self._runner_timer.isActive():
                     self._last_tick_time = time.perf_counter()
                     self._runner_timer.start()
@@ -285,14 +287,14 @@ class LiveSpeedGraph(QWidget):
             super().keyReleaseEvent(event)
             return
         direction = self._ARROW_KEYS.get(event.key())
-        if direction is not None and self._runner.is_active:
+        if direction is not None and self._runner is not None and self._runner.is_active:
             self._runner.handle_arrow_release(direction)
             event.accept()
             return
         super().keyReleaseEvent(event)
 
     def focusOutEvent(self, event):
-        if self._runner.is_active:
+        if self._runner is not None and self._runner.is_active:
             self._runner_timer.stop()
             self._runner.disarm()
             self.update()
@@ -321,8 +323,8 @@ class LiveSpeedGraph(QWidget):
         painter.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 2, 2)
 
         # Render Knight-with-a-Fork pixel Easter egg when armed/playing on an idle flatline
-        if self._runner.is_active and self._can_play_runner():
-            paint_telemetry_runner(painter, rect, self._runner, is_dark)
+        if self._runner is not None and self._runner.is_active and self._can_play_runner():
+            self._paint_telemetry_runner(painter, rect, self._runner, is_dark)
             return
 
         data = list(self.history)
@@ -729,13 +731,13 @@ from providers import (
     filename_from_link, RESOLVER_HOSTS, download_resolved_directly,
     filename_from_content_disposition,
 )
-from extraction import list_archive, is_extracted, run_with_progress, ExtractionCancelled
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.2.3_01"
 UPSTREAM_SILVERSPOON_VERSION = "v1.6.0"
 GITHUB_REPO = "veritasfidei/BrassFork"
 def _normalize_ingest_source(raw: str) -> str:
+    import urllib.request, urllib.error, urllib.parse
     text = (raw or "").strip().strip('"').strip("'")
     if not text:
         return ""
@@ -763,6 +765,33 @@ def _extract_cli_sources(argv_list) -> list:
         if low.startswith(("magnet:", "http://", "https://")) or low.endswith(".torrent"):
             sources.append(cleaned)
     return sources
+
+
+
+def set_windows_startup_tray(enabled: bool) -> bool:
+    """Register or remove BrassFork from HKCU Run with --background (Everything-style instant wake)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                if getattr(sys, "frozen", False):
+                    cmd = f'"{sys.executable}" --background'
+                else:
+                    cmd = f'"{sys.executable}" "{os.path.abspath(__file__)}" --background'
+                winreg.SetValueEx(key, "BrassFork", 0, winreg.REG_SZ, cmd)
+            else:
+                try:
+                    winreg.DeleteValue(key, "BrassFork")
+                except FileNotFoundError:
+                    pass
+        return True
+    except Exception as exc:
+        logging.warning("Windows startup registry update failed: %s", exc)
+        return False
+
 
 def get_settings_path():
     return os.path.expanduser("~/.silverspoon_settings.json")
@@ -796,6 +825,7 @@ def load_settings():
         "panel_visibility": {"ingest": True, "telemetry": True, "controls": True, "search_bar": True},
         "suppress_error_popups": False,
         "close_to_tray": False,
+        "start_minimized_on_login": False,
         "first_launch_setup_done": False,
         "separate_completed_downloads": True,
         "auto_start_on_boot": False,
@@ -1643,6 +1673,16 @@ class SettingsDialog(ThemedModalDialog):
             "to the taskbar. Use File -> Exit or the tray icon menu to quit completely.")
         layout.addRow("Close to system tray (run in background):", self.close_to_tray_checkbox)
 
+        self.start_on_login_checkbox = QCheckBox()
+        self.start_on_login_checkbox.setChecked(self.current_settings.get("start_minimized_on_login", False))
+        self.start_on_login_checkbox.setToolTip(
+            "Launch BrassFork quietly in the system tray when Windows starts so opening BrassFork wakes in ~20 ms."
+        )
+        self.start_on_login_checkbox.toggled.connect(
+            lambda checked: self.close_to_tray_checkbox.setChecked(True) if checked else None
+        )
+        layout.addRow("Start minimized to tray at Windows login (Instant Wake):", self.start_on_login_checkbox)
+
         # Auto-Start Downloads on Boot (Smallest Folder First)
         self.auto_start_boot_checkbox = QCheckBox()
         self.auto_start_boot_checkbox.setChecked(self.current_settings.get("auto_start_on_boot", False))
@@ -1926,6 +1966,7 @@ class SettingsDialog(ThemedModalDialog):
             self.auto_retry_checkbox.setChecked(False)
             self.skip_delete_checkbox.setChecked(False)
             self.close_to_tray_checkbox.setChecked(False)
+            self.start_on_login_checkbox.setChecked(False)
             self.auto_start_boot_checkbox.setChecked(False)
             self.auto_verify_checkbox.setChecked(False)
             self.auto_check_updates_checkbox.setChecked(True)
@@ -1956,6 +1997,7 @@ class SettingsDialog(ThemedModalDialog):
             "panel_visibility": self.current_settings.get("panel_visibility", {"ingest": True, "telemetry": True, "controls": True, "search_bar": True}),
             "suppress_error_popups": self.current_settings.get("suppress_error_popups", False),
             "close_to_tray": self.close_to_tray_checkbox.isChecked(),
+            "start_minimized_on_login": self.start_on_login_checkbox.isChecked(),
             "first_launch_setup_done": self.current_settings.get("first_launch_setup_done", False),
             "separate_completed_downloads": self.current_settings.get("separate_completed_downloads", True),
             "auto_start_on_boot": self.auto_start_boot_checkbox.isChecked(),
@@ -2910,6 +2952,7 @@ class MainWindow(QMainWindow):
     _offpeak_open_ready = pyqtSignal(object)
     _verify_finished = pyqtSignal(str, object, object, bool)
     _ipc_sources_received = pyqtSignal(list)
+    _bg_ready = pyqtSignal(str, object, object)
 
     def __init__(self, initial_settings=None):
         super().__init__()
@@ -2950,6 +2993,7 @@ class MainWindow(QMainWindow):
         self.extracted_folders = set()
         self.verified_folders = set()
         self._verify_finished.connect(self._on_verify_finished)
+        self._bg_ready.connect(self._on_bg_ready)
         self._closing = False
         self._force_quit = False
         self._tray_icon = None
@@ -3115,6 +3159,9 @@ class MainWindow(QMainWindow):
 
     def _sync_tray_behavior(self):
         enabled = bool(self.settings.get("close_to_tray", False))
+        if sys.platform == "win32" and getattr(self, "_last_startup_tray_sync", None) != bool(self.settings.get("start_minimized_on_login", False)):
+            self._last_startup_tray_sync = bool(self.settings.get("start_minimized_on_login", False))
+            set_windows_startup_tray(self._last_startup_tray_sync)
         try:
             app = QApplication.instance()
             if app is not None:
@@ -3137,6 +3184,9 @@ class MainWindow(QMainWindow):
         if self._tray_icon is not None and self._tray_icon.isVisible():
             self._tray_icon.hide()
         self.showNormal()
+        animator = getattr(self, "_window_animator", None)
+        if animator is not None:
+            animator.animate_restore()
         self.raise_()
         self.activateWindow()
 
@@ -3182,8 +3232,14 @@ class MainWindow(QMainWindow):
                 app = QApplication.instance()
                 if app is not None:
                     app.setQuitOnLastWindowClosed(False)
-                self._tray_icon.show()
-                self.hide()
+                def _do_hide_to_tray():
+                    self._tray_icon.show()
+                    self.hide()
+                animator = getattr(self, "_window_animator", None)
+                if animator is not None:
+                    animator.animate_hide_to_tray(_do_hide_to_tray)
+                else:
+                    _do_hide_to_tray()
                 if not self._tray_notified:
                     self._tray_notified = True
                     self._tray_icon.showMessage(
@@ -3244,8 +3300,8 @@ class MainWindow(QMainWindow):
         if event.type() == QEvent.Type.WindowStateChange:
             animator = getattr(self, "_window_animator", None)
             was_minimized = bool(event.oldState() & Qt.WindowState.WindowMinimized)
-            if animator is not None and not self.isMinimized() and (was_minimized or self.windowOpacity() < 0.99):
-                animator.animate_open(duration_ms=110)
+            if animator is not None and not animator.is_suppressing_state_change and not self.isMinimized() and (was_minimized or self.windowOpacity() < 0.99):
+                animator.animate_restore()
             if getattr(self, "custom_title_bar", None) is not None:
                 self.custom_title_bar.sync_maximized_state(self.isMaximized())
             self.update()
@@ -3302,7 +3358,7 @@ class MainWindow(QMainWindow):
         self._settings_save_timer.setSingleShot(True)
         self._settings_save_timer.timeout.connect(lambda: save_settings(self.settings))
         self._rebuild_theme_menu()
-        self.reload_theme_background()
+        self.reload_theme_background(async_load=True, apply_title_bar=False)
         QTimer.singleShot(1600, self._start_theme_prewarm)
 
         self.layout_menu = view_menu.addMenu("&Layout")
@@ -3977,13 +4033,54 @@ class MainWindow(QMainWindow):
         self._bg_raw_cache[bg_path] = pm
         return pm
 
-    def reload_theme_background(self):
+    def _on_bg_ready(self, bg_path: str, raw_img, scaled_img):
+        if getattr(self, "_closing", False) or bg_path != self._bg_pixmap_path:
+            return
+        if raw_img is not None and not raw_img.isNull():
+            pm = QPixmap.fromImage(raw_img)
+            if not pm.isNull():
+                self._bg_raw_cache[bg_path] = pm
+                self._bg_pixmap = pm
+                if scaled_img is not None and not scaled_img.isNull():
+                    sp = QPixmap.fromImage(scaled_img)
+                    if not sp.isNull():
+                        spec = get_active_theme()
+                        fit = spec.get("background", {}).get("fit", "cover")
+                        skey = (bg_path, sp.width(), sp.height(), fit)
+                        self._bg_scaled_cache[skey] = sp
+                self._bg_composited_cache.clear()
+                self.update()
+
+    def reload_theme_background(self, async_load: bool = False, apply_title_bar: bool = True):
         spec = get_active_theme()
-        bg_path = spec.get("background", {}).get("resolved_image", "")
+        bg = spec.get("background", {})
+        bg_path = bg.get("resolved_image", "")
         if bg_path != self._bg_pixmap_path:
             self._bg_pixmap_path = bg_path
-            self._bg_pixmap = self._get_raw_bg_pixmap(bg_path)
-        if getattr(self, "custom_title_bar", None) is not None:
+            if async_load and bg_path and bg_path not in self._bg_raw_cache and bg_path not in _PREWARMED_BG_IMAGES and os.path.isfile(bg_path):
+                self._bg_pixmap = None
+                target_w = max(1, self.width())
+                target_h = max(1, self.height())
+                fit = bg.get("fit", "cover")
+                def _decode_worker():
+                    try:
+                        img = QImage(bg_path)
+                        if img.isNull():
+                            return
+                        if fit == "contain":
+                            aspect = Qt.AspectRatioMode.KeepAspectRatio
+                        elif fit == "stretch":
+                            aspect = Qt.AspectRatioMode.IgnoreAspectRatio
+                        else:
+                            aspect = Qt.AspectRatioMode.KeepAspectRatioByExpanding
+                        scaled = img.scaled(target_w, target_h, aspect, Qt.TransformationMode.SmoothTransformation)
+                        self._bg_ready.emit(bg_path, img, scaled)
+                    except Exception:
+                        pass
+                threading.Thread(target=_decode_worker, name="BrassFork-BgDecode", daemon=True).start()
+            else:
+                self._bg_pixmap = self._get_raw_bg_pixmap(bg_path)
+        if apply_title_bar and getattr(self, "custom_title_bar", None) is not None:
             self.custom_title_bar.apply_theme_spec(spec)
         for dock in getattr(self, "docks", {}).values():
             if dock.isFloating():
@@ -5342,6 +5439,7 @@ class MainWindow(QMainWindow):
         # Apply an already-downloaded release zip: extract it, then hand off to a
         # batch script that swaps the app directory and restarts (same robust
         # move -> robocopy -> marker-verify -> rollback flow as before).
+        import zipfile
         self.settings.pop("pending_update", None)
         save_settings(self.settings)
         if zip_path and os.path.exists(zip_path):
@@ -5809,7 +5907,7 @@ class MainWindow(QMainWindow):
             self.show()
             animator = getattr(self, "_window_animator", None)
             if animator is not None:
-                animator.animate_open(duration_ms=85)
+                animator.animate_restore()
         if self.isMinimized():
             self.showNormal()
         self.raise_()
@@ -6570,6 +6668,7 @@ class MainWindow(QMainWindow):
                 ).start()
 
     def verify_tasks(self, label, tasks_to_verify, is_manual=True):
+        import integrity
         prev_status = {t: t.status for t in tasks_to_verify}
         for t in tasks_to_verify:
             t.status = "Verifying..."
@@ -6838,6 +6937,7 @@ class MainWindow(QMainWindow):
     def _already_extracted(self, tasks_in_folder):
         """True if the folder is marked Extracted, or every file in its
         archives is already on disk with the right size."""
+        from extraction import list_archive, is_extracted, run_with_progress, ExtractionCancelled
         if all(t.status == "Extracted" for t in tasks_in_folder):
             return True
         save_dir = tasks_in_folder[0].save_dir
@@ -6855,6 +6955,7 @@ class MainWindow(QMainWindow):
         return True
 
     def extract_folder(self, tasks_in_folder, force=False):
+        from extraction import list_archive, is_extracted, run_with_progress, ExtractionCancelled
         save_dir = tasks_in_folder[0].save_dir
         folder_name = tasks_in_folder[0].folder_name
 
@@ -6997,6 +7098,7 @@ class MainWindow(QMainWindow):
         then the resolved link) and any non-resolver host. Kept off the shared
         curl_cffi session, which hangs (curl 28) for a manager-spawned worker
         that skips the get_direct_link/nodriver path."""
+        import urllib.request, urllib.error, urllib.parse
         try:
             os.makedirs(task.save_dir, exist_ok=True)
         except Exception as e:
@@ -7084,6 +7186,7 @@ class MainWindow(QMainWindow):
         """Links like bzzhr.to/<id> carry no file name, so the task would be
         named after the id with no extension. Before anything is written, take
         the name the server sends (Content-Disposition) instead."""
+        import urllib.request, urllib.error, urllib.parse
         if os.path.splitext(task.filename)[1] or os.path.exists(task.filepath) \
                 or os.path.exists(segment_state_path(task.filepath)):
             return

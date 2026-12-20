@@ -5,13 +5,8 @@ the file behind a Cloudflare/Turnstile challenge need the solver to extract a
 direct link; form hosts only need a plain HTTP countdown + form post (see
 resolve_form_link); every other host is treated as a plain, direct HTTP download.
 """
-import html
-import http.cookiejar
 import re
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 
 # Hosts handled by the Turnstile/CAPTCHA solver (cf_turnstile). Keep in sync
 # with the providers cf_turnstile.py actually supports.
@@ -35,6 +30,9 @@ _BROWSER_UA = (
 
 
 def _host_matches(link, hosts):
+    import urllib.error
+    import urllib.parse
+    import urllib.request
     try:
         # .hostname drops any port/userinfo and is already lower-cased.
         host = urllib.parse.urlparse(link).hostname or ""
@@ -57,6 +55,9 @@ def download_resolved_directly(link):
 
 def filename_from_content_disposition(value):
     """File name from a Content-Disposition header (RFC 6266/5987), or None."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
     if not value:
         return None
     m = re.search(r"filename\*\s*=\s*([\w-]+)'[^']*'([^;]+)", value, re.IGNORECASE)
@@ -86,6 +87,9 @@ def filename_from_link(link):
     otherwise it is the last path segment, ignoring any query string so signed
     or ``?id=`` style URLs don't produce names Windows can't create.
     """
+    import urllib.error
+    import urllib.parse
+    import urllib.request
     link = link.strip()
     if "#" in link:
         raw = link.split("#")[-1]
@@ -106,6 +110,7 @@ class ResolveError(Exception):
 def parse_countdown(page):
     """The data-* attributes of the page's #download-countdown element, e.g.
     {"countdown": "5", "code": "16moao3mygr6", "has-captcha": "false", ...}."""
+    import html
     m = re.search(r'<[a-z]+\s[^>]*\bid="download-countdown"[^>]*>', page, re.IGNORECASE)
     if not m:
         return {}
@@ -115,11 +120,12 @@ def parse_countdown(page):
     }
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    # The download post answers with a redirect to the file itself; keep it as
-    # an HTTPError so the Location can be read without starting the download.
-    def redirect_request(self, *args, **kwargs):
-        return None
+def _make_no_redirect_handler():
+    import urllib.request
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+    return _make_no_redirect_handler()
 
 
 def resolve_form_link(link, sleep=time.sleep, timeout=30):
@@ -127,6 +133,10 @@ def resolve_form_link(link, sleep=time.sleep, timeout=30):
     its countdown, then post the same form its "Free download" button posts
     (op=download2) and return the redirect target. sleep(seconds) does the
     waiting, so callers can make it stop early on cancel."""
+    import http.cookiejar
+    import urllib.error
+    import urllib.parse
+    import urllib.request
     jar = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
     headers = {"User-Agent": _BROWSER_UA}

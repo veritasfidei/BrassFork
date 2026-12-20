@@ -6,6 +6,8 @@ and custom vector Minimize / Maximize / Close controls painted over a soft
 theme-matched gradient.
 """
 
+import math
+
 from theme_manager import parse_color_rgba
 
 try:
@@ -13,6 +15,7 @@ try:
         QEasingCurve,
         QEvent,
         QObject,
+        QParallelAnimationGroup,
         QPoint,
         QPropertyAnimation,
         QRect,
@@ -1305,128 +1308,332 @@ if _HAS_PYQT6:
         return menu._brassfork_fade_ctrl
 
 if _HAS_PYQT6:
-    class WindowAnimator(QObject):
-        """Pure-Qt smooth window open, close, minimize, and maximize/restore animations.
+    class _MorphOverlay(QWidget):
+        """Zero-stretch frosted crossfade-morph overlay for silky maximize/restore transitions.
 
-        Uses only standard PyQt6 QPropertyAnimation (windowOpacity / geometry) with zero
-        Win32 ctypes hooks or nativeEvent overrides so it is 100% crash-free on every Qt 6 build.
+        Renders the before and after window snapshots at 1:1 native scale (never rubber-stretching
+        text or buttons) over a subtle downscaled frosted-blur backdrop so the final frame is
+        pixel-identical to the real window with zero pop and zero background bleed-through.
+        """
+
+        def __init__(self, before_pm: QPixmap, start_rect: QRect):
+            super().__init__(
+                None,
+                Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.Tool
+                | Qt.WindowType.WindowStaysOnTopHint
+                | Qt.WindowType.WindowTransparentForInput,
+            )
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
+            self._before_pm = before_pm
+            self._after_pm = None
+            self._blur_pm = None
+            self._start_rect = QRect(start_rect)
+            self._end_rect = QRect(start_rect)
+            self._progress = 0.0
+            self.setGeometry(start_rect)
+
+        def set_target(self, after_pm: QPixmap, end_rect: QRect):
+            self._after_pm = after_pm
+            self._end_rect = QRect(end_rect)
+            # Precompute a tiny 1/6-scale frosted-blur pixmap once (~2 ms) for zero-cost motion blur
+            bw = max(16, after_pm.width() // 6)
+            bh = max(16, after_pm.height() // 6)
+            self._blur_pm = after_pm.scaled(
+                bw,
+                bh,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+
+        def _get_progress(self) -> float:
+            return self._progress
+
+        def _set_progress(self, value: float):
+            t = max(0.0, min(1.0, float(value)))
+            self._progress = t
+            sr = self._start_rect
+            er = self._end_rect
+            cur = QRect(
+                round(sr.x() + (er.x() - sr.x()) * t),
+                round(sr.y() + (er.y() - sr.y()) * t),
+                round(sr.width() + (er.width() - sr.width()) * t),
+                round(sr.height() + (er.height() - sr.height()) * t),
+            )
+            self.setGeometry(cur)
+            self.update()
+
+        progress = pyqtProperty(float, _get_progress, _set_progress)
+
+        def paintEvent(self, _event):
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            rect = self.rect()
+            t = self._progress
+
+            # 1. Frosted motion backdrop guarantees zero empty corners while resizing
+            if self._blur_pm is not None and not self._blur_pm.isNull():
+                painter.drawPixmap(rect, self._blur_pm)
+            elif self._before_pm is not None and not self._before_pm.isNull():
+                painter.drawPixmap(rect, self._before_pm)
+
+            # 2. Before snapshot fades out at 1:1 native scale (no rubber-sheet stretch)
+            if self._before_pm is not None and not self._before_pm.isNull() and t < 0.7:
+                alpha_before = max(0.0, 1.0 - (t / 0.7))
+                painter.setOpacity(alpha_before)
+                painter.drawPixmap(0, 0, self._before_pm)
+
+            # 3. After snapshot fades in at crisp 1:1 native scale -> pixel-identical at t=1.0
+            if self._after_pm is not None and not self._after_pm.isNull():
+                alpha_after = min(1.0, t * 1.15)
+                painter.setOpacity(alpha_after)
+                painter.drawPixmap(0, 0, self._after_pm)
+
+            # 4. Subtle frosted motion-blur veil peaking mid-flight (0.0 at t=0 and t=1)
+            if self._blur_pm is not None and not self._blur_pm.isNull():
+                veil = math.sin(math.pi * t) * 0.26
+                if veil > 0.01:
+                    painter.setOpacity(veil)
+                    painter.drawPixmap(rect, self._blur_pm)
+
+            painter.end()
+
+    class WindowAnimator(QObject):
+        """Pure-Qt silky window animations (zero Win32 hooks, zero per-frame relayouts).
+
+        - Cold boot: snappy frame-0-visible fade-in.
+        - Minimize & restore: keeps windowOpacity at 0.0 while minimized/hidden so Windows DWM
+          never flashes the window at full opacity for 1 frame before the restore glide plays.
+        - Maximize & restore: 1:1 frosted crossfade-morph between before/after snapshots so
+          there is zero text stretching, zero layout pop, and zero background bleed-through.
+        - Close & close-to-tray: smooth fade + downward glide.
         """
 
         def __init__(self, window):
             super().__init__(window)
             self._window = window
-            self._opacity_anim = None
-            self._geom_anim = None
+            self._active_anim = None
+            self._zoom_overlay = None
             self._closing_done = False
             self._closing_running = False
+            self._hide_running = False
             self._normal_geom = None
+            self._restored_pos = None
+            self.is_suppressing_state_change = False
 
-        def _stop_opacity(self):
-            if self._opacity_anim is not None:
+        def _cleanup_overlay(self):
+            if self._zoom_overlay is not None:
                 try:
-                    self._opacity_anim.stop()
+                    self._zoom_overlay.hide()
+                    self._zoom_overlay.close()
+                    self._zoom_overlay.deleteLater()
                 except Exception:
                     pass
-                self._opacity_anim = None
+                self._zoom_overlay = None
 
-        def _stop_geom(self):
-            if self._geom_anim is not None:
+        def _stop_active(self):
+            if self._active_anim is not None:
                 try:
-                    self._geom_anim.stop()
+                    self._active_anim.stop()
                 except Exception:
                     pass
-                self._geom_anim = None
+                self._active_anim = None
+            self._cleanup_overlay()
 
-        def animate_open(self, duration_ms: int = 85):
-            """Snappy frame-0-visible fade-in when the window first appears or restores."""
-            self._stop_opacity()
-            self._window.setWindowOpacity(0.35)
-            anim = QPropertyAnimation(self._window, b"windowOpacity", self)
-            anim.setDuration(duration_ms)
-            anim.setStartValue(0.35)
-            anim.setEndValue(1.0)
-            anim.setEasingCurve(QEasingCurve.Type.OutQuint)
-            self._opacity_anim = anim
+        def _run_fade_slide(
+            self,
+            start_opacity: float,
+            end_opacity: float,
+            duration_ms: int,
+            easing,
+            dy: int = 0,
+            target_pos=None,
+            on_finished=None,
+        ):
+            self._stop_active()
+            win = self._window
+            win.setWindowOpacity(start_opacity)
+
+            fade = QPropertyAnimation(win, b"windowOpacity", self)
+            fade.setDuration(duration_ms)
+            fade.setStartValue(start_opacity)
+            fade.setEndValue(end_opacity)
+            fade.setEasingCurve(easing)
+
+            if dy != 0 and not win.isMaximized():
+                base_pos = QPoint(target_pos) if target_pos is not None else QPoint(win.pos())
+                slide = QPropertyAnimation(win, b"pos", self)
+                slide.setDuration(duration_ms)
+                if start_opacity < end_opacity:
+                    start_pt = QPoint(base_pos.x(), base_pos.y() + dy)
+                    win.move(start_pt)
+                    slide.setStartValue(start_pt)
+                    slide.setEndValue(base_pos)
+                else:
+                    slide.setStartValue(base_pos)
+                    slide.setEndValue(QPoint(base_pos.x(), base_pos.y() + dy))
+                slide.setEasingCurve(easing)
+
+                group = QParallelAnimationGroup(self)
+                group.addAnimation(fade)
+                group.addAnimation(slide)
+                anim = group
+            else:
+                base_pos = None
+                anim = fade
+
+            if on_finished is not None:
+                anim.finished.connect(lambda: on_finished(base_pos))
+            self._active_anim = anim
             anim.start()
 
-        def animate_minimize(self, duration_ms: int = 75):
-            """Smooth fade-out before minimizing to the taskbar."""
+        def animate_open(self, duration_ms: int = 90):
+            """Snappy frame-0-visible fade-in for cold boot."""
+            self._run_fade_slide(0.35, 1.0, duration_ms, QEasingCurve.Type.OutQuint, dy=0)
+
+        def animate_restore(self, duration_ms: int = 165):
+            """Zero-flash, silky OutQuart fade + subtle upward glide when restoring."""
+            target_pos = self._restored_pos
+            self._restored_pos = None
+            self._run_fade_slide(
+                0.0,
+                1.0,
+                duration_ms,
+                QEasingCurve.Type.OutQuart,
+                dy=12,
+                target_pos=target_pos,
+            )
+
+        def animate_minimize(self, duration_ms: int = 150):
+            """Smooth fade + downward glide; leaves opacity at 0.0 so restore never flashes."""
             if self._window.isMinimized():
                 return
-            self._stop_opacity()
-            anim = QPropertyAnimation(self._window, b"windowOpacity", self)
-            anim.setDuration(duration_ms)
-            anim.setStartValue(self._window.windowOpacity())
-            anim.setEndValue(0.0)
-            anim.setEasingCurve(QEasingCurve.Type.InCubic)
+            self._restored_pos = None if self._window.isMaximized() else QPoint(self._window.pos())
 
-            def _finish():
+            def _finish(_base_pos):
                 self._window.showMinimized()
-                self._window.setWindowOpacity(1.0)
 
-            anim.finished.connect(_finish)
-            self._opacity_anim = anim
-            anim.start()
+            self._run_fade_slide(
+                self._window.windowOpacity(),
+                0.0,
+                duration_ms,
+                QEasingCurve.Type.InQuart,
+                dy=14,
+                on_finished=_finish,
+            )
 
-        def animate_toggle_maximize(self, duration_ms: int = 105):
-            """Smooth geometry transition when maximizing or restoring."""
-            self._stop_geom()
+        def animate_toggle_maximize(self, duration_ms: int = 160):
+            """Zero-stretch frosted crossfade-morph for maximize and restore."""
+            self._stop_active()
             win = self._window
             screen = win.screen() or QApplication.primaryScreen()
             if screen is None:
                 win.showNormal() if win.isMaximized() else win.showMaximized()
                 return
+
             avail = screen.availableGeometry()
-
-            if win.isMaximized():
-                target = self._normal_geom if (self._normal_geom is not None and self._normal_geom.isValid()) else QRect(
-                    avail.x() + max(0, (avail.width() - 1000) // 2),
-                    avail.y() + max(0, (avail.height() - 650) // 2),
-                    min(1000, avail.width()),
-                    min(650, avail.height()),
+            was_max = win.isMaximized()
+            start_rect = QRect(win.geometry())
+            if was_max:
+                end_rect = (
+                    QRect(self._normal_geom)
+                    if (self._normal_geom is not None and self._normal_geom.isValid())
+                    else QRect(
+                        avail.x() + max(0, (avail.width() - 1000) // 2),
+                        avail.y() + max(0, (avail.height() - 650) // 2),
+                        min(1000, avail.width()),
+                        min(650, avail.height()),
+                    )
                 )
-                win.showNormal()
-                win.setGeometry(avail)
-                anim = QPropertyAnimation(win, b"geometry", self)
-                anim.setDuration(duration_ms)
-                anim.setStartValue(avail)
-                anim.setEndValue(target)
-                anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-                self._geom_anim = anim
-                anim.start()
             else:
-                self._normal_geom = QRect(win.geometry())
-                anim = QPropertyAnimation(win, b"geometry", self)
-                anim.setDuration(duration_ms)
-                anim.setStartValue(self._normal_geom)
-                anim.setEndValue(avail)
-                anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-                anim.finished.connect(win.showMaximized)
-                self._geom_anim = anim
-                anim.start()
+                self._normal_geom = QRect(start_rect)
+                end_rect = QRect(avail)
 
-        def intercept_close(self, duration_ms: int = 70) -> bool:
-            """Return True if close should pause for a fast fade-out, False to close immediately."""
+            # 1. Capture before-snapshot and paint overlay immediately (zero background gap)
+            before_pm = win.grab()
+            overlay = _MorphOverlay(before_pm, start_rect)
+            self._zoom_overlay = overlay
+            overlay.show()
+            overlay.repaint()
+            QApplication.processEvents()
+
+            # 2. Resize real window once invisibly underneath and capture crisp after-snapshot
+            self.is_suppressing_state_change = True
+            try:
+                win.setWindowOpacity(0.0)
+                if was_max:
+                    win.showNormal()
+                    win.setGeometry(end_rect)
+                else:
+                    win.showMaximized()
+                QApplication.processEvents()
+                actual_end = QRect(win.geometry())
+                after_pm = win.grab()
+            finally:
+                self.is_suppressing_state_change = False
+
+            overlay.set_target(after_pm, actual_end)
+
+            # 3. Animate frosted 1:1 crossfade-morph from start_rect -> actual_end
+            anim = QPropertyAnimation(overlay, b"progress", self)
+            anim.setDuration(duration_ms)
+            anim.setStartValue(0.0)
+            anim.setEndValue(1.0)
+            anim.setEasingCurve(QEasingCurve.Type.OutQuart)
+
+            def _finish_morph():
+                # Reveal pixel-identical resized window underneath, then remove overlay 1 frame later
+                win.setWindowOpacity(1.0)
+                win.update()
+                QTimer.singleShot(16, self._cleanup_overlay)
+
+            anim.finished.connect(_finish_morph)
+            self._active_anim = anim
+            anim.start()
+
+        def animate_hide_to_tray(self, on_hidden, duration_ms: int = 145):
+            """Smooth fade + glide to tray; keeps opacity at 0.0 so tray restore never flashes."""
+            if self._hide_running:
+                return
+            self._hide_running = True
+            self._restored_pos = None if self._window.isMaximized() else QPoint(self._window.pos())
+
+            def _finish(_base_pos):
+                self._hide_running = False
+                if on_hidden is not None:
+                    on_hidden()
+
+            self._run_fade_slide(
+                self._window.windowOpacity(),
+                0.0,
+                duration_ms,
+                QEasingCurve.Type.InQuart,
+                dy=12,
+                on_finished=_finish,
+            )
+
+        def intercept_close(self, duration_ms: int = 150) -> bool:
+            """Return True if close should pause for a smooth fade-out, False to close immediately."""
             if self._closing_done:
                 return False
             if self._closing_running:
                 return True
             self._closing_running = True
-            self._stop_opacity()
-            anim = QPropertyAnimation(self._window, b"windowOpacity", self)
-            anim.setDuration(duration_ms)
-            anim.setStartValue(self._window.windowOpacity())
-            anim.setEndValue(0.0)
-            anim.setEasingCurve(QEasingCurve.Type.InCubic)
 
-            def _finish_close():
+            def _finish_close(_base_pos):
                 self._closing_done = True
                 self._closing_running = False
                 self._window.close()
 
-            anim.finished.connect(_finish_close)
-            self._opacity_anim = anim
-            anim.start()
+            self._run_fade_slide(
+                self._window.windowOpacity(),
+                0.0,
+                duration_ms,
+                QEasingCurve.Type.InQuart,
+                dy=12,
+                on_finished=_finish_close,
+            )
             return True
 else:
     WindowAnimator = None

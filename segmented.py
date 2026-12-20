@@ -13,8 +13,6 @@ import re
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 
 STATE_SUFFIX = ".segments.json"
 MIN_SEGMENT = 4 * 1024 * 1024  # never split work into pieces smaller than this
@@ -38,6 +36,8 @@ def state_path(path):
 def probe(url, headers=None, timeout=30):
     """(total_size, accepts_ranges) from a 1-byte Range request. total_size is
     0 when the server doesn't say."""
+    import urllib.error
+    import urllib.request
     req = urllib.request.Request(url, headers={**(headers or {}), "Range": "bytes=0-0"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         status = getattr(r, "status", 200) or 200
@@ -191,6 +191,8 @@ class SegmentedDownload:
 
     # -- workers ---------------------------------------------------------------
     def _fetch(self, seg, worker, fh):
+        import urllib.error
+        import urllib.request
         req = urllib.request.Request(
             self.url, headers={**self.headers, "Range": f"bytes={seg.pos}-{seg.end - 1}"})
         with urllib.request.urlopen(req, timeout=self.timeout) as r:

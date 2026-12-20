@@ -8,7 +8,6 @@ and activates it in-process without requiring an app restart.
 
 from __future__ import annotations
 
-import hashlib
 import importlib
 import json
 import logging
@@ -16,11 +15,7 @@ import os
 import platform
 import shutil
 import sys
-import tempfile
 import time
-import urllib.parse
-import urllib.request
-import zipfile
 from typing import Callable, Dict, Optional, Tuple
 
 try:
@@ -75,6 +70,7 @@ def get_install_root(override_root: Optional[str] = None) -> str:
 
 
 def is_allowed_download_url(url: str) -> bool:
+    import urllib.parse
     """Strictly allow HTTPS downloads from official PyPI hosts only."""
     try:
         parsed = urllib.parse.urlparse((url or "").strip())
@@ -145,6 +141,7 @@ def select_matching_wheel(
 
 def verify_sha256(filepath: str, expected_hex: str) -> bool:
     """Compute and verify SHA-256 digest of a downloaded wheel file."""
+    import hashlib
     h = hashlib.sha256()
     with open(filepath, "rb") as f:
         for chunk in iter(lambda: f.read(1024 * 128), b""):
@@ -153,6 +150,7 @@ def verify_sha256(filepath: str, expected_hex: str) -> bool:
 
 
 def safe_extract_wheel(wheel_path: str, dest_dir: str) -> None:
+    import zipfile
     """Safely extract a .whl archive into dest_dir while blocking zip-slip paths."""
     dest_abs = os.path.abspath(dest_dir)
     os.makedirs(dest_abs, exist_ok=True)
