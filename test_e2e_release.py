@@ -249,7 +249,9 @@ class TestTask9EndToEndRelease(unittest.TestCase):
         self.assertIn("--optimize 2", bat)
         self.assertIn('--exclude-module "libtorrent"', bat)
         self.assertIn('cd /d "%~dp0"', bat)
-        self.assertIn(r".venv\Scripts\pyinstaller.exe", bat)
+        self.assertIn(r"%VENV_DIR%\Scripts\python.exe", bat)
+        self.assertIn("-r requirements.txt pyinstaller", bat)
+        self.assertIn("-m PyInstaller", bat)
         self.assertNotIn("ms-playwright", bat)
 
         wf_path = os.path.join(HERE, ".github", "workflows", "build-exe.yml")
