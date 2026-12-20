@@ -716,7 +716,7 @@ from libtorrent_installer import (
     is_libtorrent_installed,
     uninstall_libtorrent,
 )
-from torrent_inspector import TorrentInspectorPanel
+from torrent_inspector import TorrentInspectorPanel, StandalonePieceMapPanel
 from download_backends import (
     ACTIVE_TRANSFER_STATUSES,
     BackendRegistry,
@@ -758,7 +758,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.3"
-INTERNAL_BUILD_NUMBER = 54
+INTERNAL_BUILD_NUMBER = 55
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -4019,7 +4019,7 @@ class MainWindow(QMainWindow):
         self.layout_menu.addSeparator()
 
         self.panels_menu = self.layout_menu.addMenu("Panels")
-        for pid in layout_manager.PANEL_IDS:
+        for pid in layout_manager.CORE_PANEL_IDS:
             p_act = QAction(layout_manager.PANEL_META[pid]["title"].replace("&", "&&"), self)
             p_act.setCheckable(True)
             p_act.setChecked(pid != "torrent_details")
@@ -4032,6 +4032,16 @@ class MainWindow(QMainWindow):
         self.search_bar_toggle_action.setChecked(True)
         self.search_bar_toggle_action.triggered.connect(self._toggle_search_bar)
         self.panels_menu.addAction(self.search_bar_toggle_action)
+
+        self.panels_menu.addSeparator()
+        self.torrent_panels_menu = self.panels_menu.addMenu("Torrent Panels")
+        for pid in layout_manager.TORRENT_SUBPANEL_IDS:
+            p_act = QAction(layout_manager.PANEL_META[pid]["title"].replace("&", "&&"), self)
+            p_act.setCheckable(True)
+            p_act.setChecked(False)
+            p_act.triggered.connect(lambda checked=False, p=pid: self._toggle_panel_visibility(p, checked))
+            self.torrent_panels_menu.addAction(p_act)
+            self.panel_toggle_actions[pid] = p_act
 
         self.separate_completed_action = QAction("Separate Completed Downloads", self)
         self.separate_completed_action.setCheckable(True)
@@ -4413,7 +4423,35 @@ class MainWindow(QMainWindow):
             parent=torrent_details_wrap,
         )
         self.torrent_inspector.closed_by_user.connect(self._on_inspector_closed_by_user)
+        self.torrent_inspector.pieces_popout_requested.connect(
+            lambda: self._pop_out_torrent_subpanel("torrent_pieces", float_window=True)
+        )
+        self.torrent_inspector.tab_popout_requested.connect(
+            lambda pid, gpos: self._pop_out_torrent_subpanel(pid, float_window=True, global_pos=gpos)
+        )
         torrent_details_wrap_l.addWidget(self.torrent_inspector)
+
+        # --- STANDALONE MODULAR TORRENT SUBPANELS (Pieces Bar + detachable tabs) ---
+        self._torrent_subpanel_layouts = {}
+        subpanel_widgets = []
+        pieces_wrap = QWidget()
+        pieces_wrap_l = QVBoxLayout(pieces_wrap)
+        pieces_wrap_l.setContentsMargins(6, 4, 6, 6)
+        pieces_wrap_l.setSpacing(0)
+        self.standalone_pieces_panel = StandalonePieceMapPanel(pieces_wrap)
+        pieces_wrap_l.addWidget(self.standalone_pieces_panel)
+        self.torrent_inspector.register_external_pieces_panel(self.standalone_pieces_panel)
+        subpanel_widgets.append(("torrent_pieces", pieces_wrap))
+
+        for sub_pid in layout_manager.TORRENT_SUBPANEL_IDS:
+            if sub_pid == "torrent_pieces":
+                continue
+            sw = QWidget()
+            sl = QVBoxLayout(sw)
+            sl.setContentsMargins(6, 4, 6, 6)
+            sl.setSpacing(0)
+            self._torrent_subpanel_layouts[sub_pid] = sl
+            subpanel_widgets.append((sub_pid, sw))
 
         # Register modular pop-out QDockWidgets
         self.docks = {}
@@ -4425,12 +4463,22 @@ class MainWindow(QMainWindow):
             "controls": (controls_wrap, controls_card),
             "torrent_details": (torrent_details_wrap, self.torrent_inspector, self.torrent_inspector.title_lbl),
         }
-        for pid, content_widget in (
+        for sub_pid, sw in subpanel_widgets:
+            panel_ctx_targets[sub_pid] = (sw,)
+
+        self.torrent_inspector.set_external_visibility_cb(
+            lambda: any(
+                pid in self.docks and self.docks[pid].isVisible()
+                for pid in layout_manager.TORRENT_SUBPANEL_IDS
+            )
+        )
+
+        for pid, content_widget in [
             ("ingest", ingest_wrap),
             ("telemetry", telemetry_wrap),
             ("controls", controls_wrap),
             ("torrent_details", torrent_details_wrap),
-        ):
+        ] + subpanel_widgets:
             meta = layout_manager.PANEL_META[pid]
             dock = ModularDockWidget(pid, f"BrassFork — {meta['title']}", self)
             dock.setObjectName(meta["object_name"])
@@ -5090,6 +5138,12 @@ class MainWindow(QMainWindow):
             dock_all_act.triggered.connect(self.dock_all_floating_panels)
             menu.addAction(dock_all_act)
 
+        if pid in self._torrent_subpanel_layouts:
+            menu.addSeparator()
+            reattach_act = QAction("Dock Back into Torrent Details", menu)
+            reattach_act.triggered.connect(lambda: self._toggle_panel_visibility(pid, False))
+            menu.addAction(reattach_act)
+
         menu.addSeparator()
         hide_act = QAction("Hide Panel", menu)
         hide_act.triggered.connect(lambda: self._toggle_panel_visibility(pid, False))
@@ -5108,6 +5162,8 @@ class MainWindow(QMainWindow):
             self.customize_layout_action.blockSignals(False)
         if hasattr(self, "customize_banner"):
             self.customize_banner.setVisible(self._customize_mode)
+        if hasattr(self, "torrent_inspector"):
+            self.torrent_inspector.set_customize_mode(self._customize_mode)
         self._apply_dock_chrome(self._customize_mode)
         if not self._customize_mode:
             self._capture_layout_state()
@@ -5160,6 +5216,52 @@ class MainWindow(QMainWindow):
             self.inspector_toggle_btn.blockSignals(True)
             self.inspector_toggle_btn.setChecked(bool(visible))
             self.inspector_toggle_btn.blockSignals(False)
+        if pid in getattr(self, "_torrent_subpanel_layouts", {}):
+            if visible:
+                self._attach_torrent_tab_to_dock(pid)
+            else:
+                self._return_torrent_tab_to_inspector(pid)
+        elif pid == "torrent_pieces" and hasattr(self, "torrent_inspector"):
+            self.torrent_inspector.ensure_live_refresh()
+
+    def _attach_torrent_tab_to_dock(self, pid: str):
+        lay = self._torrent_subpanel_layouts.get(pid)
+        if lay is None or not hasattr(self, "torrent_inspector"):
+            return
+        w = self.torrent_inspector.detach_tab_widget(pid)
+        if w is not None and lay.indexOf(w) < 0:
+            lay.addWidget(w)
+            w.show()
+        self.torrent_inspector.ensure_live_refresh()
+
+    def _return_torrent_tab_to_inspector(self, pid: str):
+        lay = self._torrent_subpanel_layouts.get(pid)
+        if lay is None or not hasattr(self, "torrent_inspector"):
+            return
+        w = self.torrent_inspector._tab_widgets.get(pid)
+        if w is not None and lay.indexOf(w) >= 0:
+            lay.removeWidget(w)
+        self.torrent_inspector.reattach_tab_widget(pid)
+
+    def _pop_out_torrent_subpanel(self, pid: str, float_window: bool = True, global_pos=None):
+        dock = self.docks.get(pid)
+        if dock is None:
+            return
+        if pid in self._torrent_subpanel_layouts:
+            self._attach_torrent_tab_to_dock(pid)
+        dock.setVisible(True)
+        if float_window:
+            self.pop_out_panel(pid)
+            if global_pos is not None:
+                try:
+                    dock.move(max(0, global_pos.x() - 60), max(0, global_pos.y() - 18))
+                except Exception:
+                    pass
+        dock.raise_()
+        if hasattr(self, "torrent_inspector"):
+            self.torrent_inspector.ensure_live_refresh()
+        self._capture_layout_state()
+        save_settings(self.settings)
 
     def _toggle_panel_visibility(self, pid, visible):
         dock = self.docks.get(pid)
@@ -5239,6 +5341,10 @@ class MainWindow(QMainWindow):
                 self.addDockWidget(area, dock)
                 if pid == "torrent_details":
                     visible_flag = self._should_default_show_torrent_details()
+                elif pid in layout_manager.TORRENT_SUBPANEL_IDS:
+                    visible_flag = False
+                    if pid in getattr(self, "_torrent_subpanel_layouts", {}):
+                        self._return_torrent_tab_to_inspector(pid)
                 else:
                     visible_flag = bool(spec["visible"].get(pid, True))
                 dock.setVisible(visible_flag)

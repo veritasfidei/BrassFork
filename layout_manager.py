@@ -8,7 +8,19 @@ from __future__ import annotations
 
 from typing import Dict, List, Tuple
 
-PANEL_IDS: Tuple[str, ...] = ("ingest", "telemetry", "controls", "torrent_details")
+TORRENT_SUBPANEL_IDS: Tuple[str, ...] = (
+    "torrent_pieces",
+    "torrent_general",
+    "torrent_graph",
+    "torrent_trackers",
+    "torrent_peers",
+    "torrent_content",
+    "torrent_webseeds",
+)
+
+CORE_PANEL_IDS: Tuple[str, ...] = ("ingest", "telemetry", "controls", "torrent_details")
+
+PANEL_IDS: Tuple[str, ...] = CORE_PANEL_IDS + TORRENT_SUBPANEL_IDS
 
 PANEL_META: Dict[str, Dict[str, str]] = {
     "ingest": {
@@ -31,6 +43,41 @@ PANEL_META: Dict[str, Dict[str, str]] = {
         "handle": "⋮⋮  TORRENT DETAILS",
         "object_name": "dockTorrentDetails",
     },
+    "torrent_pieces": {
+        "title": "Pieces Bar",
+        "handle": "⋮⋮  PIECES BAR",
+        "object_name": "dockTorrentPieces",
+    },
+    "torrent_general": {
+        "title": "Torrent General",
+        "handle": "⋮⋮  TORRENT GENERAL",
+        "object_name": "dockTorrentGeneral",
+    },
+    "torrent_graph": {
+        "title": "Torrent Graph",
+        "handle": "⋮⋮  TORRENT GRAPH",
+        "object_name": "dockTorrentGraph",
+    },
+    "torrent_trackers": {
+        "title": "Torrent Trackers",
+        "handle": "⋮⋮  TORRENT TRACKERS",
+        "object_name": "dockTorrentTrackers",
+    },
+    "torrent_peers": {
+        "title": "Torrent Peers",
+        "handle": "⋮⋮  TORRENT PEERS",
+        "object_name": "dockTorrentPeers",
+    },
+    "torrent_content": {
+        "title": "Torrent Content",
+        "handle": "⋮⋮  TORRENT CONTENT",
+        "object_name": "dockTorrentContent",
+    },
+    "torrent_webseeds": {
+        "title": "Torrent HTTP Sources",
+        "handle": "⋮⋮  TORRENT HTTP SOURCES",
+        "object_name": "dockTorrentWebseeds",
+    },
 }
 
 DEFAULT_PRESET = "Modern Sidebar"
@@ -46,6 +93,13 @@ LAYOUT_PRESETS: Dict[str, Dict] = {
             "telemetry": "left",
             "controls": "bottom",
             "torrent_details": "bottom",
+            "torrent_pieces": "bottom",
+            "torrent_general": "bottom",
+            "torrent_graph": "bottom",
+            "torrent_trackers": "bottom",
+            "torrent_peers": "bottom",
+            "torrent_content": "bottom",
+            "torrent_webseeds": "bottom",
         },
         "splits": [
             ("ingest", "telemetry", "vertical"),
@@ -62,6 +116,13 @@ LAYOUT_PRESETS: Dict[str, Dict] = {
             "telemetry": True,
             "controls": True,
             "torrent_details": False,
+            "torrent_pieces": False,
+            "torrent_general": False,
+            "torrent_graph": False,
+            "torrent_trackers": False,
+            "torrent_peers": False,
+            "torrent_content": False,
+            "torrent_webseeds": False,
             "search_bar": True,
         },
     },
@@ -72,6 +133,13 @@ LAYOUT_PRESETS: Dict[str, Dict] = {
             "telemetry": "top",
             "controls": "bottom",
             "torrent_details": "bottom",
+            "torrent_pieces": "bottom",
+            "torrent_general": "bottom",
+            "torrent_graph": "bottom",
+            "torrent_trackers": "bottom",
+            "torrent_peers": "bottom",
+            "torrent_content": "bottom",
+            "torrent_webseeds": "bottom",
         },
         "splits": [
             ("ingest", "telemetry", "horizontal"),
@@ -88,6 +156,13 @@ LAYOUT_PRESETS: Dict[str, Dict] = {
             "telemetry": True,
             "controls": True,
             "torrent_details": False,
+            "torrent_pieces": False,
+            "torrent_general": False,
+            "torrent_graph": False,
+            "torrent_trackers": False,
+            "torrent_peers": False,
+            "torrent_content": False,
+            "torrent_webseeds": False,
             "search_bar": True,
         },
     },
@@ -98,6 +173,13 @@ LAYOUT_PRESETS: Dict[str, Dict] = {
             "telemetry": "right",
             "controls": "bottom",
             "torrent_details": "bottom",
+            "torrent_pieces": "bottom",
+            "torrent_general": "bottom",
+            "torrent_graph": "bottom",
+            "torrent_trackers": "bottom",
+            "torrent_peers": "bottom",
+            "torrent_content": "bottom",
+            "torrent_webseeds": "bottom",
         },
         "splits": [
             ("controls", "torrent_details", "vertical"),
@@ -113,6 +195,13 @@ LAYOUT_PRESETS: Dict[str, Dict] = {
             "telemetry": True,
             "controls": True,
             "torrent_details": False,
+            "torrent_pieces": False,
+            "torrent_general": False,
+            "torrent_graph": False,
+            "torrent_trackers": False,
+            "torrent_peers": False,
+            "torrent_content": False,
+            "torrent_webseeds": False,
             "search_bar": True,
         },
     },
@@ -123,6 +212,13 @@ LAYOUT_PRESETS: Dict[str, Dict] = {
             "telemetry": "right",
             "controls": "bottom",
             "torrent_details": "bottom",
+            "torrent_pieces": "bottom",
+            "torrent_general": "bottom",
+            "torrent_graph": "bottom",
+            "torrent_trackers": "bottom",
+            "torrent_peers": "bottom",
+            "torrent_content": "bottom",
+            "torrent_webseeds": "bottom",
         },
         "splits": [
             ("controls", "torrent_details", "vertical"),
@@ -139,6 +235,13 @@ LAYOUT_PRESETS: Dict[str, Dict] = {
             "telemetry": True,
             "controls": True,
             "torrent_details": False,
+            "torrent_pieces": False,
+            "torrent_general": False,
+            "torrent_graph": False,
+            "torrent_trackers": False,
+            "torrent_peers": False,
+            "torrent_content": False,
+            "torrent_webseeds": False,
             "search_bar": True,
         },
     },
@@ -272,6 +375,13 @@ PANEL_MIN_SIZES: Dict[str, Tuple[int, int]] = {
     "telemetry": (260, 175),
     "controls": (520, 68),
     "torrent_details": (360, 175),
+    "torrent_pieces": (320, 74),
+    "torrent_general": (340, 175),
+    "torrent_graph": (340, 175),
+    "torrent_trackers": (340, 175),
+    "torrent_peers": (340, 175),
+    "torrent_content": (340, 175),
+    "torrent_webseeds": (340, 175),
 }
 
 CONTROLS_VERTICAL_MIN_SIZE: Tuple[int, int] = (190, 320)
