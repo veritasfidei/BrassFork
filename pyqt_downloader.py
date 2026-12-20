@@ -166,7 +166,7 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtCore import (
     Qt, QTimer, QUrl, QEvent, QRectF, QSize, QPoint, QPointF, QDate,
-    QByteArray, pyqtSignal, pyqtProperty, QLockFile, QPropertyAnimation, QEasingCurve
+    QByteArray, QThread, pyqtSignal, pyqtProperty, QLockFile, QPropertyAnimation, QEasingCurve
 )
 from theme_styles import DARK_THEME_QSS, LIGHT_THEME_QSS
 import layout_manager
@@ -827,7 +827,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.3"
-INTERNAL_BUILD_NUMBER = 58
+INTERNAL_BUILD_NUMBER = 59
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (

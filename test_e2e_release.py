@@ -343,7 +343,30 @@ class TestStep10HardeningRegressions(unittest.TestCase):
             pq = f.read()
         m_bld = re.search(r"^INTERNAL_BUILD_NUMBER\s*=\s*(\d+)", pq, re.M)
         self.assertIsNotNone(m_bld)
-        self.assertGreaterEqual(int(m_bld.group(1)), 58)
+        self.assertGreaterEqual(int(m_bld.group(1)), 59)
+        # Guard against missing top-level imports (like QThread) crashing startup
+        import ast, builtins
+        tree = ast.parse(pq)
+        defined = set(dir(builtins))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    defined.add(a.asname or a.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom):
+                for a in node.names:
+                    if a.name != "*":
+                        defined.add(a.asname or a.name)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defined.add(node.name)
+            elif isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if isinstance(t, ast.Name):
+                        defined.add(t.id)
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                for base in node.bases:
+                    if isinstance(base, ast.Name):
+                        self.assertIn(base.id, defined, f"Undefined class base {base.id} on {node.name}")
         self.assertIn("def clamp_progress(value) -> float:", pq)
         self.assertIn("def is_indeterminate_progress_status(", pq)
         self.assertIn("class _LibtorrentUninstallWorker(QThread):", pq)
