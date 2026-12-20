@@ -1337,19 +1337,19 @@ if _HAS_PYQT6:
                     pass
                 self._geom_anim = None
 
-        def animate_open(self, duration_ms: int = 130):
-            """Smooth fade-in when the window first appears or restores."""
+        def animate_open(self, duration_ms: int = 85):
+            """Snappy frame-0-visible fade-in when the window first appears or restores."""
             self._stop_opacity()
-            self._window.setWindowOpacity(0.0)
+            self._window.setWindowOpacity(0.35)
             anim = QPropertyAnimation(self._window, b"windowOpacity", self)
             anim.setDuration(duration_ms)
-            anim.setStartValue(0.0)
+            anim.setStartValue(0.35)
             anim.setEndValue(1.0)
-            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            anim.setEasingCurve(QEasingCurve.Type.OutQuint)
             self._opacity_anim = anim
             anim.start()
 
-        def animate_minimize(self, duration_ms: int = 95):
+        def animate_minimize(self, duration_ms: int = 75):
             """Smooth fade-out before minimizing to the taskbar."""
             if self._window.isMinimized():
                 return
@@ -1368,7 +1368,7 @@ if _HAS_PYQT6:
             self._opacity_anim = anim
             anim.start()
 
-        def animate_toggle_maximize(self, duration_ms: int = 135):
+        def animate_toggle_maximize(self, duration_ms: int = 105):
             """Smooth geometry transition when maximizing or restoring."""
             self._stop_geom()
             win = self._window
@@ -1405,7 +1405,7 @@ if _HAS_PYQT6:
                 self._geom_anim = anim
                 anim.start()
 
-        def intercept_close(self, duration_ms: int = 95) -> bool:
+        def intercept_close(self, duration_ms: int = 70) -> bool:
             """Return True if close should pause for a fast fade-out, False to close immediately."""
             if self._closing_done:
                 return False

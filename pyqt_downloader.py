@@ -21,6 +21,43 @@ import traceback
 import faulthandler
 from collections import deque
 
+
+def _fast_preimport_ipc_handoff() -> bool:
+    """Wake an already-running BrassFork instance BEFORE importing PyQt6 (~15-25 ms)."""
+    if __name__ != "__main__":
+        return False
+    ipc_path = os.path.expanduser("~/.brassfork_ipc.json")
+    if not os.path.isfile(ipc_path):
+        return False
+    try:
+        with open(ipc_path, "r", encoding="utf-8") as fh:
+            meta = json.load(fh)
+        port = int(meta.get("port", 0))
+        token = str(meta.get("token", ""))
+        if not port or not token:
+            return False
+        sources = []
+        for raw in sys.argv[1:]:
+            arg = str(raw or "").strip().strip('"').strip("'")
+            if not arg or arg.startswith("-"):
+                continue
+            low = arg.lower()
+            if low.startswith("magnet:?") or low.endswith(".torrent") or low.startswith(("http://", "https://")):
+                sources.append(arg)
+        import socket as _sock
+        payload = (json.dumps({"token": token, "sources": sources or ["__ACTIVATE__"]}) + "\n").encode("utf-8")
+        with _sock.create_connection(("127.0.0.1", port), timeout=0.06) as conn:
+            conn.settimeout(0.08)
+            conn.sendall(payload)
+            reply = conn.recv(64)
+        return reply.strip().startswith(b"OK")
+    except Exception:
+        return False
+
+
+if _fast_preimport_ipc_handoff():
+    sys.exit(0)
+
 LOG_PATH = os.path.expanduser("~/.silverspoon.log")
 CRASH_LOG_PATH = os.path.expanduser("~/.silverspoon_crash.log")
 # Rotate so the log can't grow without bound: 1 MB per file, 5 backups
@@ -742,7 +779,7 @@ def load_settings():
         default_downloads = os.path.abspath(".")
         
     default_settings = {
-        "theme": "Vespers Twilight" if "Vespers Twilight" in list_theme_names() else "Dark",
+        "theme": "",
         "default_save_dir": default_downloads,
         "max_workers": 3,
         "max_connections": 4,
@@ -778,6 +815,8 @@ def load_settings():
                 default_settings.update(loaded)
         except Exception:
             loaded = None
+    if not default_settings.get("theme"):
+        default_settings["theme"] = "Vespers Twilight" if "Vespers Twilight" in list_theme_names() else "Dark"
 
     default_settings["torrent_settings"] = sanitize_torrent_settings(
         default_settings.get("torrent_settings")
@@ -2938,13 +2977,13 @@ class MainWindow(QMainWindow):
         self._offpeak_probing = False
         self._offpeak_open_ready.connect(self._do_offpeak_open)
 
+        self._history_hydrated = False
+        self._theme_menu_built = False
         self.setup_ui()
-        self._setup_tray_icon()
-        self._sync_tray_behavior()
-        self.load_tasks_from_history()
         self._refresh_schedule_indicator()
 
-        # Defer all non-visual startup work until immediately after the first frame paints
+        # Defer history hydration, tray shell registration, theme menu scan, and background services
+        # until immediately after the first frame paints on screen.
         QTimer.singleShot(0, self._deferred_boot_init)
 
     @property
@@ -2967,9 +3006,21 @@ class MainWindow(QMainWindow):
         return self._turnstile_solver
 
     def _deferred_boot_init(self):
-        """Run non-visual startup work after MainWindow is already visible on screen."""
+        """Hydrate history, tray, IPC, and background services immediately after Frame 0 paints."""
         if self._closing:
             return
+        if not getattr(self, "_history_hydrated", False):
+            self._history_hydrated = True
+            self.load_tasks_from_history()
+        if self._tray_icon is None:
+            self._setup_tray_icon()
+        self._sync_tray_behavior()
+        if getattr(self, "_ipc_server", None) is None:
+            self._start_ipc_server()
+        if not getattr(self, "_theme_menu_built", False):
+            self._theme_menu_built = True
+            self.theme_actions = {}
+        self.theme_menu.aboutToShow.connect(self._ensure_theme_menu_built)
         try:
             from chromium_updater import apply_pending_chromium_update
             apply_pending_chromium_update()
@@ -3752,6 +3803,11 @@ class MainWindow(QMainWindow):
                 self.retry_selected()
                 return True
         return super().eventFilter(source, event)
+
+    def _ensure_theme_menu_built(self):
+        if not getattr(self, "_theme_menu_built", False):
+            self._theme_menu_built = True
+            self._rebuild_theme_menu()
 
     def _rebuild_theme_menu(self):
         self.theme_menu.clear()
@@ -5746,8 +5802,14 @@ class MainWindow(QMainWindow):
             self.ingest_sources(sources, from_external=True)
 
     def _restore_and_activate_window(self):
-        if self.isHidden():
+        if self._tray_icon is not None and self._tray_icon.isVisible():
+            self._tray_icon.hide()
+        was_hidden = self.isHidden()
+        if was_hidden:
             self.show()
+            animator = getattr(self, "_window_animator", None)
+            if animator is not None:
+                animator.animate_open(duration_ms=85)
         if self.isMinimized():
             self.showNormal()
         self.raise_()
@@ -7418,12 +7480,19 @@ if __name__ == "__main__":
         except OSError:
             pass
 
-    window._start_ipc_server()
-    if _background_launch and initial_settings.get("close_to_tray", False) and window._tray_icon is not None:
-        window._tray_icon.show()
+    if _background_launch and initial_settings.get("close_to_tray", False):
+        window._setup_tray_icon()
+        window._sync_tray_behavior()
+        window._start_ipc_server()
+        if window._tray_icon is not None:
+            window._tray_icon.show()
+        else:
+            window.show()
+            app.processEvents()
     else:
         window.show()
+        app.processEvents()
     if _cli_sources:
-        QTimer.singleShot(120, lambda: window.ingest_sources(_cli_sources, from_external=True))
+        QTimer.singleShot(80, lambda: window.ingest_sources(_cli_sources, from_external=True))
     
     sys.exit(app.exec())
