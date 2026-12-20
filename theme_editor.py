@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from theme_manager import (
@@ -35,8 +36,8 @@ from theme_manager import (
 )
 
 try:
-    from PyQt6.QtCore import Qt, QTimer, QUrl
-    from PyQt6.QtGui import QColor, QDesktopServices
+    from PyQt6.QtCore import Qt, QTimer, QUrl, QRectF
+    from PyQt6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPen
     from PyQt6.QtWidgets import (
         QAbstractItemView,
         QCheckBox,
@@ -584,13 +585,54 @@ def delete_custom_theme(
 # ---------------------------------------------------------------------------
 
 if _HAS_PYQT6:
+    class _ColorPreviewChip(QLabel):
+        """Zero-QSS custom-painted palette chip (avoids Qt stylesheet cache churn)."""
+
+        def __init__(self, text: str, parent=None):
+            super().__init__(text, parent)
+            self._bg = QColor(22, 27, 34)
+            self._fg = QColor(244, 246, 250)
+            self._chip_font = QFont("Segoe UI")
+            self._chip_font.setPixelSize(10)
+            self._chip_font.setWeight(QFont.Weight.DemiBold)
+            self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.setFixedHeight(22)
+            self.setMinimumWidth(68)
+
+        def set_chip_color(self, color_str: str):
+            r, g, b, _ = parse_color_rgba(color_str, (22, 27, 34, 255))
+            new_bg = QColor(r, g, b)
+            if new_bg == self._bg:
+                return
+            self._bg = new_bg
+            self._fg = QColor(17, 22, 29) if _luminance((r, g, b)) > 0.48 else QColor(244, 246, 250)
+            self.update()
+
+        def paintEvent(self, event):
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+            p.setBrush(self._bg)
+            p.setPen(QPen(QColor(255, 255, 255, 56), 1.0))
+            p.drawRoundedRect(rect, 4.0, 4.0)
+            p.setFont(self._chip_font)
+            p.setPen(self._fg)
+            p.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.text())
+
     class _ColorSwatchButton(QPushButton):
-        """Compact color chip button showing a live preview swatch + CSS color value."""
+        """Zero-QSS custom-painted color chip button showing a live preview swatch + CSS value."""
 
         def __init__(self, color_str: str = "#161b22", allow_alpha: bool = False, parent=None):
             super().__init__(parent)
             self._color_str = color_str
             self._allow_alpha = allow_alpha
+            self._bg_qcolor = QColor(22, 27, 34)
+            self._fg_qcolor = QColor(244, 246, 250)
+            self._label_text = ""
+            self._hovered = False
+            self._swatch_font = QFont("Consolas")
+            self._swatch_font.setPixelSize(11)
+            self._swatch_font.setWeight(QFont.Weight.DemiBold)
             self.setCursor(Qt.CursorShape.PointingHandCursor)
             self.setMinimumHeight(28)
             self.setMinimumWidth(148)
@@ -600,17 +642,40 @@ if _HAS_PYQT6:
             return self._color_str
 
         def set_color(self, color_str: str):
-            self._color_str = str(color_str)
+            new_val = str(color_str)
+            if new_val == self._color_str and self._label_text:
+                return
+            self._color_str = new_val
             r, g, b, a = parse_color_rgba(self._color_str, (22, 27, 34, 255))
-            fg = "#11161d" if _luminance((r, g, b)) > 0.48 else "#f4f6fa"
-            label = f"#{r:02x}{g:02x}{b:02x}" if a >= 255 else f"#{r:02x}{g:02x}{b:02x} ({int(round(a * 100 / 255))}%)"
-            self.setText(label)
-            self.setStyleSheet(
-                f"QPushButton {{ background-color: rgb({r},{g},{b}); color: {fg}; "
-                f"border: 1px solid rgba(255,255,255,0.28); border-radius: 5px; "
-                f"font-family: Consolas, monospace; font-size: 11px; font-weight: 600; padding: 3px 8px; }}"
-                f"QPushButton:hover {{ border: 1px solid #ffffff; }}"
+            self._bg_qcolor = QColor(r, g, b)
+            self._fg_qcolor = QColor(17, 22, 29) if _luminance((r, g, b)) > 0.48 else QColor(244, 246, 250)
+            self._label_text = (
+                f"#{r:02x}{g:02x}{b:02x}" if a >= 255
+                else f"#{r:02x}{g:02x}{b:02x} ({int(round(a * 100 / 255))}%)"
             )
+            self.update()
+
+        def enterEvent(self, event):
+            self._hovered = True
+            self.update()
+            super().enterEvent(event)
+
+        def leaveEvent(self, event):
+            self._hovered = False
+            self.update()
+            super().leaveEvent(event)
+
+        def paintEvent(self, event):
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+            p.setBrush(self._bg_qcolor)
+            border = QColor(255, 255, 255, 255) if self._hovered else QColor(255, 255, 255, 72)
+            p.setPen(QPen(border, 1.0))
+            p.drawRoundedRect(rect, 5.0, 5.0)
+            p.setFont(self._swatch_font)
+            p.setPen(self._fg_qcolor)
+            p.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._label_text)
 
         def pick_color(
             self,
@@ -627,6 +692,7 @@ if _HAS_PYQT6:
             if self._allow_alpha:
                 dlg.setOption(QColorDialog.ColorDialogOption.ShowAlphaChannel, True)
 
+            _on_live_ref = None
             if on_live_change is not None:
                 def _on_live(qcol: QColor):
                     if not qcol.isValid():
@@ -638,25 +704,36 @@ if _HAS_PYQT6:
                     if live_str != self._color_str:
                         self.set_color(live_str)
                         on_live_change(live_str, True)
-                dlg.currentColorChanged.connect(_on_live)
+                _on_live_ref = _on_live
+                dlg.currentColorChanged.connect(_on_live_ref)
 
-            if dlg.exec() == QColorDialog.DialogCode.Accepted:
-                chosen = dlg.selectedColor()
-                if chosen.isValid():
-                    new_str = rgba_to_css(
-                        chosen.red(), chosen.green(), chosen.blue(),
-                        chosen.alpha() if self._allow_alpha else 255,
-                    )
-                    self.set_color(new_str)
-                    if on_live_change is not None:
-                        on_live_change(new_str, False)
-                    return new_str
+            try:
+                if dlg.exec() == QColorDialog.DialogCode.Accepted:
+                    chosen = dlg.selectedColor()
+                    if chosen.isValid():
+                        new_str = rgba_to_css(
+                            chosen.red(), chosen.green(), chosen.blue(),
+                            chosen.alpha() if self._allow_alpha else 255,
+                        )
+                        self.set_color(new_str)
+                        if on_live_change is not None:
+                            on_live_change(new_str, False)
+                        return new_str
 
-            # Cancelled: revert swatch and live preview cleanly
-            self.set_color(orig_str)
-            if on_live_change is not None:
-                on_live_change(orig_str, False)
-            return None
+                # Cancelled: revert swatch and live preview cleanly
+                self.set_color(orig_str)
+                if on_live_change is not None:
+                    on_live_change(orig_str, False)
+                return None
+            finally:
+                if _on_live_ref is not None:
+                    try:
+                        dlg.currentColorChanged.disconnect(_on_live_ref)
+                    except Exception:
+                        pass
+                dlg.hide()
+                dlg.setParent(None)
+                dlg.deleteLater()
 
 
     class ThemeStudioDialog(ThemedModalDialog):
@@ -695,6 +772,8 @@ if _HAS_PYQT6:
             self._pending_bg_only = True
             self._pending_live_drag = False
             self._is_light_mode = False
+            self._advanced_dirty = False
+            self._last_preview_ms = 25.0
             self._mood_buttons: List[QPushButton] = []
 
             self._preview_timer = QTimer(self)
@@ -740,10 +819,7 @@ if _HAS_PYQT6:
                 ("text", "Text"),
                 ("scrim", "Tint"),
             ]:
-                chip = QLabel(label)
-                chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                chip.setFixedHeight(22)
-                chip.setMinimumWidth(68)
+                chip = _ColorPreviewChip(label)
                 strip_row.addWidget(chip)
                 self._preview_chips[key] = chip
             strip_row.addStretch()
@@ -797,7 +873,13 @@ if _HAS_PYQT6:
             self._load_base_theme(name, preview=True)
 
         def _on_tab_changed(self, index: int):
-            if index == 2:
+            if index == 1 and self._advanced_dirty:
+                c = self._working_spec.get("colors", {})
+                for key, swatch in self._advanced_swatches.items():
+                    if key in c:
+                        swatch.set_color(c[key])
+                self._advanced_dirty = False
+            elif index == 2:
                 self._refresh_manage_list()
 
         def _build_basic_tab(self) -> QWidget:
@@ -1067,14 +1149,7 @@ if _HAS_PYQT6:
                 "scrim": bg.get("scrim_color", c.get("window_bg", "#0d1117")),
             }
             for key, chip in self._preview_chips.items():
-                col = mapping[key]
-                r, g, b, _ = parse_color_rgba(col, (22, 27, 34, 255))
-                fg = "#11161d" if _luminance((r, g, b)) > 0.48 else "#f4f6fa"
-                chip.setStyleSheet(
-                    f"QLabel {{ background-color: rgb({r},{g},{b}); color: {fg}; "
-                    f"border: 1px solid rgba(255,255,255,0.22); border-radius: 4px; "
-                    f"font-size: 10px; font-weight: 600; padding: 1px 6px; }}"
-                )
+                chip.set_chip_color(mapping[key])
 
         def _sync_controls_from_spec(self):
             c = self._working_spec.get("colors", {})
@@ -1172,9 +1247,13 @@ if _HAS_PYQT6:
                 self.dark_tone_btn.setChecked(not self._is_light_mode)
                 self.light_tone_btn.setChecked(self._is_light_mode)
                 self._refresh_mood_buttons()
-                for key, swatch in self._advanced_swatches.items():
-                    if key in derived:
-                        swatch.set_color(derived[key])
+                if live_drag and self.tabs.currentIndex() != 1:
+                    self._advanced_dirty = True
+                else:
+                    for key, swatch in self._advanced_swatches.items():
+                        if key in derived:
+                            swatch.set_color(derived[key])
+                    self._advanced_dirty = False
                 self._update_preview_strip()
             finally:
                 self._syncing = False
@@ -1583,8 +1662,13 @@ if _HAS_PYQT6:
             if not background_only:
                 self._pending_bg_only = False
             self._pending_live_drag = live_drag
-            # Frame-paced coalescing: if timer isn't running, schedule next frame without resetting mid-drag
-            interval_ms = 16 if self._pending_bg_only else (60 if live_drag else 20)
+            # Adaptive frame-paced coalescing: pace behind actual paint cost so Qt's event queue never backs up
+            if self._pending_bg_only:
+                interval_ms = 16
+            elif live_drag:
+                interval_ms = max(85, min(220, int(self._last_preview_ms * 2.2)))
+            else:
+                interval_ms = 20
             if not self._preview_timer.isActive():
                 self._preview_timer.start(interval_ms)
 
@@ -1597,12 +1681,15 @@ if _HAS_PYQT6:
             spec = copy.deepcopy(self._working_spec)
             spec["is_builtin"] = False
             spec["qss"] = build_qss_from_tokens(spec)
+            t0 = time.perf_counter()
             try:
                 self._apply_live_fn(spec, background_only=bg_only, live_drag=live_drag)
             except TypeError:
                 self._apply_live_fn(spec)
             if not bg_only:
                 self.apply_dialog_theme(spec)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self._last_preview_ms = (self._last_preview_ms * 0.5) + (elapsed_ms * 0.5)
 
         def _on_save_clicked(self):
             name = self.name_input.text().strip()

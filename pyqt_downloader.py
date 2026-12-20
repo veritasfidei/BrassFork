@@ -1,5 +1,6 @@
 import sys
 import os
+import gc
 import time
 import threading
 import re
@@ -113,7 +114,7 @@ from PyQt6.QtWidgets import (
     QDockWidget, QTabWidget, QBoxLayout, QSystemTrayIcon, QScrollArea
 )
 from PyQt6.QtGui import (
-    QAction, QDesktopServices, QIcon, QImage, QPixmap, QColor, QBrush, 
+    QAction, QDesktopServices, QIcon, QImage, QPixmap, QPixmapCache, QColor, QBrush, 
     QKeySequence, QPalette, QPainter, QLinearGradient, QPen, QFont,
     QPainterPath
 )
@@ -133,6 +134,7 @@ from theme_manager import (
     has_custom_background_paint,
 )
 from theme_editor import ThemeStudioDialog, ThemeStudioIntroDialog
+from telemetry_runner import TelemetryRunnerEngine, paint_telemetry_runner
 
 def _qcolor(value, fallback="#ffffff", alpha_override=None):
     r, g, b, a = parse_color_rgba(value, parse_color_rgba(fallback))
@@ -141,15 +143,120 @@ def _qcolor(value, fallback="#ffffff", alpha_override=None):
     return QColor(r, g, b, a)
 
 class LiveSpeedGraph(QWidget):
+    _ARROW_KEYS = {
+        Qt.Key.Key_Up: "up",
+        Qt.Key.Key_Down: "down",
+        Qt.Key.Key_Left: "left",
+        Qt.Key.Key_Right: "right",
+    }
+
     def __init__(self, max_points=30, parent=None):
         super().__init__(parent)
         self.history = deque([0.0] * max_points, maxlen=max_points)
         self.setMinimumHeight(34)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+        # ClickFocus so Tab navigation and app hotkeys are never intercepted unless clicked
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self._downloads_active = False
+        self._runner = TelemetryRunnerEngine()
+        self._runner_timer = QTimer(self)
+        self._runner_timer.setInterval(16)
+        self._runner_timer.timeout.connect(self._on_runner_tick)
+        self._last_tick_time = 0.0
 
     def add_sample(self, speed_mb):
-        self.history.append(float(speed_mb))
+        val = float(speed_mb)
+        self.history.append(val)
+        if val > 0.0:
+            self.set_downloads_active(True)
         self.update()
+
+    def set_downloads_active(self, active: bool):
+        active = bool(active)
+        self._downloads_active = active
+        if active and self._runner.is_active:
+            self._runner_timer.stop()
+            self._runner.disarm()
+            if self.hasFocus():
+                self.clearFocus()
+            self.update()
+
+    def _can_play_runner(self) -> bool:
+        return not self._downloads_active
+
+    def _on_runner_tick(self):
+        if not self._can_play_runner() or not self._runner.needs_tick:
+            self._runner_timer.stop()
+            return
+        now = time.perf_counter()
+        dt = now - self._last_tick_time if self._last_tick_time > 0.0 else 0.016
+        self._last_tick_time = now
+        self._runner.step(dt)
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._can_play_runner():
+            # Stay completely invisible on click; runner only reveals on an arrow key press
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            if self._runner.state == "game_over":
+                self._runner.handle_arrow_press("up")
+                if self._runner.needs_tick and not self._runner_timer.isActive():
+                    self._last_tick_time = time.perf_counter()
+                    self._runner_timer.start()
+                self.update()
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event):
+        # Never intercept modified shortcuts (Ctrl+Shift+L, Ctrl+V, Alt+..., etc.)
+        if event.modifiers() != Qt.KeyboardModifier.NoModifier or not self._can_play_runner():
+            super().keyPressEvent(event)
+            return
+
+        key = event.key()
+        if key == Qt.Key.Key_Escape and self._runner.is_active:
+            self._runner_timer.stop()
+            self._runner.disarm()
+            self.clearFocus()
+            self.update()
+            event.accept()
+            return
+
+        if key == Qt.Key.Key_M and self._runner.is_active and not event.isAutoRepeat():
+            self._runner.toggle_mute()
+            self.update()
+            event.accept()
+            return
+
+        direction = self._ARROW_KEYS.get(key)
+        if direction is not None:
+            if not event.isAutoRepeat() or direction == "down":
+                self._runner.handle_arrow_press(direction)
+                if self._runner.needs_tick and not self._runner_timer.isActive():
+                    self._last_tick_time = time.perf_counter()
+                    self._runner_timer.start()
+                self.update()
+            event.accept()
+            return
+
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if event.isAutoRepeat():
+            super().keyReleaseEvent(event)
+            return
+        direction = self._ARROW_KEYS.get(event.key())
+        if direction is not None and self._runner.is_active:
+            self._runner.handle_arrow_release(direction)
+            event.accept()
+            return
+        super().keyReleaseEvent(event)
+
+    def focusOutEvent(self, event):
+        if self._runner.is_active:
+            self._runner_timer.stop()
+            self._runner.disarm()
+            self.update()
+        super().focusOutEvent(event)
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -172,6 +279,11 @@ class LiveSpeedGraph(QWidget):
         painter.setPen(QPen(border_col, 1))
         painter.setBrush(QBrush(bg_col))
         painter.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 2, 2)
+
+        # Render Knight-with-a-Fork pixel Easter egg when armed/playing on an idle flatline
+        if self._runner.is_active and self._can_play_runner():
+            paint_telemetry_runner(painter, rect, self._runner, is_dark)
+            return
 
         data = list(self.history)
         n = len(data)
@@ -563,7 +675,7 @@ from providers import (
 from extraction import list_archive, is_extracted, run_with_progress, ExtractionCancelled
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
-CURRENT_VERSION = "v1.0.2.3"
+CURRENT_VERSION = "v1.0.2.3_01"
 UPSTREAM_SILVERSPOON_VERSION = "v1.6.0"
 GITHUB_REPO = "veritasfidei/BrassFork"
 
@@ -603,6 +715,7 @@ def load_settings():
         "separate_completed_downloads": True,
         "auto_start_on_boot": False,
         "auto_verify_archives": False,
+        "auto_check_updates": True,
         "floating_panel_geometries": {},
         "queue_sort_mode": "auto:smart_default"
     }
@@ -635,9 +748,36 @@ _APP_BASE_FONT_SET = False
 _FAST_QSS_CACHE = {}
 _PREWARMED_BG_IMAGES = {}
 _PREWARMED_SCALED_BG = {}
+_LIVE_QSS_APPLY_COUNT = 0
+_LIVE_DRAG_ACTIVE = False
 
 
-def _optimize_qss_for_runtime(raw_qss: str) -> str:
+def purge_qt_style_caches(app, reset_stylesheet: bool = False):
+    """Purge Qt6's global QPixmapCache and (optionally) reset QStyleSheetStyle's
+    internal C++ rule/render caches after heavy live-editing sessions."""
+    global _LIVE_QSS_APPLY_COUNT, _LAST_APPLIED_QSS
+    try:
+        QPixmapCache.clear()
+    except Exception:
+        pass
+    if reset_stylesheet and app is not None:
+        active_qss = _LAST_APPLIED_QSS
+        frozen = [w for w in app.topLevelWidgets() if w.isVisible() and w.updatesEnabled()]
+        for w in frozen:
+            w.setUpdatesEnabled(False)
+        try:
+            app.setStyleSheet("")
+            if active_qss:
+                app.setStyleSheet(active_qss)
+        finally:
+            for w in frozen:
+                w.setUpdatesEnabled(True)
+                w.update()
+        _LIVE_QSS_APPLY_COUNT = 0
+        gc.collect()
+
+
+def _optimize_qss_for_runtime(raw_qss: str, cache_result: bool = True) -> str:
     """Minify QSS and strip global QWidget font-family/font-size rules (set once on QApplication)
     so Qt6 skips expensive global QEvent.FontChange + layout sizeHint recalculations on theme switch."""
     cached = _FAST_QSS_CACHE.get(raw_qss)
@@ -654,9 +794,10 @@ def _optimize_qss_for_runtime(raw_qss: str) -> str:
     s = re.sub(r"(?<![A-Za-z0-9_#:.])QWidget\s*\{([^}]*)\}", _strip_qwidget_font, s)
     # Collapse excess whitespace/blank lines for faster Qt CSS lexing
     s = "\n".join(line.strip() for line in s.splitlines() if line.strip())
-    if len(_FAST_QSS_CACHE) >= 32:
-        _FAST_QSS_CACHE.clear()
-    _FAST_QSS_CACHE[raw_qss] = s
+    if cache_result:
+        if len(_FAST_QSS_CACHE) >= 32:
+            _FAST_QSS_CACHE.clear()
+        _FAST_QSS_CACHE[raw_qss] = s
     return s
 
 
@@ -790,13 +931,16 @@ def apply_theme(app, theme_name, force: bool = False):
 def apply_live_theme_spec(app, spec, background_only: bool = False, live_drag: bool = False):
     """Apply an in-memory compiled theme spec immediately for live Theme Studio preview.
     Fast-paths background-only (tint/scrim/opacity) edits in <2ms without reparsing QSS,
-    and avoids freezing active QColorDialog pickers so color dragging stays buttery smooth."""
+    avoids polluting caches during live drags, and periodically purges Qt's internal
+    pixmap & stylesheet caches so repeated color edits never accumulate lag."""
     global _LAST_APPLIED_THEME_NAME, _LAST_APPLIED_BASE_TONE, _LAST_APPLIED_QSS
+    global _LIVE_QSS_APPLY_COUNT, _LIVE_DRAG_ACTIVE
     if app is None or not spec:
         return spec
 
+    _LIVE_DRAG_ACTIVE = bool(live_drag)
     set_active_theme(spec)
-    fast_qss = _optimize_qss_for_runtime(spec.get("qss", ""))
+    fast_qss = _optimize_qss_for_runtime(spec.get("qss", ""), cache_result=not live_drag)
 
     # Ultra-fast path: background/scrim/opacity changes when QSS didn't change
     if background_only and fast_qss == _LAST_APPLIED_QSS:
@@ -824,6 +968,18 @@ def apply_live_theme_spec(app, spec, background_only: bool = False, live_drag: b
             _LAST_APPLIED_BASE_TONE = base_tone
 
         if fast_qss != _LAST_APPLIED_QSS:
+            _LIVE_QSS_APPLY_COUNT += 1
+            # Self-clearing budget: flush Qt's global QPixmapCache periodically so
+            # rapid live color edits never bloat or fragment Qt's style/pixmap caches
+            if _LIVE_QSS_APPLY_COUNT % 15 == 0:
+                try:
+                    QPixmapCache.clear()
+                except Exception:
+                    pass
+            # On color release (non-drag), reset accumulated C++ QStyleSheetStyle caches if high
+            if not live_drag and _LIVE_QSS_APPLY_COUNT >= 30:
+                app.setStyleSheet("")
+                _LIVE_QSS_APPLY_COUNT = 0
             app.setStyleSheet(fast_qss)
             _LAST_APPLIED_QSS = fast_qss
 
@@ -1161,6 +1317,14 @@ class SettingsDialog(ThemedModalDialog):
             "Automatically verify archive integrity (size, RAR/ZIP/7z headers, and CRC) once a folder "
             "finishes downloading, without extracting. Corrupt files are flagged so you can re-download only those parts.")
         layout.addRow("Auto-verify archive integrity after download:", self.auto_verify_checkbox)
+
+        # Auto-Check for Updates on Launch (ON by default)
+        self.auto_check_updates_checkbox = QCheckBox()
+        self.auto_check_updates_checkbox.setChecked(self.current_settings.get("auto_check_updates", True))
+        self.auto_check_updates_checkbox.setToolTip(
+            "Silently check GitHub Releases for a newer version each time BrassFork starts. "
+            "You will only be notified if an update is available.")
+        layout.addRow("Check for updates on startup:", self.auto_check_updates_checkbox)
         
         # Buttons
         button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
@@ -1199,6 +1363,7 @@ class SettingsDialog(ThemedModalDialog):
             self.close_to_tray_checkbox.setChecked(False)
             self.auto_start_boot_checkbox.setChecked(False)
             self.auto_verify_checkbox.setChecked(False)
+            self.auto_check_updates_checkbox.setChecked(True)
             
             # Reset background invisible settings as well
             self.current_settings["column_widths"] = {}
@@ -1228,6 +1393,7 @@ class SettingsDialog(ThemedModalDialog):
             "separate_completed_downloads": self.current_settings.get("separate_completed_downloads", True),
             "auto_start_on_boot": self.auto_start_boot_checkbox.isChecked(),
             "auto_verify_archives": self.auto_verify_checkbox.isChecked(),
+            "auto_check_updates": self.auto_check_updates_checkbox.isChecked(),
             "floating_panel_geometries": self.current_settings.get("floating_panel_geometries", {}),
             "queue_sort_mode": self.current_settings.get("queue_sort_mode", "auto:smart_default"),
             "queue_toolbar_v1022_restored": self.current_settings.get("queue_toolbar_v1022_restored", True)
@@ -2001,10 +2167,17 @@ class MainWindow(QMainWindow):
 
         self._chromium_updater = None
         if sys.platform == "win32" and hasattr(sys, 'frozen'):
-            self.update_checker = UpdateCheckerThread(CURRENT_VERSION, GITHUB_REPO, get_settings_path())
-            self.update_checker.update_available.connect(self.prompt_update)
-            self.update_checker.check_finished.connect(self.update_last_check_time)
-            self.update_checker.start()
+            if self.settings.get("auto_check_updates", True):
+                self.update_checker = UpdateCheckerThread(
+                    CURRENT_VERSION,
+                    GITHUB_REPO,
+                    get_settings_path(),
+                    force=False,
+                    respect_cooldown=False,
+                )
+                self.update_checker.update_available.connect(self.prompt_update)
+                self.update_checker.check_finished.connect(self.update_last_check_time)
+                self.update_checker.start()
             if self._has_installed_chromium():
                 self._start_chromium_update_check(force=False)
 
@@ -2822,6 +2995,7 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(user_dir))
 
     def open_theme_studio(self):
+        global _LIVE_DRAG_ACTIVE
         dlg = ThemeStudioDialog(
             main_window=self,
             apply_live_fn=lambda spec, background_only=False, live_drag=False: apply_live_theme_spec(QApplication.instance(), spec, background_only=background_only, live_drag=live_drag),
@@ -2829,7 +3003,15 @@ class MainWindow(QMainWindow):
             on_themes_changed_fn=self._on_theme_studio_changed,
             parent=self,
         )
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            _LIVE_DRAG_ACTIVE = False
+            self._bg_live_scratch = None
+            dlg.hide()
+            dlg.setParent(None)
+            dlg.deleteLater()
+            purge_qt_style_caches(QApplication.instance(), reset_stylesheet=(_LIVE_QSS_APPLY_COUNT > 0))
 
     def _on_theme_studio_saved(self, saved_name: str):
         invalidate_theme_cache()
@@ -2935,8 +3117,16 @@ class MainWindow(QMainWindow):
         if cached is not None:
             return cached
 
-        # Composite base fill + optional scaled wallpaper + readability scrim ONCE into a cached QPixmap
-        composed = QPixmap(rect.size())
+        # During live color dragging, reuse a single scratch QPixmap instead of allocating
+        # and caching dozens of multi-megabyte GDI pixmaps in _bg_composited_cache
+        if _LIVE_DRAG_ACTIVE:
+            scratch = getattr(self, "_bg_live_scratch", None)
+            if scratch is None or scratch.size() != rect.size():
+                scratch = QPixmap(rect.size())
+                self._bg_live_scratch = scratch
+            composed = scratch
+        else:
+            composed = QPixmap(rect.size())
         composed.fill(_qcolor(win_bg, "#101421"))
         cp = QPainter(composed)
         cp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
@@ -2962,9 +3152,10 @@ class MainWindow(QMainWindow):
             cp.fillRect(rect, QBrush(scrim_grad))
         cp.end()
 
-        if len(self._bg_composited_cache) >= 8:
-            self._bg_composited_cache.pop(next(iter(self._bg_composited_cache)))
-        self._bg_composited_cache[cache_key] = composed
+        if not _LIVE_DRAG_ACTIVE:
+            if len(self._bg_composited_cache) >= 8:
+                self._bg_composited_cache.pop(next(iter(self._bg_composited_cache)))
+            self._bg_composited_cache[cache_key] = composed
         self._last_painted_bg = composed
         return composed
 
@@ -5056,6 +5247,7 @@ class MainWindow(QMainWindow):
                 self._tray_icon.setToolTip("BrassFork — Running in background")
         if hasattr(self, 'speed_graph'):
             has_active_dl = any(t.status == "Downloading" for t in self.tasks) or global_speed > 0
+            self.speed_graph.set_downloads_active(has_active_dl)
             if has_active_dl:
                 self.speed_graph.add_sample(global_speed)
             

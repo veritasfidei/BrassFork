@@ -96,12 +96,13 @@ if _HAS_PYQT6:
         error_checking = pyqtSignal(str)
         check_finished = pyqtSignal(float)
 
-        def __init__(self, current_version, repo, settings_path, force=False):
+        def __init__(self, current_version, repo, settings_path, force=False, respect_cooldown=True):
             super().__init__()
             self.current_version = current_version
             self.repo = repo
             self.settings_path = settings_path
             self.force = force
+            self.respect_cooldown = respect_cooldown
 
         def _read_last_check(self):
             try:
@@ -134,7 +135,7 @@ if _HAS_PYQT6:
 
                 now = time.time()
                 last_check = self._read_last_check()
-                if not self.force and (now - last_check < 86400):
+                if not self.force and self.respect_cooldown and (now - last_check < 86400):
                     return
 
                 headers = {

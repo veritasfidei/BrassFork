@@ -815,10 +815,13 @@ if _HAS_PYQT6:
         def apply_theme_spec(self, spec: dict):
             self._palette = compute_titlebar_palette(spec)
             self.close_btn.set_palette_data(self._palette)
-            self.title_label.setStyleSheet(
+            new_qss = (
                 f"background: transparent; border: none; font-size: 12px; font-weight: 600; "
                 f"color: {self._palette['menu_hover_text']};"
             )
+            if getattr(self, "_last_title_qss", None) != new_qss:
+                self._last_title_qss = new_qss
+                self.title_label.setStyleSheet(new_qss)
             self.update()
 
         def _on_close(self):
@@ -1116,7 +1119,19 @@ if _HAS_PYQT6:
             self._fade_anim = anim
             anim.start()
 
+        def _detach_resize_helper(self):
+            helper = getattr(self, "_resize_helper", None)
+            if helper is not None:
+                app = QApplication.instance()
+                if app is not None:
+                    try:
+                        app.removeEventFilter(helper)
+                    except Exception:
+                        pass
+                self._resize_helper = None
+
         def _finish_close_animation(self):
+            self._detach_resize_helper()
             if self._backdrop is not None:
                 self._backdrop.cleanup()
                 self._backdrop = None

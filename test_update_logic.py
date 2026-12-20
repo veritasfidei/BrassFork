@@ -16,6 +16,10 @@ class TestUpdateLogic(unittest.TestCase):
         self.assertTrue(update_logic.is_newer_version("v1.1.0", "v1.0.9.9"))
         self.assertFalse(update_logic.is_newer_version("v1.0.2.1", "v1.0.2.1"))
         self.assertFalse(update_logic.is_newer_version("v1.0.2", "v1.0.2.1"))
+        self.assertFalse(update_logic.is_newer_version("1.0.2.3_01", "v1.0.2.3_01"))
+        self.assertFalse(update_logic.is_newer_version("v1.0.2.3_01", "v1.0.2.3_01"))
+        self.assertTrue(update_logic.is_newer_version("1.0.2.3_02", "v1.0.2.3_01"))
+        self.assertTrue(update_logic.is_newer_version("v1.0.2.4", "v1.0.2.3_01"))
 
     def test_select_release_asset_prefers_setup_exe(self):
         assets = [
