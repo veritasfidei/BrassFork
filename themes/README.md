@@ -1,15 +1,15 @@
-# SilverSpoon Custom Themes
+# BrassFork Custom Themes
 
-SilverSpoon automatically loads custom themes from two locations:
+BrassFork automatically loads themes from two locations:
 
-1. `themes/` inside the SilverSpoon application folder (bundled themes)
-2. `~/.silverspoon_themes/` in your home directory (personal themes; overrides bundled themes with the same name)
+1. Built-in themes shipped with BrassFork (`Dark`, `Light`, `Sanctuary Nocturne`, `Vespers Twilight`)
+2. `~/.silverspoon_themes/` in your home directory (your personal custom themes — open directly via **View → Theme → Open Themes Folder...**)
 
-You can switch themes from **View → Theme** or **File → Settings**, and use **View → Theme → Reload Themes** to preview edits live without restarting.
+You can switch themes from **View → Theme**, build or edit themes live in **View → Theme → Theme Studio...** (Basic 3-color generator, Quick Moods, Advanced per-token swatches, and Manage Themes), or use **View → Theme → Reload Themes** to pick up manual file edits without restarting.
 
-## Creating a Theme
+## Creating a Theme Manually
 
-Create either `themes/my_theme.json` or a folder `themes/my_theme/theme.json` (recommended if you include a background image). Every field is optional and inherits from `"base"` (`"Dark"` or `"Light"`):
+Create either a JSON file (`~/.silverspoon_themes/my_theme.json`) or a folder (`~/.silverspoon_themes/my_theme/theme.json`, recommended if you include a background image). Every field is optional and inherits from `"base"` (`"Dark"` or `"Light"`):
 
 ```json
 {
@@ -42,5 +42,5 @@ Create either `themes/my_theme.json` or a folder `themes/my_theme/theme.json` (r
 ### Keeping Background Images Readable
 
 - Keep `surface`, `input_bg`, and `tree_bg` around `0.78`–`0.88` alpha so the frosted panels let the wallpaper show through while keeping text contrast high.
-- Adjust `background.opacity` and `background.scrim_opacity` to tune how vivid or subtle the backdrop appears.
+- Adjust `background.opacity` and `background.scrim_opacity` to tune how vivid or subtle the backdrop appears. `scrim_color` and `scrim_opacity` also blend over solid-color backgrounds when no wallpaper image is set.
 - `background.fit` supports `"cover"` (default, center-cropped with no stretching), `"contain"`, or `"stretch"`.

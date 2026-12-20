@@ -370,7 +370,7 @@ if _HAS_PYQT6:
             self.max_btn.set_palette_data(self._palette)
             self.close_btn.set_palette_data(self._palette)
 
-            self.menu_bar.setStyleSheet(
+            new_menu_qss = (
                 f"""
                 QMenuBar#integratedMenuBar {{
                     background: transparent;
@@ -393,6 +393,9 @@ if _HAS_PYQT6:
                 }}
                 """
             )
+            if getattr(self, "_last_menu_qss", None) != new_menu_qss:
+                self.menu_bar.setStyleSheet(new_menu_qss)
+                self._last_menu_qss = new_menu_qss
             self.update()
 
         def sync_maximized_state(self, is_maximized: bool):

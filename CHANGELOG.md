@@ -2,6 +2,15 @@
 
 All notable changes to **BrassFork** (and its upstream **SilverSpoon** foundation by **billysams21**) are documented in this file.
 
+## [BrassFork v1.0.2.3] - 2026-12-19
+
+### Added
+* **Theme Studio (`theme_editor.py`, View → Theme → Theme Studio...)**: Interactive on-the-fly theme editor featuring a simplified **Basic** tab (Dark/Light tone toggle, single Primary Accent auto-harmony, Dark/Light adaptive Quick Moods, selectable Button Styles — Flat, Soft Gradient, Jewel Gradient, Glass Outline — with smart auto-population, background tint/scrim and glass sliders, and 3 bundled neutral wallpapers in `themes/wallpapers/`), real-time live color-picker preview across **Basic** and **Advanced** controls, a one-time **Introducing Theme Studio** boot modal, and a **Manage Themes** tab (built-in themes pinned at top, `Ctrl`/`Shift` multi-select to duplicate, rename, or delete custom themes).
+
+### Performance & Fixes
+* **Instant Theme Switching**: Eliminated remaining theme-switch UI hangs by stripping global `QWidget` font-layout invalidation from runtime QSS, skipping redundant `QPalette` cascades on same-tone switches, pre-scaling wallpapers off the UI thread, and replacing blocking DWM window screenshots with a zero-capture cross-fade veil.
+* **Open Themes Folder Fix**: Pointed **View → Theme → Open Themes Folder...** directly to the user's personal `~/.silverspoon_themes/` directory.
+
 ## [BrassFork v1.0.2.2_01] (Security Hotfix) - 2026-12-19
 
 ### Security Hotfix

@@ -398,11 +398,241 @@ def list_theme_names(extra_dirs: Optional[List[str]] = None) -> List[str]:
     return list(BUILTIN_THEMES) + custom
 
 
+def has_custom_background_paint(theme_spec: Dict[str, Any]) -> bool:
+    """Return True if the main window should paint a custom composited background
+    (either a wallpaper image or a visible tinted scrim over window_bg)."""
+    if not isinstance(theme_spec, dict):
+        return False
+    bg = theme_spec.get("background") or {}
+    if bg.get("resolved_image"):
+        return True
+    try:
+        scrim_op = float(bg.get("scrim_opacity", 0.0))
+    except (TypeError, ValueError):
+        scrim_op = 0.0
+    if scrim_op <= 0.005:
+        return False
+    scrim_color = bg.get("scrim_color")
+    if not scrim_color:
+        return False
+    win_bg = (theme_spec.get("colors") or {}).get("window_bg", "")
+    sc_rgba = parse_color_rgba(str(scrim_color), (0, 0, 0, 255))
+    wb_rgba = parse_color_rgba(str(win_bg), (0, 0, 0, 255))
+    return sc_rgba[:3] != wb_rgba[:3]
+
+
+def _scan_dir_themes(directory: str) -> Dict[str, str]:
+    """Return {theme_name: json_path} discovered inside a single directory."""
+    result: Dict[str, str] = {}
+    for json_path in _discover_json_files(directory):
+        try:
+            with open(json_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict):
+                continue
+            name = str(data.get("name") or "").strip()
+            if not name:
+                parent = os.path.basename(os.path.dirname(json_path))
+                stem = os.path.splitext(os.path.basename(json_path))[0]
+                name = parent if stem.lower() == "theme" else stem
+            if name and name not in BUILTIN_THEMES:
+                result[name] = json_path
+        except Exception:
+            continue
+    return result
+
+
+def get_protected_theme_names() -> set:
+    """Return names of built-in and app-bundled themes that cannot be deleted."""
+    protected = set(BUILTIN_THEMES)
+    protected.update(_scan_dir_themes(get_bundled_themes_dir()).keys())
+    return protected
+
+
+def get_theme_catalog(extra_dirs: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    """Return structured metadata for all available themes for the Theme Studio manager."""
+    catalog: List[Dict[str, Any]] = []
+    for name in BUILTIN_THEMES:
+        catalog.append({
+            "name": name,
+            "kind": "builtin",
+            "is_protected": True,
+            "source_dir": "",
+            "json_path": "",
+            "description": f"Built-in {name} theme.",
+            "has_wallpaper": False,
+        })
+
+    bundled_map = _scan_dir_themes(get_bundled_themes_dir())
+    user_map = _scan_dir_themes(get_user_themes_dir())
+    extra_map: Dict[str, str] = {}
+    if extra_dirs:
+        for d in extra_dirs:
+            extra_map.update(_scan_dir_themes(d))
+
+    bundled_names = sorted(bundled_map.keys(), key=str.lower)
+    user_only_names = sorted(
+        (set(user_map.keys()) | set(extra_map.keys())) - set(bundled_map.keys()),
+        key=str.lower,
+    )
+    all_custom_names = bundled_names + user_only_names
+    for name in all_custom_names:
+        is_bundled = name in bundled_map
+        # Priority mirrors get_theme_search_dirs: extra > user > bundled
+        json_path = extra_map.get(name) or user_map.get(name) or bundled_map.get(name) or ""
+        kind = "bundled" if is_bundled else "user"
+        desc = ""
+        has_wp = False
+        if json_path and os.path.isfile(json_path):
+            try:
+                with open(json_path, "r", encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                if isinstance(raw, dict):
+                    desc = str(raw.get("description") or "").strip()
+                    bg = raw.get("background") or {}
+                    img = str(bg.get("image") or "").strip()
+                    if img:
+                        resolved = img if os.path.isabs(img) else os.path.normpath(os.path.join(os.path.dirname(json_path), img))
+                        has_wp = os.path.isfile(resolved)
+            except Exception:
+                pass
+        catalog.append({
+            "name": name,
+            "kind": kind,
+            "is_protected": is_bundled,
+            "source_dir": os.path.dirname(json_path) if json_path else "",
+            "json_path": json_path,
+            "description": desc,
+            "has_wallpaper": has_wp,
+        })
+    return catalog
+
+
+VALID_BUTTON_STYLES = ("flat", "soft_gradient", "jewel_gradient", "glass_outline")
+
+
+def _shade_rgba_css(color_str: str, delta: float) -> str:
+    """Shift an RGB(A) color lighter (delta > 0) or darker (delta < 0) while preserving alpha."""
+    r, g, b, a = parse_color_rgba(color_str, (30, 40, 55, 255))
+    if delta >= 0:
+        nr = int(round(r + (255 - r) * delta))
+        ng = int(round(g + (255 - g) * delta))
+        nb = int(round(b + (255 - b) * delta))
+    else:
+        f = max(0.0, 1.0 + delta)
+        nr = int(round(r * f))
+        ng = int(round(g * f))
+        nb = int(round(b * f))
+    nr, ng, nb = max(0, min(255, nr)), max(0, min(255, ng)), max(0, min(255, nb))
+    if a >= 255:
+        return f"#{nr:02x}{ng:02x}{nb:02x}"
+    return f"rgba({nr}, {ng}, {nb}, {a / 255.0:.2f})"
+
+
+def _grad_css(color_str: str, top_delta: float, bot_delta: float) -> str:
+    top = _shade_rgba_css(color_str, top_delta)
+    bot = _shade_rgba_css(color_str, bot_delta)
+    return f"qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {top}, stop:1 {bot})"
+
+
+def _build_button_style_qss(c: Dict[str, str], button_style: str) -> str:
+    """Generate optional QSS button style rules (soft_gradient, jewel_gradient, glass_outline)
+    derived purely from the theme's color tokens."""
+    style = str(button_style or "flat").strip().lower()
+    if style not in VALID_BUTTON_STYLES or style == "flat":
+        return ""
+
+    if style == "glass_outline":
+        br, bg_, bb, _ = parse_color_rgba(c.get("btn_bg", "#1c2430"), (28, 36, 48, 255))
+        ar, ag, ab, _ = parse_color_rgba(c.get("accent", "#5eead4"), (94, 234, 212, 255))
+        return f"""
+/* Button Style: Glass Outline */
+QPushButton {{
+    background-color: rgba({br}, {bg_}, {bb}, 0.42);
+    border: 1px solid rgba({ar}, {ag}, {ab}, 0.45);
+    border-radius: 6px;
+}}
+QPushButton:hover {{
+    background-color: rgba({ar}, {ag}, {ab}, 0.18);
+    border: 1px solid {c['accent']};
+}}
+QPushButton:pressed {{
+    background-color: rgba({ar}, {ag}, {ab}, 0.28);
+}}
+QPushButton#primaryBtn {{
+    background-color: rgba({ar}, {ag}, {ab}, 0.28);
+    border: 1px solid {c['accent']};
+    color: {c['text']};
+}}
+QPushButton#primaryBtn:hover {{
+    background-color: rgba({ar}, {ag}, {ab}, 0.42);
+}}
+"""
+
+    # soft_gradient or jewel_gradient
+    if style == "jewel_gradient":
+        top_d, bot_d = 0.20, -0.24
+        htop_d, hbot_d = 0.28, -0.14
+        radius = "5px"
+    else:  # soft_gradient
+        top_d, bot_d = 0.11, -0.10
+        htop_d, hbot_d = 0.16, -0.05
+        radius = "5px"
+
+    return f"""
+/* Button Style: {style} */
+QPushButton {{
+    background-color: {_grad_css(c['btn_bg'], top_d, bot_d)};
+    border-radius: {radius};
+}}
+QPushButton:hover {{
+    background-color: {_grad_css(c['btn_hover_bg'], htop_d, hbot_d)};
+}}
+QPushButton#primaryBtn {{
+    background-color: {_grad_css(c['accent_bg'], top_d, bot_d)};
+    border: 1px solid {c['accent']};
+}}
+QPushButton#primaryBtn:hover {{
+    background-color: {_grad_css(c['accent_hover'], htop_d, hbot_d)};
+}}
+QPushButton#successBtn {{
+    background-color: {_grad_css(c['success_bg'], top_d, bot_d)};
+}}
+QPushButton#successBtn:hover {{
+    background-color: {_grad_css(c['success_hover'], htop_d, hbot_d)};
+}}
+QPushButton#warningBtn {{
+    background-color: {_grad_css(c['warning_bg'], top_d, bot_d)};
+}}
+QPushButton#warningBtn:hover {{
+    background-color: {_grad_css(c['warning_hover'], htop_d, hbot_d)};
+}}
+QPushButton#dangerBtn {{
+    background-color: {_grad_css(c['danger_bg'], top_d, bot_d)};
+}}
+QPushButton#dangerBtn:hover {{
+    background-color: {_grad_css(c['danger_hover'], htop_d, hbot_d)};
+}}
+QPushButton#purpleBtn {{
+    background-color: {_grad_css(c['purple_bg'], top_d, bot_d)};
+}}
+QPushButton#purpleBtn:hover {{
+    background-color: {_grad_css(c['purple_hover'], htop_d, hbot_d)};
+}}
+QPushButton#darkRedBtn {{
+    background-color: {_grad_css(c['dark_red_bg'], top_d, bot_d)};
+}}
+QPushButton#darkRedBtn:hover {{
+    background-color: {_grad_css(c['dark_red_hover'], htop_d, hbot_d)};
+}}
+"""
+
+
 def build_qss_from_tokens(theme_spec: Dict[str, Any]) -> str:
     """Compile a custom theme specification into a full PyQt6 QSS stylesheet."""
     c = theme_spec["colors"]
     is_dark = theme_spec.get("base", "Dark") != "Light"
-    has_bg_image = bool(theme_spec.get("background", {}).get("resolved_image"))
+    has_bg_image = has_custom_background_paint(theme_spec)
     font_family = theme_spec.get("font_family", _DEFAULT_FONT_FAMILY)
     font_size = int(theme_spec.get("font_size", 13))
 
@@ -1005,6 +1235,10 @@ QPushButton#setupCard:checked {{
 }}
 """
 
+    btn_qss = _build_button_style_qss(c, theme_spec.get("button_style", "flat"))
+    if btn_qss:
+        qss = f"{qss}\n{btn_qss}\n"
+
     extra_qss = theme_spec.get("qss_extra") or ""
     if extra_qss.strip():
         qss = f"{qss}\n/* Custom QSS overrides */\n{extra_qss}\n"
@@ -1021,6 +1255,8 @@ def _merge_theme_dict(base_name: str, raw: Dict[str, Any], theme_dir: str) -> Di
     merged["description"] = str(raw.get("description") or "")
     merged["is_builtin"] = False
     merged["source_dir"] = theme_dir
+    raw_btn_style = str(raw.get("button_style") or "").strip().lower()
+    merged["button_style"] = raw_btn_style if raw_btn_style in VALID_BUTTON_STYLES else "flat"
 
     if raw.get("font_family"):
         merged["font_family"] = str(raw["font_family"])
