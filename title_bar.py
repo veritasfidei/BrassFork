@@ -1304,7 +1304,7 @@ if _HAS_PYQT6:
             )
         return menu._brassfork_fade_ctrl
 
-if _HAS_PYQT:
+if _HAS_PYQT6:
     class WindowAnimator(QObject):
         """Pure-Qt smooth window open, close, minimize, and maximize/restore animations.
 
@@ -1351,6 +1351,8 @@ if _HAS_PYQT:
 
         def animate_minimize(self, duration_ms: int = 95):
             """Smooth fade-out before minimizing to the taskbar."""
+            if self._window.isMinimized():
+                return
             self._stop_opacity()
             anim = QPropertyAnimation(self._window, b"windowOpacity", self)
             anim.setDuration(duration_ms)
@@ -1426,3 +1428,5 @@ if _HAS_PYQT:
             self._opacity_anim = anim
             anim.start()
             return True
+else:
+    WindowAnimator = None

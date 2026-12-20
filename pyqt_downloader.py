@@ -3105,10 +3105,20 @@ class MainWindow(QMainWindow):
         self.close()
 
     def animate_minimize(self):
-        self._window_animator.animate_minimize()
+        animator = getattr(self, "_window_animator", None)
+        if animator is not None:
+            animator.animate_minimize()
+        else:
+            self.showMinimized()
 
     def animate_toggle_maximize(self):
-        self._window_animator.animate_toggle_maximize()
+        animator = getattr(self, "_window_animator", None)
+        if animator is not None:
+            animator.animate_toggle_maximize()
+        elif self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
 
     def closeEvent(self, event):
         if (
@@ -3136,7 +3146,8 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 logging.error("Close-to-tray failed, exiting normally: %s", exc)
 
-        if not self._closing and self._window_animator.intercept_close():
+        animator = getattr(self, "_window_animator", None)
+        if not self._closing and animator is not None and animator.intercept_close():
             event.ignore()
             return
         self._closing = True
@@ -3180,8 +3191,10 @@ class MainWindow(QMainWindow):
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() == QEvent.Type.WindowStateChange:
-            if not self.isMinimized() and self.windowOpacity() < 0.99:
-                self._window_animator.animate_open(duration_ms=110)
+            animator = getattr(self, "_window_animator", None)
+            was_minimized = bool(event.oldState() & Qt.WindowState.WindowMinimized)
+            if animator is not None and not self.isMinimized() and (was_minimized or self.windowOpacity() < 0.99):
+                animator.animate_open(duration_ms=110)
             if getattr(self, "custom_title_bar", None) is not None:
                 self.custom_title_bar.sync_maximized_state(self.isMaximized())
             self.update()
@@ -4461,7 +4474,9 @@ class MainWindow(QMainWindow):
         super().showEvent(event)
         if not getattr(self, "_first_show_animated", False):
             self._first_show_animated = True
-            self._window_animator.animate_open()
+            animator = getattr(self, "_window_animator", None)
+            if animator is not None:
+                animator.animate_open()
         if not getattr(self, "_boot_sequence_scheduled", False):
             self._boot_sequence_scheduled = True
             QTimer.singleShot(120, self._run_first_boot_sequence)
