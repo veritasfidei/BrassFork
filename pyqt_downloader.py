@@ -157,7 +157,7 @@ from PyQt6.QtWidgets import (
     QMessageBox, QInputDialog, QMenu, QStyledItemDelegate,
     QComboBox, QFrame, QGridLayout, QProgressBar, QSizePolicy,
     QDateEdit, QRadioButton, QButtonGroup, QGroupBox,
-    QDockWidget, QTabWidget, QBoxLayout, QSystemTrayIcon, QScrollArea
+    QDockWidget, QTabWidget, QBoxLayout, QSystemTrayIcon, QScrollArea, QSplitter
 )
 from PyQt6.QtGui import (
     QAction, QActionGroup, QDesktopServices, QIcon, QImage, QPixmap, QPixmapCache, QColor, QBrush, 
@@ -716,6 +716,7 @@ from libtorrent_installer import (
     is_libtorrent_installed,
     uninstall_libtorrent,
 )
+from torrent_inspector import TorrentInspectorPanel
 from download_backends import (
     ACTIVE_TRANSFER_STATUSES,
     BackendRegistry,
@@ -757,7 +758,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.3"
-INTERNAL_BUILD_NUMBER = 48
+INTERNAL_BUILD_NUMBER = 50
 
 
 def format_build_label(version: str = CURRENT_VERSION, build_number: int = INTERNAL_BUILD_NUMBER) -> str:
@@ -3711,10 +3712,13 @@ class MainWindow(QMainWindow):
     def _pause_all_from_tray(self):
         changed = False
         for task in self.tasks:
-            if task.status in ("Downloading", "Starting...", "Queued", "Pending"):
-                task.pause_flag = True
-                if task.status in ("Queued", "Pending"):
-                    task.status = "Paused"
+            if task.status in ("Downloading", "Starting...", "Fetching Metadata...", "Seeding", "Queued", "Pending"):
+                if hasattr(self, "backend_registry"):
+                    self.backend_registry.pause_task(task)
+                else:
+                    task.pause_flag = True
+                    if task.status in ("Queued", "Pending"):
+                        task.status = "Paused"
                 changed = True
         if changed:
             self.trigger_history_save()
@@ -3822,6 +3826,11 @@ class MainWindow(QMainWindow):
                     _tmr.stop()
                 except Exception:
                     pass
+        if getattr(self, "torrent_inspector", None) is not None:
+            try:
+                self.torrent_inspector._refresh_timer.stop()
+            except Exception:
+                pass
         if hasattr(self, "backend_registry"):
             self.backend_registry.shutdown_all()
         if self._turnstile_solver is not None:
@@ -4079,6 +4088,14 @@ class MainWindow(QMainWindow):
             qt_layout.addWidget(pill)
             self.filter_pills[cat] = pill
 
+        self.inspector_toggle_btn = QPushButton("Torrent Details")
+        self.inspector_toggle_btn.setObjectName("filterPill")
+        self.inspector_toggle_btn.setCheckable(True)
+        self.inspector_toggle_btn.setChecked(True)
+        self.inspector_toggle_btn.setToolTip("Show or hide the dockable Torrent Details panel (General, Swarm & Speed Graph, Trackers, Peers, Content, HTTP Sources)")
+        self.inspector_toggle_btn.toggled.connect(self._toggle_torrent_inspector)
+        qt_layout.addWidget(self.inspector_toggle_btn)
+
         self.manage_queue_btn = QPushButton("Manage Queue")
         self.manage_queue_btn.setToolTip("Open Download Queue Manager to drag-and-drop folders or files, or auto-sort")
         self.manage_queue_btn.clicked.connect(self.open_queue_manager)
@@ -4125,6 +4142,7 @@ class MainWindow(QMainWindow):
         self.tree.installEventFilter(self)
         self.tree.itemClicked.connect(self.handle_item_clicked)
         self.tree.itemSelectionChanged.connect(self.handle_item_selection_changed)
+        self._inspector_user_closed = False
         main_layout.addWidget(self.tree, stretch=1)
 
         # --- MODULAR DOCK 1: INGEST & LINKS ---
@@ -4316,6 +4334,21 @@ class MainWindow(QMainWindow):
 
         controls_wrap_l.addWidget(controls_card)
 
+        # --- MODULAR DOCK 4: TORRENT DETAILS ---
+        torrent_details_wrap = QWidget()
+        torrent_details_wrap_l = QVBoxLayout(torrent_details_wrap)
+        torrent_details_wrap_l.setContentsMargins(6, 4, 6, 6)
+        torrent_details_wrap_l.setSpacing(0)
+
+        self.torrent_inspector = TorrentInspectorPanel(
+            get_engine_cb=self._get_torrent_engine,
+            get_accent_cb=lambda: (get_active_theme() or {}).get("accent", "#d4a24c"),
+            on_task_mutated_cb=self._on_inspector_task_mutated,
+            parent=torrent_details_wrap,
+        )
+        self.torrent_inspector.closed_by_user.connect(self._on_inspector_closed_by_user)
+        torrent_details_wrap_l.addWidget(self.torrent_inspector)
+
         # Register modular pop-out QDockWidgets
         self.docks = {}
         self._dock_drag_handles = {}
@@ -4324,11 +4357,13 @@ class MainWindow(QMainWindow):
             "ingest": (ingest_wrap, left_card, left_title),
             "telemetry": (telemetry_wrap, right_card, right_title),
             "controls": (controls_wrap, controls_card),
+            "torrent_details": (torrent_details_wrap, self.torrent_inspector, self.torrent_inspector.title_lbl),
         }
         for pid, content_widget in (
             ("ingest", ingest_wrap),
             ("telemetry", telemetry_wrap),
             ("controls", controls_wrap),
+            ("torrent_details", torrent_details_wrap),
         ):
             meta = layout_manager.PANEL_META[pid]
             dock = ModularDockWidget(pid, f"BrassFork — {meta['title']}", self)
@@ -5055,6 +5090,10 @@ class MainWindow(QMainWindow):
             act.blockSignals(True)
             act.setChecked(bool(visible))
             act.blockSignals(False)
+        if pid == "torrent_details" and hasattr(self, "inspector_toggle_btn"):
+            self.inspector_toggle_btn.blockSignals(True)
+            self.inspector_toggle_btn.setChecked(bool(visible))
+            self.inspector_toggle_btn.blockSignals(False)
 
     def _toggle_panel_visibility(self, pid, visible):
         dock = self.docks.get(pid)
@@ -5108,6 +5147,8 @@ class MainWindow(QMainWindow):
                     self.resizeDocks(right_docks, [int(sizes["right_width"])] * len(right_docks), Qt.Orientation.Horizontal)
             if "telemetry_height" in sizes:
                 self.resizeDocks([self.docks["telemetry"]], [int(sizes["telemetry_height"])], Qt.Orientation.Vertical)
+            if "torrent_details_height" in sizes and "torrent_details" in self.docks:
+                self.resizeDocks([self.docks["torrent_details"]], [int(sizes["torrent_details_height"])], Qt.Orientation.Vertical)
             if "top_height" in sizes:
                 top_docks = [self.docks[p] for p, a in spec["areas"].items() if a == "top"]
                 if top_docks:
@@ -5313,6 +5354,18 @@ class MainWindow(QMainWindow):
             vis["search_bar"] = True
             self.settings["panel_visibility"] = vis
             self.settings["queue_toolbar_v1022_restored"] = True
+            save_settings(self.settings)
+        if not self.settings.get("torrent_details_panel_b50_init", False) and "torrent_details" in self.docks:
+            td_dock = self.docks["torrent_details"]
+            ctrl_dock = self.docks.get("controls")
+            self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, td_dock)
+            if ctrl_dock is not None and not ctrl_dock.isFloating() and self.dockWidgetArea(ctrl_dock) == Qt.DockWidgetArea.BottomDockWidgetArea:
+                self.splitDockWidget(ctrl_dock, td_dock, Qt.Orientation.Vertical)
+            td_dock.setVisible(True)
+            vis["torrent_details"] = True
+            self.settings["panel_visibility"] = vis
+            self.settings["torrent_details_panel_b50_init"] = True
+            self._capture_layout_state()
             save_settings(self.settings)
         show_bar = bool(vis.get("search_bar", True))
         self.queue_toolbar.setVisible(show_bar)
@@ -5546,10 +5599,45 @@ class MainWindow(QMainWindow):
         torrent_selected = [t for t in selected_for_menu if getattr(t, "backend_type", "http") == "torrent"]
         if torrent_selected:
             menu.addSeparator()
+            inspect_act = QAction("Torrent Inspector (Trackers / Peers / Files)", menu)
+            inspect_act.triggered.connect(lambda: self._open_torrent_inspector_for(torrent_selected[0]))
+            menu.addAction(inspect_act)
+
+            recheck_act = QAction("Force Recheck", menu)
+            recheck_act.triggered.connect(self.force_recheck_selected_torrents)
+            menu.addAction(recheck_act)
+
+            reann_act = QAction("Force Reannounce", menu)
+            reann_act.triggered.connect(self.force_reannounce_selected_torrents)
+            menu.addAction(reann_act)
+
+            set_loc_act = QAction("Set Location...", menu)
+            set_loc_act.triggered.connect(self.set_location_selected_torrents)
+            menu.addAction(set_loc_act)
+
+            eng = self._get_torrent_engine()
+            first_det = eng.get_torrent_details(torrent_selected[0]) if eng is not None else {}
+            seq_act = QAction("Sequential Download", menu)
+            seq_act.setCheckable(True)
+            seq_act.setChecked(bool(first_det.get("sequential", False)))
+            seq_act.triggered.connect(self.toggle_sequential_selected_torrents)
+            menu.addAction(seq_act)
+
+            fl_act = QAction("Download First && Last Pieces First", menu)
+            fl_act.setCheckable(True)
+            fl_act.setChecked(bool(first_det.get("first_last_piece_prio", False)))
+            fl_act.triggered.connect(self.toggle_first_last_selected_torrents)
+            menu.addAction(fl_act)
+
+            menu.addSeparator()
             stop_seed_act = QAction("Stop Seeding", menu)
             stop_seed_act.setEnabled(any(t.status == "Seeding" for t in torrent_selected))
             stop_seed_act.triggered.connect(self.stop_seeding_selected)
             menu.addAction(stop_seed_act)
+
+            copy_mag_act = QAction("Copy Magnet Link", menu)
+            copy_mag_act.triggered.connect(self.copy_magnet_selected)
+            menu.addAction(copy_mag_act)
 
             copy_hash_act = QAction("Copy Info Hash", menu)
             copy_hash_act.setEnabled(any(bool((getattr(t, "info_hash", "") or "").strip()) for t in torrent_selected))
@@ -6576,9 +6664,12 @@ class MainWindow(QMainWindow):
         for task in self.tasks:
             if uids is not None and task.uid not in uids:
                 continue
-            if task.status in ("Downloading", "Pending", "Starting..."):
-                task.pause_flag = True
-                task.status = "Pausing..." if task.status == "Downloading" else "Paused"
+            if task.status in ("Downloading", "Pending", "Starting...", "Fetching Metadata...", "Seeding"):
+                if hasattr(self, "backend_registry"):
+                    self.backend_registry.pause_task(task)
+                else:
+                    task.pause_flag = True
+                    task.status = "Pausing..." if task.status == "Downloading" else "Paused"
 
         session = self.offpeak_session
         self.offpeak_session = None
@@ -6951,6 +7042,124 @@ class MainWindow(QMainWindow):
                     task = next((t for t in self.tasks if t.tree_item == child), None)
                     if task:
                         task.is_selected = False
+        self._sync_torrent_inspector_selection()
+
+    def _get_torrent_engine(self):
+        reg = getattr(self, "backend_registry", None)
+        if reg is not None and hasattr(reg, "torrent_backend"):
+            return getattr(reg.torrent_backend, "engine", None)
+        return None
+
+    def _on_inspector_task_mutated(self):
+        self._schedule_history_save()
+        if hasattr(self, "update_ui_stats"):
+            self.update_ui_stats()
+
+    def _on_inspector_closed_by_user(self):
+        self._inspector_user_closed = True
+        self._toggle_panel_visibility("torrent_details", False)
+
+    def _toggle_torrent_inspector(self, checked: bool):
+        if not hasattr(self, "torrent_inspector"):
+            return
+        if checked:
+            self._inspector_user_closed = False
+            sel_torrents = [t for t in self.get_selected_tasks() if getattr(t, "backend_type", "http") == "torrent"]
+            if sel_torrents:
+                self.torrent_inspector.set_task(sel_torrents[0])
+            else:
+                any_t = next((t for t in self.tasks if getattr(t, "backend_type", "http") == "torrent"), None)
+                self.torrent_inspector.set_task(any_t)
+            self._toggle_panel_visibility("torrent_details", True)
+            dock = self.docks.get("torrent_details")
+            if dock is not None:
+                dock.raise_()
+        else:
+            self._inspector_user_closed = True
+            self._toggle_panel_visibility("torrent_details", False)
+
+    def _open_torrent_inspector_for(self, task):
+        if not hasattr(self, "torrent_inspector"):
+            return
+        self._inspector_user_closed = False
+        self.torrent_inspector.set_task(task)
+        self._toggle_panel_visibility("torrent_details", True)
+        dock = self.docks.get("torrent_details")
+        if dock is not None:
+            dock.raise_()
+
+    def _sync_torrent_inspector_selection(self):
+        if not hasattr(self, "torrent_inspector"):
+            return
+        sel = self.get_selected_tasks()
+        torrents = [t for t in sel if getattr(t, "backend_type", "http") == "torrent"]
+        if torrents:
+            self.torrent_inspector.set_task(torrents[0])
+        elif not any(getattr(t, "backend_type", "http") == "torrent" for t in self.tasks):
+            self.torrent_inspector.set_task(None)
+
+    def force_recheck_selected_torrents(self):
+        eng = self._get_torrent_engine()
+        if eng is None:
+            return
+        for t in self.get_selected_tasks():
+            if getattr(t, "backend_type", "http") == "torrent":
+                eng.force_recheck(t)
+        self._on_inspector_task_mutated()
+
+    def force_reannounce_selected_torrents(self):
+        eng = self._get_torrent_engine()
+        if eng is None:
+            return
+        for t in self.get_selected_tasks():
+            if getattr(t, "backend_type", "http") == "torrent":
+                eng.force_reannounce(t)
+        if hasattr(self, "torrent_inspector") and self.torrent_inspector.isVisible():
+            self.torrent_inspector.refresh_now()
+
+    def copy_magnet_selected(self):
+        eng = self._get_torrent_engine()
+        uris = []
+        for t in self.get_selected_tasks():
+            if getattr(t, "backend_type", "http") == "torrent":
+                u = eng.get_magnet_uri(t) if eng is not None else (getattr(t, "link", "") or "")
+                if u:
+                    uris.append(u)
+        cb = QApplication.clipboard()
+        if uris and cb is not None:
+            cb.setText("\n".join(uris))
+
+    def set_location_selected_torrents(self):
+        eng = self._get_torrent_engine()
+        torrents = [t for t in self.get_selected_tasks() if getattr(t, "backend_type", "http") == "torrent"]
+        if eng is None or not torrents:
+            return
+        cur_dir = getattr(torrents[0], "save_dir", "") or getattr(torrents[0], "base_save_dir", "")
+        new_dir = QFileDialog.getExistingDirectory(self, "Set Torrent Save Location", cur_dir)
+        if new_dir:
+            for t in torrents:
+                eng.move_torrent_storage(t, new_dir)
+            self._on_inspector_task_mutated()
+
+    def toggle_sequential_selected_torrents(self, checked: bool):
+        eng = self._get_torrent_engine()
+        if eng is None:
+            return
+        for t in self.get_selected_tasks():
+            if getattr(t, "backend_type", "http") == "torrent":
+                eng.set_sequential_download(t, bool(checked))
+        if hasattr(self, "torrent_inspector") and self.torrent_inspector.isVisible():
+            self.torrent_inspector.refresh_now()
+
+    def toggle_first_last_selected_torrents(self, checked: bool):
+        eng = self._get_torrent_engine()
+        if eng is None:
+            return
+        for t in self.get_selected_tasks():
+            if getattr(t, "backend_type", "http") == "torrent":
+                eng.set_first_last_piece_priority(t, bool(checked))
+        if hasattr(self, "torrent_inspector") and self.torrent_inspector.isVisible():
+            self.torrent_inspector.refresh_now()
 
     def get_selected_tasks(self):
         checked = [t for t in self.tasks if t.tree_item and t.tree_item.checkState(1) == Qt.CheckState.Checked]
@@ -7130,7 +7339,23 @@ class MainWindow(QMainWindow):
             # 4. Remove from tasks list
             if task in self.tasks:
                 self.tasks.remove(task)
-                
+
+        # 5. Clean up any now-empty task folders created on disk when "Also delete files" was checked
+        if delete_files:
+            remaining_dirs = {
+                os.path.normcase(os.path.realpath(getattr(t, "save_dir", "") or ""))
+                for t in self.tasks
+                if getattr(t, "save_dir", "") and os.path.isdir(getattr(t, "save_dir", ""))
+            }
+            for task in tasks_to_delete:
+                if getattr(task, "backend_type", "http") != "torrent":
+                    sdir = getattr(task, "save_dir", "") or ""
+                    bdir = getattr(task, "base_save_dir", "") or ""
+                    if sdir and os.path.isdir(sdir) and os.path.normcase(os.path.realpath(sdir)) not in remaining_dirs:
+                        torrent_engine.cleanup_empty_task_folder(sdir, bdir)
+
+        if hasattr(self, "torrent_inspector"):
+            self._sync_torrent_inspector_selection()
         self.trigger_history_save()
 
     def stop_seeding_selected(self):
@@ -7512,7 +7737,7 @@ class MainWindow(QMainWindow):
             )
             if active < self.max_workers:
                 for task in self.tasks:
-                    if task.status == "Pending":
+                    if task.status == "Pending" and not getattr(task, "pause_flag", False):
                         if self.backend_registry.start_task(task):
                             active += 1
                             if active >= self.max_workers:

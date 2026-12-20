@@ -244,10 +244,12 @@ class TorrentDownloadBackend(DownloadBackend):
         return bool(self._engine.start_task(task))
 
     def pause_task(self, task: Any) -> None:
-        if task.status in ("Downloading", "Pending", "Starting...", "Fetching Metadata...", "Seeding"):
+        if task.status not in ("Cancelled", "Completed", "Completed ✓", "Extracted"):
             task.pause_flag = True
             if self._engine is not None and hasattr(self._engine, "pause_task"):
                 self._engine.pause_task(task)
+            else:
+                task.status = "Paused"
             task.status = "Paused"
 
     def cancel_task(self, task: Any) -> None:

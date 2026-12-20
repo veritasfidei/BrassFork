@@ -852,5 +852,477 @@ class TestTask8StateHarmony(unittest.TestCase):
             engine.shutdown()
 
 
+
+
+class TestBuild49PauseFixAndInspectorAPIs(unittest.TestCase):
+    """Build #49 regressions: paused torrents never auto-resume + qBittorrent inspector APIs."""
+
+    def _make_rich_lt(self):
+        class _RichHandle(_FakeHandle):
+            def __init__(self, session, params):
+                super().__init__(session, params)
+                self._status.flags = getattr(params, "flags", 0)
+                self._status.pieces = [True, True, False, False]
+                self._status.num_pieces = 4
+                self._status.active_time = 120
+                self._status.seeding_time = 10
+                self._status.save_path = getattr(params, "save_path", "")
+                self._status.sequential_download = False
+                self._status.super_seeding = False
+                self._trackers = [
+                    {"url": "udp://tracker.opentrackr.org:1337/announce", "tier": 0, "verified": True, "message": "", "endpoints": []}
+                ]
+                self._peers = [
+                    SimpleNamespace(
+                        ip=("198.51.100.7", 51413),
+                        client=b"qBittorrent/5.0.0",
+                        flags=0,
+                        progress=0.75,
+                        down_speed=512_000,
+                        up_speed=64_000,
+                        total_download=2_000_000,
+                        total_upload=500_000,
+                        connection_type=0,
+                    )
+                ]
+                self._web_seeds = ["https://mirror.example.org/ubuntu.iso"]
+                self._file_priorities = [4, 4]
+                self._dl_limit = -1
+                self._ul_limit = -1
+                self.reannounce_calls = 0
+                self.recheck_calls = 0
+                self.connected_peers = []
+                self.moved_to = None
+
+            def pause(self):
+                self._status.paused = True
+                self._status.flags |= _RichLT.torrent_flags.paused
+
+            def resume(self):
+                self._status.paused = False
+                self._status.flags &= ~_RichLT.torrent_flags.paused
+
+            def set_flags(self, flag):
+                super().set_flags(flag)
+                self._status.flags |= flag
+                if flag & _RichLT.torrent_flags.paused:
+                    self._status.paused = True
+
+            def unset_flags(self, flag):
+                super().unset_flags(flag)
+                self._status.flags &= ~flag
+                if flag & _RichLT.torrent_flags.paused:
+                    self._status.paused = False
+
+            def trackers(self):
+                return list(self._trackers)
+
+            def add_tracker(self, entry):
+                self._trackers.append(entry)
+
+            def replace_trackers(self, entries):
+                self._trackers = list(entries)
+
+            def force_reannounce(self, *args, **kwargs):
+                self.reannounce_calls += 1
+
+            def force_recheck(self):
+                self.recheck_calls += 1
+
+            def get_peer_info(self):
+                return list(self._peers)
+
+            def connect_peer(self, ep):
+                self.connected_peers.append(ep)
+
+            def url_seeds(self):
+                return list(self._web_seeds)
+
+            def add_url_seed(self, url):
+                if url not in self._web_seeds:
+                    self._web_seeds.append(url)
+
+            def remove_url_seed(self, url):
+                if url in self._web_seeds:
+                    self._web_seeds.remove(url)
+
+            def file_priorities(self):
+                return list(self._file_priorities)
+
+            def file_priority(self, idx, prio):
+                if 0 <= idx < len(self._file_priorities):
+                    self._file_priorities[idx] = prio
+
+            def file_progress(self, *args, **kwargs):
+                return [50_000_000, 10_000_000]
+
+            def set_download_limit(self, limit):
+                self._dl_limit = limit
+
+            def download_limit(self):
+                return self._dl_limit
+
+            def set_upload_limit(self, limit):
+                self._ul_limit = limit
+
+            def upload_limit(self):
+                return self._ul_limit
+
+            def set_sequential_download(self, enabled):
+                self._status.sequential_download = bool(enabled)
+
+            def super_seeding(self, enabled):
+                self._status.super_seeding = bool(enabled)
+
+            def move_storage(self, new_dir):
+                self.moved_to = new_dir
+                self._status.save_path = new_dir
+
+            def torrent_file(self):
+                files = SimpleNamespace(
+                    num_files=lambda: 2,
+                    file_path=lambda i: ["iso/ubuntu.iso", "iso/README.txt"][i],
+                    file_size=lambda i: [90_000_000, 10_000_000][i],
+                )
+                return SimpleNamespace(
+                    files=lambda: files,
+                    num_pieces=lambda: 4,
+                    piece_length=lambda: 262144,
+                    total_size=lambda: 100_000_000,
+                    creation_date=lambda: 1700000000,
+                    creator=lambda: "BrassForkTest",
+                    comment=lambda: "Unit test torrent",
+                    priv=lambda: False,
+                )
+
+        class _RichSession(_FakeSession):
+            def __init__(self, settings):
+                super().__init__(settings)
+                self.ip_filter_obj = None
+
+            def add_torrent(self, params):
+                h = _RichHandle(self, params)
+                self.handles.append(h)
+                return h
+
+            def set_ip_filter(self, flt):
+                self.ip_filter_obj = flt
+
+        class _FakeIpFilter:
+            def __init__(self):
+                self.rules = []
+
+            def add_rule(self, start, end, flags):
+                self.rules.append((start, end, flags))
+
+        class _RichLT(_FakeLibtorrent):
+            session = _RichSession
+            ip_filter = _FakeIpFilter
+
+            class torrent_flags:
+                paused = 1 << 4
+                auto_managed = 1 << 5
+                disable_pex = 1 << 7
+                sequential_download = 1 << 10
+                super_seeding = 1 << 12
+
+            def parse_magnet_uri(self, uri):
+                # Mirror libtorrent 2.x default: auto_managed is ON by default!
+                return SimpleNamespace(
+                    uri=uri,
+                    save_path="",
+                    ti=None,
+                    flags=self.torrent_flags.auto_managed,
+                )
+
+            def make_magnet_uri(self, handle):
+                return f"magnet:?xt=urn:btih:{handle.info_hash()}"
+
+        return _RichLT()
+
+    def _make_task(self, tmp):
+        return SimpleNamespace(
+            uid="b49-1",
+            backend_type="torrent",
+            link="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            save_dir=tmp,
+            filename="Ubuntu ISO",
+            status="Queued",
+            progress=0.0,
+            speed=0.0,
+            upload_speed=0.0,
+            downloaded_bytes=0,
+            total_bytes=0,
+            peers=0,
+            seeds=0,
+            ratio=0.0,
+            info_hash="",
+            selected_files=None,
+            pause_flag=False,
+            cancel_flag=False,
+        )
+
+    def test_paused_torrent_strips_auto_managed_and_never_auto_resumes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lt = self._make_rich_lt()
+            engine = TorrentEngine(state_dir=tmp, lt_module=lt)
+            task = self._make_task(tmp)
+
+            # Start task: auto_managed MUST be stripped even though parse_magnet_uri set it
+            self.assertTrue(engine.start_task(task))
+            h = engine._handles[task.uid]
+            self.assertEqual(h._status.flags & lt.torrent_flags.auto_managed, 0)
+            self.assertFalse(task.pause_flag)
+
+            # Pause task: sets pause_flag, unsets auto_managed, sets paused flag
+            engine.pause_task(task)
+            self.assertTrue(task.pause_flag)
+            self.assertEqual(task.status, "Paused")
+            self.assertTrue(h._status.paused)
+            self.assertTrue(bool(h.flags_unset & lt.torrent_flags.auto_managed))
+            self.assertTrue(bool(h.flags_set & lt.torrent_flags.paused))
+
+            # Simulate rogue external unpause (e.g. stale auto_manage tick) while task.pause_flag is True
+            h._status.paused = False
+            h._status.flags &= ~lt.torrent_flags.paused
+            engine.poll_tasks([task])
+            self.assertTrue(h._status.paused, "poll_tasks must defensively re-pause when task.pause_flag is True")
+            self.assertEqual(task.status, "Paused")
+
+            # Explicit resume via start_task clears pause_flag and unpauses cleanly
+            self.assertTrue(engine.start_task(task))
+            self.assertFalse(task.pause_flag)
+            self.assertFalse(h._status.paused)
+            engine.shutdown()
+
+    def test_qbittorrent_inspector_engine_apis_and_helpers(self):
+        import torrent_inspector as ti
+
+        # Pure formatting helpers
+        self.assertEqual(ti.format_bytes_human(0), "0 B")
+        self.assertIn("MB", ti.format_bytes_human(5 * 1024 * 1024))
+        self.assertIn("KB/s", ti.format_speed_human(256 * 1024))
+        self.assertEqual(ti.format_duration_human(3665), "1h 1m")
+        self.assertEqual(ti.priority_to_label(0), "Do Not Download")
+        self.assertEqual(ti.priority_to_label(4), "Normal")
+        self.assertEqual(ti.priority_to_label(7), "Maximum")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lt = self._make_rich_lt()
+            engine = TorrentEngine(state_dir=tmp, lt_module=lt)
+            task = self._make_task(tmp)
+            self.assertTrue(engine.start_task(task))
+            h = engine._handles[task.uid]
+
+            # Details snapshot
+            details = engine.get_torrent_details(task)
+            self.assertIsNotNone(details)
+            self.assertEqual(details["num_pieces"], 4)
+            self.assertEqual(len(details["trackers"]), 1)
+            self.assertEqual(len(details["peers_list"]), 1)
+            self.assertEqual(details["peers_list"][0]["ip"], "198.51.100.7")
+            self.assertEqual(len(details["files"]), 2)
+            self.assertEqual(details["web_seeds"], ["https://mirror.example.org/ubuntu.iso"])
+
+            # Trackers add/remove/reannounce/recheck
+            self.assertEqual(engine.add_trackers(task, ["https://tracker.example.net/announce"]), 1)
+            self.assertEqual(len(h._trackers), 2)
+            self.assertEqual(engine.remove_trackers(task, ["https://tracker.example.net/announce"]), 1)
+            self.assertEqual(len(h._trackers), 1)
+            self.assertTrue(engine.force_reannounce(task))
+            self.assertGreaterEqual(h.reannounce_calls, 2)
+            self.assertTrue(engine.force_recheck(task))
+            self.assertEqual(h.recheck_calls, 1)
+
+            # File priorities + speed limits + flags
+            self.assertTrue(engine.set_file_priorities(task, {1: 0}))
+            self.assertEqual(h._file_priorities[1], 0)
+            self.assertTrue(engine.set_torrent_download_limit(task, 500))
+            self.assertEqual(h._dl_limit, 500 * 1024)
+            self.assertTrue(engine.set_torrent_upload_limit(task, 0))
+            self.assertEqual(h._ul_limit, 0)
+            self.assertTrue(engine.set_sequential_download(task, True))
+            self.assertTrue(bool(h._status.flags & lt.torrent_flags.sequential_download))
+            self.assertTrue(engine.set_super_seeding(task, True))
+            self.assertTrue(bool(h._status.flags & lt.torrent_flags.super_seeding))
+
+            # Peers add + IP ban
+            self.assertEqual(engine.add_peers(task, ["203.0.113.5:6881", "bad-entry"]), 1)
+            self.assertEqual(h.connected_peers, [("203.0.113.5", 6881)])
+            self.assertTrue(engine.ban_peer("198.51.100.7"))
+            self.assertIn("198.51.100.7", engine._banned_ips)
+
+            # Web seeds + magnet + move storage
+            self.assertTrue(engine.add_web_seed(task, "https://cdn2.example.org/ubuntu.iso"))
+            self.assertIn("https://cdn2.example.org/ubuntu.iso", h._web_seeds)
+            self.assertTrue(engine.remove_web_seed(task, "https://cdn2.example.org/ubuntu.iso"))
+            self.assertNotIn("https://cdn2.example.org/ubuntu.iso", h._web_seeds)
+            self.assertTrue(engine.get_magnet_uri(task).startswith("magnet:?xt=urn:btih:"))
+
+            new_dir = os.path.join(tmp, "moved")
+            self.assertTrue(engine.move_torrent_storage(task, new_dir))
+            self.assertEqual(h.moved_to, new_dir)
+            self.assertEqual(task.save_dir, new_dir)
+            engine.shutdown()
+
+
+
+
+class TestBuild50PauseHardeningFolderCleanupAndGraph(unittest.TestCase):
+    """Build #50 regressions: libtorrent 2.x non-int torrent_flags_t pause, folder deletion, and SwarmHistoryBuffer."""
+
+    def test_libtorrent2_non_int_flags_object_never_auto_resumes(self):
+        from torrent_engine import _flag_is_set, _clear_flag, _set_flag
+
+        class _FlagObj:
+            """Mimics Boost.Python libtorrent 2.x torrent_flags_t (supports &, |, ~, bool, NOT int())."""
+            def __init__(self, v):
+                self._v = int(v)
+            def __and__(self, o):
+                return _FlagObj(self._v & (o._v if isinstance(o, _FlagObj) else int(o)))
+            def __or__(self, o):
+                return _FlagObj(self._v | (o._v if isinstance(o, _FlagObj) else int(o)))
+            def __invert__(self):
+                return _FlagObj(~self._v & 0xFFFF)
+            def __bool__(self):
+                return self._v != 0
+            def __int__(self):
+                raise TypeError("libtorrent 2.x torrent_flags_t is not convertible to int")
+
+        PAUSED = _FlagObj(1 << 4)
+        AUTO = _FlagObj(1 << 5)
+
+        f0 = AUTO
+        self.assertTrue(_flag_is_set(f0, AUTO))
+        self.assertFalse(_flag_is_set(f0, PAUSED))
+        f1 = _clear_flag(f0, AUTO)
+        self.assertFalse(_flag_is_set(f1, AUTO))
+        f2 = _set_flag(f1, PAUSED)
+        self.assertTrue(_flag_is_set(f2, PAUSED))
+
+        # Now test live TorrentEngine with a handle that has NO .paused attribute (libtorrent 2.x)
+        class _LT2Status:
+            def __init__(self):
+                self.name = "LT2 Test"
+                self.progress = 0.25
+                self.download_payload_rate = 1_048_576
+                self.upload_payload_rate = 0
+                self.total_wanted_done = 2500
+                self.total_wanted = 10000
+                self.num_peers = 5
+                self.num_seeds = 2
+                self.all_time_download = 2500
+                self.all_time_upload = 0
+                self.is_seeding = False
+                self.has_metadata = True
+                self.need_save_resume = True
+                self.info_hash = "abcdef0123456789abcdef0123456789abcdef01"
+                self.flags = AUTO
+
+        class _LT2Handle(_FakeHandle):
+            def __init__(self, session, params):
+                super().__init__(session, params)
+                self._status = _LT2Status()
+                self._status.flags = getattr(params, "flags", AUTO)
+                self.pause_calls = 0
+            def pause(self):
+                self.pause_calls += 1
+                self._status.flags = _set_flag(self._status.flags, PAUSED)
+                self._status.download_payload_rate = 0
+            def resume(self):
+                self._status.flags = _clear_flag(self._status.flags, PAUSED)
+            def set_flags(self, flag):
+                self._status.flags = _set_flag(self._status.flags, flag)
+            def unset_flags(self, flag):
+                self._status.flags = _clear_flag(self._status.flags, flag)
+
+        class _LT2Session(_FakeSession):
+            def add_torrent(self, params):
+                h = _LT2Handle(self, params)
+                self.handles.append(h)
+                return h
+
+        class _LT2(_FakeLibtorrent):
+            session = _LT2Session
+            class torrent_flags:
+                paused = PAUSED
+                auto_managed = AUTO
+                disable_pex = _FlagObj(1 << 7)
+            def parse_magnet_uri(self, uri):
+                return SimpleNamespace(uri=uri, save_path="", ti=None, flags=AUTO)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lt2 = _LT2()
+            eng = TorrentEngine(state_dir=tmp, lt_module=lt2)
+            task = SimpleNamespace(
+                uid="lt2-1", backend_type="torrent",
+                link="magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01",
+                save_dir=tmp, base_save_dir=tmp, filename="LT2 Test", status="Queued",
+                progress=0.0, speed=0.0, upload_speed=0.0, downloaded_bytes=0, total_bytes=0,
+                peers=0, seeds=0, ratio=0.0, info_hash="", selected_files=None,
+                pause_flag=False, cancel_flag=False,
+            )
+            self.assertTrue(eng.start_task(task))
+            h = eng._handles["lt2-1"]
+            self.assertFalse(_flag_is_set(h._status.flags, AUTO))
+
+            # Pause it
+            eng.pause_task(task)
+            self.assertIn("lt2-1", eng._paused_uids)
+            self.assertTrue(eng._is_handle_paused(h._status))
+            self.assertEqual(task.status, "Paused")
+
+            # Simulate libtorrent rogue auto-unpause AND clearing pause_flag externally? No, pause_flag stays True, handle unpauses
+            h._status.flags = AUTO
+            h._status.download_payload_rate = 500_000
+            eng.poll_tasks([task])
+            self.assertTrue(eng._is_handle_paused(h._status))
+            self.assertFalse(_flag_is_set(h._status.flags, AUTO))
+            self.assertEqual(task.status, "Paused")
+            self.assertEqual(task.speed, 0.0)
+            eng.shutdown()
+
+    def test_cleanup_empty_task_folder_deletes_created_subfolder_and_protects_base(self):
+        from torrent_engine import cleanup_empty_task_folder
+        with tempfile.TemporaryDirectory() as base:
+            sub = os.path.join(base, "MyGame")
+            nested = os.path.join(sub, "subdir")
+            os.makedirs(nested, exist_ok=True)
+            # Empty nested dir + empty MyGame folder -> both removed, base preserved
+            self.assertTrue(cleanup_empty_task_folder(sub, base))
+            self.assertFalse(os.path.exists(sub))
+            self.assertTrue(os.path.isdir(base))
+
+            # Non-empty folder is NOT deleted
+            sub2 = os.path.join(base, "KeepMe")
+            os.makedirs(sub2, exist_ok=True)
+            with open(os.path.join(sub2, "keep.txt"), "w") as f:
+                f.write("data")
+            self.assertFalse(cleanup_empty_task_folder(sub2, base))
+            self.assertTrue(os.path.isdir(sub2))
+
+            # Base folder itself is NEVER deleted
+            self.assertFalse(cleanup_empty_task_folder(base, base))
+            self.assertTrue(os.path.isdir(base))
+
+    def test_swarm_history_buffer_and_layout_preset_torrent_details_dock(self):
+        import torrent_inspector as ti
+        import layout_manager as lm
+
+        buf = ti.SwarmHistoryBuffer(max_points=10)
+        for i in range(15):
+            buf.record("u1", i * 1024 * 1024, (i % 3) * 512 * 1024, seeds=i, peers=i * 2)
+        samples = buf.get_samples("u1")
+        self.assertEqual(len(samples), 10)
+        self.assertEqual(samples[-1]["seeds"], 14.0)
+        self.assertEqual(samples[-1]["peers"], 28.0)
+
+        self.assertIn("torrent_details", lm.PANEL_IDS)
+        for name, spec in lm.LAYOUT_PRESETS.items():
+            self.assertEqual(spec["areas"]["torrent_details"], "bottom", f"{name} missing bottom torrent_details")
+            self.assertIn(("controls", "torrent_details", "vertical"), spec["splits"], f"{name} missing controls/torrent_details split")
+            self.assertTrue(spec["visible"]["torrent_details"])
+
+
 if __name__ == "__main__":
     unittest.main()

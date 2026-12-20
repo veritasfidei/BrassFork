@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Tuple
 
-PANEL_IDS: Tuple[str, ...] = ("ingest", "telemetry", "controls")
+PANEL_IDS: Tuple[str, ...] = ("ingest", "telemetry", "controls", "torrent_details")
 
 PANEL_META: Dict[str, Dict[str, str]] = {
     "ingest": {
@@ -26,6 +26,11 @@ PANEL_META: Dict[str, Dict[str, str]] = {
         "handle": "⋮⋮  ACTION CONTROLS",
         "object_name": "dockControls",
     },
+    "torrent_details": {
+        "title": "Torrent Details",
+        "handle": "⋮⋮  TORRENT DETAILS",
+        "object_name": "dockTorrentDetails",
+    },
 }
 
 DEFAULT_PRESET = "Modern Sidebar"
@@ -35,87 +40,105 @@ DEFAULT_PRESET = "Modern Sidebar"
 # and initial panel visibility.
 LAYOUT_PRESETS: Dict[str, Dict] = {
     "Modern Sidebar": {
-        "description": "Sleek left sidebar with Ingest & Live Telemetry, full-height Queue hero, and bottom Action Dock.",
+        "description": "Sleek left sidebar with Ingest & Live Telemetry, full-height Queue hero, Action Controls, and bottom Torrent Details.",
         "areas": {
             "ingest": "left",
             "telemetry": "left",
             "controls": "bottom",
+            "torrent_details": "bottom",
         },
         "splits": [
             ("ingest", "telemetry", "vertical"),
+            ("controls", "torrent_details", "vertical"),
         ],
         "tabify": [],
         "sizes": {
             "left_width": 340,
             "telemetry_height": 175,
+            "torrent_details_height": 225,
         },
         "visible": {
             "ingest": True,
             "telemetry": True,
             "controls": True,
+            "torrent_details": True,
             "search_bar": True,
         },
     },
     "Classic Bento": {
-        "description": "Original horizontal top Bento header (Ingest left, Telemetry right) over the Queue and bottom Controls.",
+        "description": "Original horizontal top Bento header (Ingest left, Telemetry right) over the Queue, Action Controls, and bottom Torrent Details.",
         "areas": {
             "ingest": "top",
             "telemetry": "top",
             "controls": "bottom",
+            "torrent_details": "bottom",
         },
         "splits": [
             ("ingest", "telemetry", "horizontal"),
+            ("controls", "torrent_details", "vertical"),
         ],
         "tabify": [],
         "sizes": {
             "top_height": 175,
             "ingest_ratio": 0.65,
+            "torrent_details_height": 225,
         },
         "visible": {
             "ingest": True,
             "telemetry": True,
             "controls": True,
+            "torrent_details": True,
             "search_bar": True,
         },
     },
     "Command Center": {
-        "description": "Widescreen 3-column workstation: Ingest on the left, Queue center, Live Telemetry on the right.",
+        "description": "Widescreen 3-column workstation: Ingest left, Queue center, Live Telemetry right, Action Controls & Torrent Details bottom.",
         "areas": {
             "ingest": "left",
             "telemetry": "right",
             "controls": "bottom",
+            "torrent_details": "bottom",
         },
-        "splits": [],
+        "splits": [
+            ("controls", "torrent_details", "vertical"),
+        ],
         "tabify": [],
         "sizes": {
             "left_width": 320,
             "right_width": 270,
+            "torrent_details_height": 225,
         },
         "visible": {
             "ingest": True,
             "telemetry": True,
             "controls": True,
+            "torrent_details": True,
             "search_bar": True,
         },
     },
     "Compact Focus": {
-        "description": "Queue-first minimal layout: Ingest and Telemetry stacked into a single compact tabbed side panel.",
+        "description": "Queue-first minimal layout: Ingest & Telemetry tabbed on the right, Action Controls & Torrent Details bottom.",
         "areas": {
             "ingest": "right",
             "telemetry": "right",
             "controls": "bottom",
+            "torrent_details": "bottom",
         },
-        "splits": [],
+        "splits": [
+            ("controls", "torrent_details", "vertical"),
+        ],
         "tabify": [
             ("ingest", "telemetry"),
         ],
         "sizes": {
             "right_width": 310,
+            "torrent_details_height": 225,
         },
         "visible": {
             "ingest": True,
             "telemetry": True,
             "controls": True,
+            "torrent_details": True,
             "search_bar": True,
         },
     },
@@ -248,6 +271,7 @@ PANEL_MIN_SIZES: Dict[str, Tuple[int, int]] = {
     "ingest": (300, 240),
     "telemetry": (260, 175),
     "controls": (520, 68),
+    "torrent_details": (360, 175),
 }
 
 CONTROLS_VERTICAL_MIN_SIZE: Tuple[int, int] = (190, 320)
