@@ -1317,6 +1317,57 @@ _SWP_NOSIZE = 0x0001
 _SWP_NOZORDER = 0x0004
 _SWP_NOACTIVATE = 0x0010
 _MONITOR_DEFAULTTONEAREST = 0x00000002
+_WIN32_APIS_CONFIGURED = False
+
+
+def _configure_win32_apis():
+    """Set explicit 64-bit-safe argtypes and restypes on all Win32/DWM functions once."""
+    global _WIN32_APIS_CONFIGURED
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    dwmapi = ctypes.windll.dwmapi
+    if not _WIN32_APIS_CONFIGURED:
+        get_wl = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+        set_wl = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+        get_wl.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_wl.restype = ctypes.c_ssize_t
+        set_wl.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        set_wl.restype = ctypes.c_ssize_t
+
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+
+        user32.IsZoomed.argtypes = [wintypes.HWND]
+        user32.IsZoomed.restype = wintypes.BOOL
+
+        user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        user32.MonitorFromWindow.restype = wintypes.HMONITOR
+
+        user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+        user32.GetMonitorInfoW.restype = wintypes.BOOL
+
+        dwmapi.DwmExtendFrameIntoClientArea.argtypes = [wintypes.HWND, ctypes.c_void_p]
+        dwmapi.DwmExtendFrameIntoClientArea.restype = ctypes.c_long
+
+        dwmapi.DwmSetWindowAttribute.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+        _WIN32_APIS_CONFIGURED = True
+    return user32, dwmapi
 
 
 def enable_win32_dwm_animations(hwnd: int) -> bool:
@@ -1329,10 +1380,12 @@ def enable_win32_dwm_animations(hwnd: int) -> bool:
         import ctypes
         from ctypes import wintypes
 
-        user32 = ctypes.windll.user32
-        dwmapi = ctypes.windll.dwmapi
+        user32, dwmapi = _configure_win32_apis()
+        get_wl = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+        set_wl = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
 
-        style = user32.GetWindowLongW(wintypes.HWND(hwnd), _GWL_STYLE)
+        h = wintypes.HWND(int(hwnd))
+        style = get_wl(h, _GWL_STYLE)
         new_style = (
             style
             | _WS_THICKFRAME
@@ -1342,7 +1395,7 @@ def enable_win32_dwm_animations(hwnd: int) -> bool:
             | _WS_SYSMENU
             | _WS_CLIPCHILDREN
         )
-        user32.SetWindowLongW(wintypes.HWND(hwnd), _GWL_STYLE, new_style)
+        set_wl(h, _GWL_STYLE, new_style)
 
         class _MARGINS(ctypes.Structure):
             _fields_ = [
@@ -1352,15 +1405,13 @@ def enable_win32_dwm_animations(hwnd: int) -> bool:
                 ("cyBottomHeight", ctypes.c_int),
             ]
 
-        # 1px top/bottom/left/right glass margin restores DWM drop shadow & animations
         margins = _MARGINS(1, 1, 1, 1)
-        dwmapi.DwmExtendFrameIntoClientArea(wintypes.HWND(hwnd), ctypes.byref(margins))
+        dwmapi.DwmExtendFrameIntoClientArea(h, ctypes.byref(margins))
 
-        # Request crisp native rounded corners on Windows 11 (silently ignored on Win10)
         try:
-            corner_pref = ctypes.c_int(2)  # DWMWCP_ROUND
+            corner_pref = ctypes.c_int(2)  # DWMWCP_ROUND (Windows 11)
             dwmapi.DwmSetWindowAttribute(
-                wintypes.HWND(hwnd),
+                h,
                 33,  # DWMWA_WINDOW_CORNER_PREFERENCE
                 ctypes.byref(corner_pref),
                 ctypes.sizeof(corner_pref),
@@ -1369,7 +1420,7 @@ def enable_win32_dwm_animations(hwnd: int) -> bool:
             pass
 
         user32.SetWindowPos(
-            wintypes.HWND(hwnd),
+            h,
             None,
             0,
             0,
@@ -1385,7 +1436,7 @@ def enable_win32_dwm_animations(hwnd: int) -> bool:
 def handle_win32_nccalcsize(event_type, message):
     """Handle Windows WM_NCCALCSIZE so the OS title bar stays hidden while DWM
     animations remain active. Clamps maximized geometry to the monitor work area."""
-    if sys.platform != "win32":
+    if sys.platform != "win32" or not message:
         return False, 0
     try:
         if bytes(event_type) not in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
@@ -1393,28 +1444,18 @@ def handle_win32_nccalcsize(event_type, message):
         import ctypes
         from ctypes import wintypes
 
-        class _MSG(ctypes.Structure):
-            _fields_ = [
-                ("hwnd", wintypes.HWND),
-                ("message", wintypes.UINT),
-                ("wParam", wintypes.WPARAM),
-                ("lParam", wintypes.LPARAM),
-                ("time", wintypes.DWORD),
-                ("pt", wintypes.POINT),
-            ]
-
-        msg = _MSG.from_address(int(message))
-        if msg.message != WM_NCCALCSIZE or not msg.wParam:
+        msg = wintypes.MSG.from_address(int(message))
+        if msg.message != WM_NCCALCSIZE or not msg.wParam or not msg.lParam:
             return False, 0
 
-        class _NCCALCSIZE_PARAMS(ctypes.Structure):
-            _fields_ = [
-                ("rgrc", wintypes.RECT * 3),
-                ("lppos", ctypes.c_void_p),
-            ]
-
-        user32 = ctypes.windll.user32
+        user32, _ = _configure_win32_apis()
         if user32.IsZoomed(msg.hwnd):
+            class _NCCALCSIZE_PARAMS(ctypes.Structure):
+                _fields_ = [
+                    ("rgrc", wintypes.RECT * 3),
+                    ("lppos", ctypes.c_void_p),
+                ]
+
             class _MONITORINFO(ctypes.Structure):
                 _fields_ = [
                     ("cbSize", wintypes.DWORD),
@@ -1428,7 +1469,7 @@ def handle_win32_nccalcsize(event_type, message):
                 mi = _MONITORINFO()
                 mi.cbSize = ctypes.sizeof(_MONITORINFO)
                 if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
-                    params = _NCCALCSIZE_PARAMS.from_address(msg.lParam)
+                    params = ctypes.cast(msg.lParam, ctypes.POINTER(_NCCALCSIZE_PARAMS)).contents
                     params.rgrc[0].left = mi.rcWork.left
                     params.rgrc[0].top = mi.rcWork.top
                     params.rgrc[0].right = mi.rcWork.right

@@ -2883,7 +2883,7 @@ class MainWindow(QMainWindow):
             | Qt.WindowType.WindowMinimizeButtonHint
             | Qt.WindowType.WindowMaximizeButtonHint
         )
-        enable_win32_dwm_animations(int(self.winId()))
+        self._dwm_applied = False
         self.resize(1000, 650)
         self.custom_title_bar = None
         self._resize_helper = FramelessResizeHelper(self)
@@ -3105,9 +3105,10 @@ class MainWindow(QMainWindow):
         self.close()
 
     def nativeEvent(self, eventType, message):
-        handled, result = handle_win32_nccalcsize(eventType, message)
-        if handled:
-            return True, result
+        if getattr(self, "_dwm_applied", False):
+            handled, result = handle_win32_nccalcsize(eventType, message)
+            if handled:
+                return True, result
         return super().nativeEvent(eventType, message)
 
     def closeEvent(self, event):
@@ -4453,6 +4454,9 @@ class MainWindow(QMainWindow):
             save_settings(self.settings)
 
     def showEvent(self, event):
+        if not getattr(self, "_dwm_applied", False):
+            self._dwm_applied = True
+            enable_win32_dwm_animations(int(self.winId()))
         super().showEvent(event)
         if not getattr(self, "_boot_sequence_scheduled", False):
             self._boot_sequence_scheduled = True
