@@ -1811,8 +1811,9 @@ class MainWindow(QMainWindow):
         self.load_tasks_from_history()
         QTimer.singleShot(900, self._run_boot_auto_start)
         
-        # Coordinate first-boot Welcome -> Appearance & Layout Setup sequentially
-        QTimer.singleShot(250, self._run_first_boot_sequence)
+        # Coordinate first-boot Welcome -> Appearance & Layout Setup -> Chromium Setup
+        # triggered on first showEvent so the main window is visible and dimmed behind modals
+        self._boot_sequence_scheduled = False
 
         self._chromium_updater = None
         if sys.platform == "win32" and hasattr(sys, 'frozen'):
@@ -3068,6 +3069,12 @@ class MainWindow(QMainWindow):
     def open_chromium_setup_dialog(self, status_code: str = "missing", detail: str = ""):
         dlg = ChromiumSetupDialog(parent=self, status_code=status_code, detail=detail)
         dlg.exec()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not getattr(self, "_boot_sequence_scheduled", False):
+            self._boot_sequence_scheduled = True
+            QTimer.singleShot(120, self._run_first_boot_sequence)
 
     def _run_first_boot_sequence(self):
         if getattr(self, "_closing", False):

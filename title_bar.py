@@ -1053,10 +1053,19 @@ if _HAS_PYQT6:
             if self._closing_anim or self._backdrop is not None or not self.isVisible():
                 return
             if self._backdrop_parent is not None and self._backdrop_parent.isVisible():
+                try:
+                    self._backdrop_parent.removeEventFilter(self)
+                except Exception:
+                    pass
                 self._backdrop = ModalBackdropOverlay(self._backdrop_parent, max_alpha=MODAL_BACKDROP_ALPHA)
                 self._backdrop.setGeometry(self._backdrop_parent.rect())
                 self._backdrop.raise_()
                 self._backdrop.fade_in(MODAL_FADE_IN_MS)
+
+        def eventFilter(self, obj, event):
+            if obj is self._backdrop_parent and event.type() == QEvent.Type.Show:
+                QTimer.singleShot(0, self._attach_backdrop)
+            return super().eventFilter(obj, event)
 
         def showEvent(self, event):
             super().showEvent(event)
@@ -1067,6 +1076,7 @@ if _HAS_PYQT6:
                 self._has_shown = True
                 self._attach_backdrop()
                 if self._backdrop is None and self._backdrop_parent is not None:
+                    self._backdrop_parent.installEventFilter(self)
                     QTimer.singleShot(50, self._attach_backdrop)
                     QTimer.singleShot(180, self._attach_backdrop)
                 self.setWindowOpacity(0.0)
