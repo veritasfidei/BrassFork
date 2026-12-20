@@ -81,7 +81,7 @@ Clone or download the repository and double-click **`build_exe.bat`**. It automa
 
 ### Run From Source (Windows / Linux)
 ```bash
-git clone https://github.com/veritasfidei/BrassFork.git
+git clone [https://github.com/veritasfidei/BrassFork.git](https://github.com/veritasfidei/BrassFork.git)
 cd BrassFork
 pip install -r requirements.txt
 python pyqt_downloader.py
