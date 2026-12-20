@@ -6,7 +6,9 @@ and custom vector Minimize / Maximize / Close controls painted over a soft
 theme-matched gradient.
 """
 
+import gc
 import math
+import weakref
 
 from theme_manager import parse_color_rgba
 
@@ -160,6 +162,57 @@ def compute_titlebar_colors(spec: dict) -> dict:
         "menu_hover_text": _rgb_to_hex(text),
         "menu_hover_bg": menu_hover_rgba,
     }
+
+
+
+_DIALOG_ICON_CACHE = (None, None)
+_GC_RECLAIM_PENDING = False
+
+
+def _run_deferred_gc():
+    global _GC_RECLAIM_PENDING
+    _GC_RECLAIM_PENDING = False
+    try:
+        gc.collect(0)
+    except Exception:
+        pass
+
+
+def dispose_dialog(dialog, *, reclaim_memory: bool = True) -> None:
+    """Detach and schedule immediate C++ destruction of a finished modal dialog or menu.
+
+    Prevents closed parent-owned QDialog/QMenu instances and their backing stores
+    from accumulating in parent.children() across repeated open/close cycles.
+    """
+    global _GC_RECLAIM_PENDING
+    if dialog is None:
+        return
+    try:
+        if hasattr(dialog, "_release_resources"):
+            dialog._release_resources()
+    except Exception:
+        pass
+    try:
+        dialog.hide()
+    except Exception:
+        pass
+    try:
+        dialog.setParent(None)
+    except Exception:
+        pass
+    try:
+        dialog.deleteLater()
+    except Exception:
+        pass
+    if reclaim_memory and not _GC_RECLAIM_PENDING:
+        _GC_RECLAIM_PENDING = True
+        if _HAS_PYQT6:
+            try:
+                QTimer.singleShot(0, _run_deferred_gc)
+                return
+            except Exception:
+                pass
+        _run_deferred_gc()
 
 
 if _HAS_PYQT6:
@@ -802,6 +855,10 @@ if _HAS_PYQT6:
             layout.addWidget(self.close_btn, 0, Qt.AlignmentFlag.AlignTop)
 
         def _load_icon(self, icon_path: str):
+            global _DIALOG_ICON_CACHE
+            if icon_path and _DIALOG_ICON_CACHE[0] == icon_path and _DIALOG_ICON_CACHE[1] is not None:
+                self.icon_label.setPixmap(_DIALOG_ICON_CACHE[1])
+                return
             pm = QPixmap()
             if icon_path:
                 pm = QPixmap(icon_path)
@@ -816,6 +873,8 @@ if _HAS_PYQT6:
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )
+                if icon_path:
+                    _DIALOG_ICON_CACHE = (icon_path, scaled)
                 self.icon_label.setPixmap(scaled)
 
         def set_title_text(self, title: str):
@@ -964,14 +1023,18 @@ if _HAS_PYQT6:
             try:
                 if self._anim is not None:
                     self._anim.stop()
+                    self._anim.deleteLater()
             except Exception:
                 pass
+            self._anim = None
             try:
                 if self._target is not None:
                     self._target.removeEventFilter(self)
             except Exception:
                 pass
+            self._target = None
             self.hide()
+            self.setParent(None)
             self.deleteLater()
 
     class _DialogBorderOverlay(QWidget):
@@ -1033,7 +1096,12 @@ if _HAS_PYQT6:
             app = QApplication.instance()
             if app is not None:
                 app.installEventFilter(self._resize_helper)
-                self.destroyed.connect(lambda _=None, h=self._resize_helper, a=app: a.removeEventFilter(h))
+                _helper_ref = weakref.ref(self._resize_helper)
+                self.destroyed.connect(
+                    lambda _=None, href=_helper_ref, a=app: (
+                        a.removeEventFilter(href()) if href() is not None else None
+                    )
+                )
 
             self._border_overlay = _DialogBorderOverlay(self)
             self._border_overlay.raise_()
@@ -1137,13 +1205,40 @@ if _HAS_PYQT6:
                         app.removeEventFilter(helper)
                     except Exception:
                         pass
+                try:
+                    helper._window = None
+                except Exception:
+                    pass
                 self._resize_helper = None
 
-        def _finish_close_animation(self):
+        def _release_resources(self):
+            """Deterministically break animation/overlay/eventFilter references on close."""
             self._detach_resize_helper()
+            anim = getattr(self, "_fade_anim", None)
+            if anim is not None:
+                try:
+                    anim.stop()
+                    anim.deleteLater()
+                except Exception:
+                    pass
+                self._fade_anim = None
+            bp = getattr(self, "_backdrop_parent", None)
+            if bp is not None:
+                try:
+                    bp.removeEventFilter(self)
+                except Exception:
+                    pass
+                self._backdrop_parent = None
             if self._backdrop is not None:
-                self._backdrop.cleanup()
+                try:
+                    self._backdrop.cleanup()
+                except Exception:
+                    pass
                 self._backdrop = None
+            self._theme_spec = {}
+
+        def _finish_close_animation(self):
+            self._release_resources()
             super().done(self._pending_result if self._pending_result is not None else 0)
 
     class ThemedInfoDialog(ThemedModalDialog):

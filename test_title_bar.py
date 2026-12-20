@@ -116,5 +116,32 @@ class TestCustomTitleBarWidgets(unittest.TestCase):
         win.close()
 
 
+
+
+class TestDialogDisposal(unittest.TestCase):
+    def test_dispose_dialog_detaches_and_schedules_deletion(self):
+        from title_bar import dispose_dialog
+
+        calls = []
+
+        class _FakeDialog:
+            def _release_resources(self):
+                calls.append("release")
+
+            def hide(self):
+                calls.append("hide")
+
+            def setParent(self, p):
+                calls.append(("setParent", p))
+
+            def deleteLater(self):
+                calls.append("deleteLater")
+
+        dispose_dialog(_FakeDialog(), reclaim_memory=True)
+        self.assertEqual(calls, ["release", "hide", ("setParent", None), "deleteLater"])
+        # Safe no-op on None
+        dispose_dialog(None)
+
+
 if __name__ == "__main__":
     unittest.main()

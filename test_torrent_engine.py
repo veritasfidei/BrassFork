@@ -288,10 +288,19 @@ class TestTorrentEngine(unittest.TestCase):
             self.assertEqual(task.seeds, 9)
             self.assertEqual(task.status, "Downloading")
 
-            # Complete torrent with default seed_ratio_limit=0.0 stops seeding immediately
+            # Complete torrent with default seed_ratio_limit=1.0 seeds until 1:1 ratio
             handle = eng._handles[task.uid]
             handle._status.progress = 1.0
             handle._status.is_seeding = True
+            handle._status.total_done = 1_000_000
+            handle._status.all_time_download = 1_000_000
+            handle._status.all_time_upload = 250_000  # ratio 0.25 < 1.0
+            eng.poll_tasks([task])
+            self.assertEqual(task.status, "Seeding")
+            self.assertFalse(handle._status.paused)
+
+            # Once ratio hits 1.0 (1:1 fair share), seeding stops automatically
+            handle._status.all_time_upload = 1_000_000  # ratio 1.0 >= 1.0
             eng.poll_tasks([task])
             self.assertEqual(task.status, "Completed")
             self.assertTrue(handle._status.paused)
@@ -333,6 +342,10 @@ class TestTorrentEngine(unittest.TestCase):
         self.assertEqual(cleaned["seed_ratio_limit"], 50.0)
         self.assertTrue(cleaned["anonymous_mode"])
         self.assertTrue(cleaned["enable_dht"])
+        # Default ratio is 1.0 (1:1 fair share), while explicit 0.0 is preserved
+        self.assertEqual(sanitize_torrent_settings({})["seed_ratio_limit"], 1.0)
+        self.assertEqual(sanitize_torrent_settings({"seed_ratio_limit": None})["seed_ratio_limit"], 1.0)
+        self.assertEqual(sanitize_torrent_settings({"seed_ratio_limit": 0.0})["seed_ratio_limit"], 0.0)
 
     def test_update_torrent_config_applies_settings_and_pex_flags_live(self):
         lt = _FakeLibtorrent()

@@ -36,6 +36,9 @@ _WIN_RESERVED_NAMES = frozenset(
 )
 
 
+DEFAULT_SEED_RATIO_LIMIT = 1.0
+
+
 def default_torrent_settings() -> Dict[str, Any]:
     """Return hardened default BitTorrent security, privacy, and rate settings."""
     return {
@@ -57,7 +60,7 @@ def default_torrent_settings() -> Dict[str, Any]:
         "proxy_tracker_connections": True,
         "max_connections": 200,
         "upload_limit_mb_s": 0.0,       # 0.0 = unlimited
-        "seed_ratio_limit": 0.0,        # 0.0 = stop seeding immediately after completion
+        "seed_ratio_limit": DEFAULT_SEED_RATIO_LIMIT,  # 1.0 = standard 1:1 fair-share convention (0.0 = stop immediately)
     }
 
 
@@ -108,9 +111,12 @@ def sanitize_torrent_settings(raw: Optional[Dict[str, Any]] = None) -> Dict[str,
     except (TypeError, ValueError):
         cfg["upload_limit_mb_s"] = 0.0
     try:
-        cfg["seed_ratio_limit"] = round(max(0.0, min(50.0, float(cfg.get("seed_ratio_limit", 0.0) or 0.0))), 2)
+        raw_ratio = cfg.get("seed_ratio_limit", DEFAULT_SEED_RATIO_LIMIT)
+        if raw_ratio is None or raw_ratio == "":
+            raw_ratio = DEFAULT_SEED_RATIO_LIMIT
+        cfg["seed_ratio_limit"] = round(max(0.0, min(50.0, float(raw_ratio))), 2)
     except (TypeError, ValueError):
-        cfg["seed_ratio_limit"] = 0.0
+        cfg["seed_ratio_limit"] = DEFAULT_SEED_RATIO_LIMIT
 
     return cfg
 
@@ -1050,7 +1056,8 @@ class TorrentEngine:
 
     def _check_seeding_limit(self, task: Any, handle: Any) -> bool:
         """Pause and complete handle when seeding ratio limit is reached. Returns True if stopped."""
-        limit = max(0.0, float(self._torrent_config.get("seed_ratio_limit", 0.0) or 0.0))
+        raw_limit = self._torrent_config.get("seed_ratio_limit", DEFAULT_SEED_RATIO_LIMIT)
+        limit = DEFAULT_SEED_RATIO_LIMIT if raw_limit is None else max(0.0, float(raw_limit))
         if limit == 0.0 or task.ratio >= limit:
             try:
                 if handle is not None and handle.is_valid():

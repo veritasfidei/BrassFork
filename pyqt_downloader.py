@@ -161,6 +161,7 @@ import layout_manager
 import queue_manager
 from title_bar import (
     CustomTitleBar, FramelessResizeHelper, ThemedModalDialog, ThemedInfoDialog,
+    dispose_dialog,
     TopMenuBackdropCoordinator, WindowAnimator, install_menu_fade,
 )
 from theme_manager import (
@@ -712,6 +713,7 @@ from download_backends import (
 )
 from torrent_engine import (
     BATCH_ACTIVE_STATUSES,
+    DEFAULT_SEED_RATIO_LIMIT,
     BATCH_COMPLETED_STATUSES,
     LoopbackIpcServer,
     TORRENT_ACTIVE_STATUSES,
@@ -743,7 +745,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.2.3_01"
-INTERNAL_BUILD_NUMBER = 42
+INTERNAL_BUILD_NUMBER = 43
 
 
 def format_build_label(version: str = CURRENT_VERSION, build_number: int = INTERNAL_BUILD_NUMBER) -> str:
@@ -1849,22 +1851,28 @@ class DeveloperOptionsDialog(ThemedModalDialog):
         self._set_feedback("Update check triggered.")
 
     # --- Hidden / Triggered Dialog Launchers ---
+    def _run_modal(self, dlg):
+        try:
+            return dlg.exec()
+        finally:
+            dispose_dialog(dlg)
+
     def _open_chromium_missing(self):
-        ChromiumSetupDialog(
+        self._run_modal(ChromiumSetupDialog(
             parent=self,
             status_code="missing",
             detail="Triggered from Developer Options (simulated missing Chromium).",
-        ).exec()
+        ))
 
     def _open_chromium_corrupt(self):
-        ChromiumSetupDialog(
+        self._run_modal(ChromiumSetupDialog(
             parent=self,
             status_code="corrupt",
             detail="Triggered from Developer Options (simulated corrupt Chromium).",
-        ).exec()
+        ))
 
     def _open_bittorrent_setup(self):
-        BitTorrentSetupDialog(parent=self).exec()
+        self._run_modal(BitTorrentSetupDialog(parent=self))
 
     def _open_torrent_picker_preview(self):
         sample = {
@@ -1876,17 +1884,17 @@ class DeveloperOptionsDialog(ThemedModalDialog):
                 {"index": 2, "path": "Sample.Release.Pack.v1.0/data.part2.rar", "size": 771_155_904},
             ],
         }
-        TorrentFileSelectionDialog(sample, parent=self).exec()
+        self._run_modal(TorrentFileSelectionDialog(sample, parent=self))
 
     def _open_welcome_dialog(self):
-        WarningDialog(self.main_window.settings, self).exec()
+        self._run_modal(WarningDialog(self.main_window.settings, self))
 
     def _open_appearance_setup(self):
-        AppearanceSetupDialog(self.main_window, is_first_launch=True, parent=self).exec()
+        self._run_modal(AppearanceSetupDialog(self.main_window, is_first_launch=True, parent=self))
 
     def _open_full_first_boot(self):
-        WarningDialog(self.main_window.settings, self).exec()
-        AppearanceSetupDialog(self.main_window, is_first_launch=True, parent=self).exec()
+        self._run_modal(WarningDialog(self.main_window.settings, self))
+        self._run_modal(AppearanceSetupDialog(self.main_window, is_first_launch=True, parent=self))
 
     def _open_theme_studio_intro(self):
         if hasattr(self.main_window, "open_theme_studio_intro_dialog"):
@@ -2251,8 +2259,8 @@ class SettingsDialog(ThemedModalDialog):
         self.bt_seed_ratio_spin.setSingleStep(0.25)
         self.bt_seed_ratio_spin.setSpecialValueText("0.00 (Stop immediately)")
         self.bt_seed_ratio_spin.setToolTip(
-            "Automatically stop seeding once a torrent reaches this upload-to-download ratio. "
-            "0.00 stops seeding as soon as the download completes."
+            "Automatically stop seeding once a torrent reaches this upload-to-download ratio "
+            "(default 1.00 = 1:1 fair share). Set to 0.00 to stop immediately after completion."
         )
         limits_form.addRow("Stop Seeding at Ratio:", self.bt_seed_ratio_spin)
         bt_layout.addWidget(limits_group)
@@ -2453,7 +2461,10 @@ class SettingsDialog(ThemedModalDialog):
 
         self.bt_max_conns_spin.setValue(int(cfg.get("max_connections", 200)))
         self.bt_upload_limit_spin.setValue(float(cfg.get("upload_limit_mb_s", 0.0)))
-        self.bt_seed_ratio_spin.setValue(float(cfg.get("seed_ratio_limit", 0.0)))
+        _raw_ratio = cfg.get("seed_ratio_limit", DEFAULT_SEED_RATIO_LIMIT)
+        self.bt_seed_ratio_spin.setValue(
+            DEFAULT_SEED_RATIO_LIMIT if _raw_ratio is None else float(_raw_ratio)
+        )
 
     def _collect_bt_settings(self):
         dns_route = self.bt_proxy_dns_checkbox.isChecked()
@@ -4389,6 +4400,7 @@ class MainWindow(QMainWindow):
             dlg.exec()
         finally:
             _LIVE_DRAG_ACTIVE = False
+            dispose_dialog(dlg)
             self._bg_live_scratch = None
             dlg.hide()
             dlg.setParent(None)
@@ -4851,7 +4863,10 @@ class MainWindow(QMainWindow):
         hide_act.triggered.connect(lambda: self._toggle_panel_visibility(pid, False))
         menu.addAction(hide_act)
 
-        menu.exec(global_pos)
+        try:
+            menu.exec(global_pos)
+        finally:
+            dispose_dialog(menu)
 
     def set_customize_mode(self, enabled):
         self._customize_mode = bool(enabled)
@@ -5025,12 +5040,19 @@ class MainWindow(QMainWindow):
 
     def open_chromium_setup_dialog(self, status_code: str = "missing", detail: str = ""):
         dlg = ChromiumSetupDialog(parent=self, status_code=status_code, detail=detail)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dispose_dialog(dlg)
 
     def open_bittorrent_setup_dialog(self):
         dlg = BitTorrentSetupDialog(parent=self)
-        dlg.exec()
-        if dlg.dont_show_again and not self.settings.get("hide_bittorrent_prompt", False):
+        try:
+            dlg.exec()
+            dont_show = bool(dlg.dont_show_again)
+        finally:
+            dispose_dialog(dlg)
+        if dont_show and not self.settings.get("hide_bittorrent_prompt", False):
             self.settings["hide_bittorrent_prompt"] = True
             save_settings(self.settings)
 
@@ -5081,8 +5103,12 @@ class MainWindow(QMainWindow):
             on_open_studio_fn=self.open_theme_studio,
             parent=self,
         )
-        dlg.exec()
-        if getattr(dlg, "open_requested", False) and not getattr(self, "_closing", False):
+        try:
+            dlg.exec()
+            open_req = bool(getattr(dlg, "open_requested", False))
+        finally:
+            dispose_dialog(dlg)
+        if open_req and not getattr(self, "_closing", False):
             QTimer.singleShot(80, self.open_theme_studio)
 
     def _maybe_show_first_launch_setup(self):
@@ -5092,10 +5118,15 @@ class MainWindow(QMainWindow):
 
     def open_appearance_setup_dialog(self, is_first_launch=False):
         dlg = AppearanceSetupDialog(self, is_first_launch=is_first_launch, parent=self)
-        accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        try:
+            accepted = dlg.exec() == QDialog.DialogCode.Accepted
+            chosen_theme = dlg.selected_theme if accepted else None
+            chosen_layout = getattr(dlg, "selected_layout", None) if accepted else None
+        finally:
+            dispose_dialog(dlg)
         if accepted:
-            self.switch_theme(dlg.selected_theme)
-            self.apply_layout_preset(dlg.selected_layout, save=True)
+            self.switch_theme(chosen_theme)
+            self.apply_layout_preset(chosen_layout, save=True)
             self.set_separate_completed_downloads(dlg.selected_separate_completed, save=True)
         if is_first_launch or accepted:
             self.settings["first_launch_setup_done"] = True
@@ -5374,7 +5405,7 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         selected_for_menu = self.get_selected_tasks()
         if selected_for_menu:
-            autostart_act = QAction("Auto-Start on Launch", self)
+            autostart_act = QAction("Auto-Start on Launch", menu)
             autostart_act.setCheckable(True)
             autostart_act.setChecked(all(getattr(t, "auto_start", False) for t in selected_for_menu))
             autostart_act.triggered.connect(self.toggle_autostart_selected)
@@ -5384,22 +5415,25 @@ class MainWindow(QMainWindow):
         torrent_selected = [t for t in selected_for_menu if getattr(t, "backend_type", "http") == "torrent"]
         if torrent_selected:
             menu.addSeparator()
-            stop_seed_act = QAction("Stop Seeding", self)
+            stop_seed_act = QAction("Stop Seeding", menu)
             stop_seed_act.setEnabled(any(t.status == "Seeding" for t in torrent_selected))
             stop_seed_act.triggered.connect(self.stop_seeding_selected)
             menu.addAction(stop_seed_act)
 
-            copy_hash_act = QAction("Copy Info Hash", self)
+            copy_hash_act = QAction("Copy Info Hash", menu)
             copy_hash_act.setEnabled(any(bool((getattr(t, "info_hash", "") or "").strip()) for t in torrent_selected))
             copy_hash_act.triggered.connect(self.copy_info_hash_selected)
             menu.addAction(copy_hash_act)
 
-            remove_del_act = QAction("Remove && Delete Files...", self)
+            remove_del_act = QAction("Remove && Delete Files...", menu)
             remove_del_act.triggered.connect(self.remove_and_delete_selected_torrents)
             menu.addAction(remove_del_act)
         menu.addSeparator()
         menu.addAction("Delete", self.delete_selected)
-        menu.exec(self.tree.viewport().mapToGlobal(position))
+        try:
+            menu.exec(self.tree.viewport().mapToGlobal(position))
+        finally:
+            dispose_dialog(menu)
 
     def open_queue_manager(self):
         if not self.tasks:
@@ -5411,7 +5445,10 @@ class MainWindow(QMainWindow):
                 parent=self,
                 min_width=420,
             )
-            dlg.exec()
+            try:
+                dlg.exec()
+            finally:
+                dispose_dialog(dlg)
             return
 
         dlg = queue_manager.QueueManagerDialog(
@@ -5421,12 +5458,15 @@ class MainWindow(QMainWindow):
             icon_path=self._resolve_dialog_icon_path(),
             parent=self,
         )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            self.apply_queue_order(
-                dlg.result_folder_order,
-                dlg.result_files_by_folder,
-                sort_mode=dlg.result_sort_mode,
-            )
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self.apply_queue_order(
+                    dlg.result_folder_order,
+                    dlg.result_files_by_folder,
+                    sort_mode=dlg.result_sort_mode,
+                )
+        finally:
+            dispose_dialog(dlg)
 
     def apply_queue_order(self, folder_order, files_by_folder, sort_mode="manual"):
         """Apply macro folder order and micro per-folder file order to both self.tasks and self.tree."""
@@ -5676,11 +5716,17 @@ class MainWindow(QMainWindow):
             parent=self,
             min_width=460,
         )
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dispose_dialog(dlg)
 
     def open_developer_options_dialog(self, parent=None):
         dlg = DeveloperOptionsDialog(self, parent=parent or self)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dispose_dialog(dlg)
 
     def show_about_dialog(self):
         html = (
@@ -5742,7 +5788,10 @@ class MainWindow(QMainWindow):
             dev_act = QAction("Developer Options...", menu)
             dev_act.triggered.connect(lambda: self.open_developer_options_dialog(parent=dlg))
             menu.addAction(dev_act)
-            menu.exec(source_widget.mapToGlobal(local_pos))
+            try:
+                menu.exec(source_widget.mapToGlobal(local_pos))
+            finally:
+                dispose_dialog(menu)
 
         for _target in (
             dlg,
@@ -5757,17 +5806,26 @@ class MainWindow(QMainWindow):
                     lambda pos, w=_target: _show_about_context_menu(pos, w)
                 )
 
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dispose_dialog(dlg)
 
     def show_warning_dialog(self):
         dialog = WarningDialog(self.settings, self)
-        dialog.exec()
+        try:
+            dialog.exec()
+        finally:
+            dispose_dialog(dialog)
         save_settings(self.settings)
 
     def show_warning_dialog_manual(self):
         dialog = WarningDialog(self.settings, self)
-        dialog.dont_show_checkbox.setChecked(not self.settings.get("show_warning_dialog", True))
-        dialog.exec()
+        try:
+            dialog.dont_show_checkbox.setChecked(not self.settings.get("show_warning_dialog", True))
+            dialog.exec()
+        finally:
+            dispose_dialog(dialog)
         save_settings(self.settings)
 
     def _has_active_downloads_or_browser(self) -> bool:
@@ -6102,10 +6160,15 @@ class MainWindow(QMainWindow):
 
     def open_settings_dialog(self):
         dialog = SettingsDialog(self.settings, self)
-        if dialog.exec():
+        try:
+            accepted = bool(dialog.exec())
+            updated = dialog.get_updated_settings() if accepted else None
+        finally:
+            dispose_dialog(dialog)
+        if accepted and updated is not None:
             # Merge (not replace) so keys the dialog doesn't manage — e.g. the
             # off-peak "schedule" — are preserved.
-            self.settings.update(dialog.get_updated_settings())
+            self.settings.update(updated)
             save_settings(self.settings)
             self.switch_theme(self.settings.get("theme", "Dark"))
             self.max_workers = self.settings.get("max_workers", 3)
@@ -6216,9 +6279,12 @@ class MainWindow(QMainWindow):
 
     def _open_scheduler(self, targets, scope_label):
         dialog = DownloadSchedulerDialog(self.schedule, scope_label, self)
-        if not dialog.exec():
-            return
-        self.schedule = dialog.get_schedule()
+        try:
+            if not dialog.exec():
+                return
+            self.schedule = dialog.get_schedule()
+        finally:
+            dispose_dialog(dialog)
         # None => whole queue; a list of task uids => only those downloads.
         self.schedule["targets"] = targets
         self.settings["schedule"] = self.schedule
@@ -6529,8 +6595,12 @@ class MainWindow(QMainWindow):
         if is_libtorrent_installed():
             return True
         dlg = BitTorrentSetupDialog(self)
-        dlg.exec()
-        if dlg.dont_show_again_checked():
+        try:
+            dlg.exec()
+            dont_show = dlg.dont_show_again_checked()
+        finally:
+            dispose_dialog(dlg)
+        if dont_show:
             self.settings["hide_bittorrent_prompt"] = True
             save_settings(self.settings)
         return is_libtorrent_installed()
@@ -6568,9 +6638,12 @@ class MainWindow(QMainWindow):
         selected_indices = None
         if len(info.get("files") or []) > 1:
             picker = TorrentFileSelectionDialog(info, parent=self)
-            if not picker.exec():
-                return False
-            selected_indices = picker.get_selected_indices()
+            try:
+                if not picker.exec():
+                    return False
+                selected_indices = picker.get_selected_indices()
+            finally:
+                dispose_dialog(picker)
             if not selected_indices:
                 return False
 
@@ -6858,14 +6931,17 @@ class MainWindow(QMainWindow):
             button_box.rejected.connect(dialog.reject)
             layout.addWidget(button_box)
             
-            if dialog.exec() == QDialog.DialogCode.Accepted:
-                delete_files = file_checkbox.isChecked()
-                if dont_ask_checkbox.isChecked():
-                    self.settings["skip_delete_confirmation"] = True
-                    self.skip_delete_checkbox.setChecked(True) if hasattr(self, 'skip_delete_checkbox') else None
-                    save_settings(self.settings)
-            else:
-                return # Cancelled
+            try:
+                if dialog.exec() == QDialog.DialogCode.Accepted:
+                    delete_files = file_checkbox.isChecked()
+                    if dont_ask_checkbox.isChecked():
+                        self.settings["skip_delete_confirmation"] = True
+                        self.skip_delete_checkbox.setChecked(True) if hasattr(self, 'skip_delete_checkbox') else None
+                        save_settings(self.settings)
+                else:
+                    return # Cancelled
+            finally:
+                dispose_dialog(dialog)
                 
         # Proceed with deletion
         for task in tasks_to_delete:
@@ -6979,7 +7055,11 @@ class MainWindow(QMainWindow):
         body_layout.addLayout(btn_row)
         cancel_btn.setFocus()
 
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        try:
+            accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        finally:
+            dispose_dialog(dlg)
+        if not accepted:
             return
 
         for task in selected:
