@@ -1,3 +1,4 @@
+import sys
 """Custom frameless integrated title bar for BrassFork.
 
 Replaces the native Windows title bar with a sleek GitHub Desktop-style unified
@@ -1297,3 +1298,142 @@ if _HAS_PYQT6:
                 backdrop_coordinator=backdrop_coordinator,
             )
         return menu._brassfork_fade_ctrl
+
+
+# ---------------------------------------------------------------------------
+# Native Windows DWM Animations (Open / Close / Minimize / Maximize / Shadow)
+# ---------------------------------------------------------------------------
+WM_NCCALCSIZE = 0x0083
+_WS_THICKFRAME = 0x00040000
+_WS_CAPTION = 0x00C00000
+_WS_MINIMIZEBOX = 0x00020000
+_WS_MAXIMIZEBOX = 0x00010000
+_WS_SYSMENU = 0x00080000
+_WS_CLIPCHILDREN = 0x02000000
+_GWL_STYLE = -16
+_SWP_FRAMECHANGED = 0x0020
+_SWP_NOMOVE = 0x0002
+_SWP_NOSIZE = 0x0001
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
+_MONITOR_DEFAULTTONEAREST = 0x00000002
+
+
+def enable_win32_dwm_animations(hwnd: int) -> bool:
+    """Restore native Windows DWM open/close/minimize/maximize animations and shadow
+    on a frameless Qt window without showing the native OS title bar (paired with
+    handle_win32_nccalcsize in nativeEvent)."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        dwmapi = ctypes.windll.dwmapi
+
+        style = user32.GetWindowLongW(wintypes.HWND(hwnd), _GWL_STYLE)
+        new_style = (
+            style
+            | _WS_THICKFRAME
+            | _WS_CAPTION
+            | _WS_MINIMIZEBOX
+            | _WS_MAXIMIZEBOX
+            | _WS_SYSMENU
+            | _WS_CLIPCHILDREN
+        )
+        user32.SetWindowLongW(wintypes.HWND(hwnd), _GWL_STYLE, new_style)
+
+        class _MARGINS(ctypes.Structure):
+            _fields_ = [
+                ("cxLeftWidth", ctypes.c_int),
+                ("cxRightWidth", ctypes.c_int),
+                ("cyTopHeight", ctypes.c_int),
+                ("cyBottomHeight", ctypes.c_int),
+            ]
+
+        # 1px top/bottom/left/right glass margin restores DWM drop shadow & animations
+        margins = _MARGINS(1, 1, 1, 1)
+        dwmapi.DwmExtendFrameIntoClientArea(wintypes.HWND(hwnd), ctypes.byref(margins))
+
+        # Request crisp native rounded corners on Windows 11 (silently ignored on Win10)
+        try:
+            corner_pref = ctypes.c_int(2)  # DWMWCP_ROUND
+            dwmapi.DwmSetWindowAttribute(
+                wintypes.HWND(hwnd),
+                33,  # DWMWA_WINDOW_CORNER_PREFERENCE
+                ctypes.byref(corner_pref),
+                ctypes.sizeof(corner_pref),
+            )
+        except Exception:
+            pass
+
+        user32.SetWindowPos(
+            wintypes.HWND(hwnd),
+            None,
+            0,
+            0,
+            0,
+            0,
+            _SWP_FRAMECHANGED | _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def handle_win32_nccalcsize(event_type, message):
+    """Handle Windows WM_NCCALCSIZE so the OS title bar stays hidden while DWM
+    animations remain active. Clamps maximized geometry to the monitor work area."""
+    if sys.platform != "win32":
+        return False, 0
+    try:
+        if bytes(event_type) not in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            return False, 0
+        import ctypes
+        from ctypes import wintypes
+
+        class _MSG(ctypes.Structure):
+            _fields_ = [
+                ("hwnd", wintypes.HWND),
+                ("message", wintypes.UINT),
+                ("wParam", wintypes.WPARAM),
+                ("lParam", wintypes.LPARAM),
+                ("time", wintypes.DWORD),
+                ("pt", wintypes.POINT),
+            ]
+
+        msg = _MSG.from_address(int(message))
+        if msg.message != WM_NCCALCSIZE or not msg.wParam:
+            return False, 0
+
+        class _NCCALCSIZE_PARAMS(ctypes.Structure):
+            _fields_ = [
+                ("rgrc", wintypes.RECT * 3),
+                ("lppos", ctypes.c_void_p),
+            ]
+
+        user32 = ctypes.windll.user32
+        if user32.IsZoomed(msg.hwnd):
+            class _MONITORINFO(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.DWORD),
+                    ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT),
+                    ("dwFlags", wintypes.DWORD),
+                ]
+
+            hmon = user32.MonitorFromWindow(msg.hwnd, _MONITOR_DEFAULTTONEAREST)
+            if hmon:
+                mi = _MONITORINFO()
+                mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                    params = _NCCALCSIZE_PARAMS.from_address(msg.lParam)
+                    params.rgrc[0].left = mi.rcWork.left
+                    params.rgrc[0].top = mi.rcWork.top
+                    params.rgrc[0].right = mi.rcWork.right
+                    params.rgrc[0].bottom = mi.rcWork.bottom
+
+        return True, 0
+    except Exception:
+        return False, 0

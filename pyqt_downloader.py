@@ -126,7 +126,11 @@ from PyQt6.QtCore import (
 from theme_styles import DARK_THEME_QSS, LIGHT_THEME_QSS
 import layout_manager
 import queue_manager
-from title_bar import CustomTitleBar, FramelessResizeHelper, ThemedModalDialog, ThemedInfoDialog, TopMenuBackdropCoordinator, install_menu_fade
+from title_bar import (
+    CustomTitleBar, FramelessResizeHelper, ThemedModalDialog, ThemedInfoDialog,
+    TopMenuBackdropCoordinator, install_menu_fade,
+    enable_win32_dwm_animations, handle_win32_nccalcsize,
+)
 import integrity
 from theme_manager import (
     BUILTIN_THEMES, get_active_theme, set_active_theme,
@@ -2879,6 +2883,7 @@ class MainWindow(QMainWindow):
             | Qt.WindowType.WindowMinimizeButtonHint
             | Qt.WindowType.WindowMaximizeButtonHint
         )
+        enable_win32_dwm_animations(int(self.winId()))
         self.resize(1000, 650)
         self.custom_title_bar = None
         self._resize_helper = FramelessResizeHelper(self)
@@ -3099,6 +3104,12 @@ class MainWindow(QMainWindow):
         self._force_quit = True
         self.close()
 
+    def nativeEvent(self, eventType, message):
+        handled, result = handle_win32_nccalcsize(eventType, message)
+        if handled:
+            return True, result
+        return super().nativeEvent(eventType, message)
+
     def closeEvent(self, event):
         if (
             not self._force_quit
@@ -3139,10 +3150,6 @@ class MainWindow(QMainWindow):
                 self._tray_icon.hide()
             except Exception:
                 pass
-        self.hide()
-        _app_pre = QApplication.instance()
-        if _app_pre is not None:
-            _app_pre.processEvents()
         if getattr(self, "_ipc_server", None) is not None:
             try:
                 self._ipc_server.stop()
