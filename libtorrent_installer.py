@@ -9,6 +9,9 @@ and activates it in-process without requiring an app restart.
 from __future__ import annotations
 
 import importlib
+import importlib.util
+import tempfile
+import urllib.request
 import json
 import logging
 import os

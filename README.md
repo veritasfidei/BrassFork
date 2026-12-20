@@ -1,10 +1,10 @@
 <div align="center">
   <img src="BrassFork.png" alt="BrassFork Logo" width="110" />
   <h1>BrassFork</h1>
-  <p>A desktop bulk downloader for FuckingFast, DataNodes, FileKeeper, BZZHR, and direct links.</p>
+  <p>A desktop bulk downloader for FuckingFast, DataNodes, FileKeeper, BZZHR, direct links, and optional BitTorrent (<code>.torrent</code> / <code>magnet:</code>).</p>
   <p>
     <a href="https://github.com/veritasfidei/BrassFork/releases">
-      <img src="https://img.shields.io/badge/release-v1.0.2.3-d4a24c?style=for-the-badge" alt="Release v1.0.2.3" />
+      <img src="https://img.shields.io/badge/release-v1.0.2.3__01-d4a24c?style=for-the-badge" alt="Release v1.0.2.3_01" />
     </a>
     <a href="LICENSE">
       <img src="https://img.shields.io/badge/license-GPL--3.0-22c55e?style=for-the-badge" alt="License GPL-3.0" />
@@ -58,6 +58,11 @@
 - Built-in **Download Queue Manager** (**Manage Queue** or **File → Manage Queue Order...**) lets you drag-and-drop folders and individual parts into any order, or auto-sort them.
 - Toggleable **Completed** divider keeps finished downloads tucked below active ones instead of cluttering the queue.
 
+### Optional BitTorrent Support (`libtorrent >= 2.1.3`)
+- **Slim On-Demand Install**: `libtorrent` is never bundled in the installer. Paste a `magnet:` link or drop a `.torrent` file (or open **File → Settings → BitTorrent**) to install it directly from PyPI into your user folder.
+- **Privacy & Security Hardening**: VPN / network interface kill-switch binding (`bind_interface`), forced MSE/PE transport encryption, SOCKS5/HTTP proxy support with DNS-leak prevention enabled by default, anonymous mode, and path-traversal/symlink guards.
+- **Fair-Share Seeding & Queue Integration**: Defaults to a **1.00 (1:1)** seeding ratio (customizable up to 50.00 or 0.00 to stop immediately), displays inline swarm stats (`peers/seeds`, upload speed, ratio tooltips) without adding extra columns, supports file selection for multi-file torrents, and integrates directly with BrassFork's integrity verification and 7-Zip extraction pipeline.
+
 ### Archive Integrity Verification
 - Right-click any completed file or folder and click **Verify Integrity** (or enable **Auto-verify archive integrity after download** in **File → Settings**).
 - Checks file sizes, archive headers (RAR4, RAR5, ZIP, 7z), and full CRC integrity via `7z` without extracting anything to disk.
@@ -77,7 +82,7 @@
 ## Installation
 
 ### Windows Installer
-Download **BrassFork-1.0.2.3-Setup.exe** from the [Releases](https://github.com/veritasfidei/BrassFork/releases) page and run it. On first launch, BrassFork prompts to download the latest Chromium build automatically into your user folder.
+Download **BrassFork-1.0.2.3_01-Setup.exe** from the [Releases](https://github.com/veritasfidei/BrassFork/releases) page and run it. On first launch, BrassFork prompts to download the latest Chromium build automatically into your user folder.
 
 ### From Source
 ```bash

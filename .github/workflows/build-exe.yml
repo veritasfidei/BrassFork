@@ -25,7 +25,7 @@ jobs:
 
       - name: Build with PyInstaller
         run: >
-          pyinstaller --noconfirm --clean --noconsole --onedir --icon="BrassFork.ico"
+          pyinstaller --noconfirm --clean --noconsole --onedir --optimize 2 --icon="BrassFork.ico"
           --add-binary "7z.exe;." --add-binary "7z.dll;."
           --add-data "BrassFork.ico;." --add-data "BrassFork.png;."
           --add-data "theme_assets;theme_assets" --add-data "themes;themes"
@@ -38,19 +38,40 @@ jobs:
           --exclude-module "PIL" --exclude-module "Pillow"
           --exclude-module "tkinter" --exclude-module "unittest"
           --exclude-module "pytest" --exclude-module "PyQt6.QtPdf"
-          --exclude-module "PyQt6.QtNetwork"
+          --exclude-module "PyQt6.QtNetwork" --exclude-module "PyQt6.QtSql"
+          --exclude-module "PyQt6.QtTest" --exclude-module "PyQt6.QtXml"
+          --exclude-module "PyQt6.QtMultimedia" --exclude-module "PyQt6.QtOpenGL"
+          --exclude-module "PyQt6.QtQml" --exclude-module "PyQt6.QtQuick"
+          --exclude-module "PyQt6.QtSvg" --exclude-module "PyQt6.QtDesigner"
+          --exclude-module "PyQt6.QtHelp" --exclude-module "PyQt6.QtDBus"
+          --exclude-module "PyQt6.QtPrintSupport" --exclude-module "PyQt6.QtWebSockets"
+          --exclude-module "PyQt6.QtWebEngineCore" --exclude-module "PyQt6.QtWebEngineWidgets" --exclude-module "PyQt6.QtWebEngineQuick" --exclude-module "PyQt6.QtWebChannel" --exclude-module "PyQt6.QtQuickWidgets" --exclude-module "PyQt6.QtQuick3D" --exclude-module "PyQt6.Qt3DCore" --exclude-module "PyQt6.Qt3DRender" --exclude-module "PyQt6.Qt3DInput" --exclude-module "PyQt6.Qt3DLogic" --exclude-module "PyQt6.Qt3DExtras" --exclude-module "PyQt6.QtBluetooth" --exclude-module "PyQt6.QtPositioning" --exclude-module "PyQt6.QtLocation" --exclude-module "PyQt6.QtSensors" --exclude-module "PyQt6.QtSerialPort" --exclude-module "PyQt6.QtNfc" --exclude-module "PyQt6.QtCharts" --exclude-module "PyQt6.QtDataVisualization" --exclude-module "PyQt6.QtMultimediaWidgets" --exclude-module "PyQt6.QtOpenGLWidgets" --exclude-module "PyQt6.QtSvgWidgets" --exclude-module "PyQt6.QtPdfWidgets" --exclude-module "PyQt6.QtRemoteObjects" --exclude-module "PyQt6.QtStateMachine" --exclude-module "PyQt6.QtSpatialAudio" --exclude-module "PyQt6.QtTextToSpeech" --exclude-module "PyQt6.QtScxml"
           --name "BrassFork" pyqt_downloader.py
 
       - name: Verify bundle is complete
         shell: pwsh
         run: |
-          if (-not (Test-Path 'dist\BrassFork\BrassFork.exe')) {
-            Write-Error 'Bundle incomplete: BrassFork.exe missing.'; exit 1
+          $required = @(
+            'dist\BrassFork\BrassFork.exe',
+            'dist\BrassFork\_internal\7z.exe',
+            'dist\BrassFork\_internal\7z.dll',
+            'dist\BrassFork\_internal\BrassFork.ico',
+            'dist\BrassFork\_internal\BrassFork.png',
+            'dist\BrassFork\_internal\theme_assets',
+            'dist\BrassFork\_internal\themes'
+          )
+          foreach ($item in $required) {
+            if (-not (Test-Path $item)) {
+              Write-Error "Bundle incomplete: $item missing."; exit 1
+            }
           }
           if (-not (Get-ChildItem 'dist\BrassFork\_internal' -Filter 'curl_cffi-*.dist-info' -Directory -ErrorAction SilentlyContinue)) {
             Write-Error 'Bundle incomplete: curl_cffi metadata (.dist-info) missing.'; exit 1
           }
-          Write-Host 'Bundle verified: BrassFork.exe + curl_cffi metadata present (slim build).'
+          if (Get-ChildItem 'dist\BrassFork' -Recurse -Filter '*libtorrent*' -ErrorAction SilentlyContinue) {
+            Write-Error 'Slim build violation: libtorrent should not be bundled.'; exit 1
+          }
+          Write-Host 'Bundle verified: BrassFork.exe, 7z, themes, metadata present and libtorrent excluded (slim build).'
 
       - name: Zip distribution
         shell: pwsh

@@ -93,11 +93,6 @@ class DownloadBackend(ABC):
     def remove_task(self, task: Any, delete_files: bool = False) -> None:
         """Detach a task from this backend (and optionally remove local files)."""
 
-    def is_task_seeding(self, task: Any) -> bool:
-        if self._engine is not None and hasattr(self._engine, "is_task_seeding"):
-            return bool(self._engine.is_task_seeding(task))
-        return False
-
     def stop_seeding(self, task: Any) -> bool:
         """Stop seeding a completed task while keeping local files (no-op for HTTP)."""
         return False
@@ -275,6 +270,11 @@ class TorrentDownloadBackend(DownloadBackend):
             task.upload_speed = 0.0
             task.status = "Completed"
             return True
+        return False
+
+    def is_task_seeding(self, task: Any) -> bool:
+        if self._engine is not None and hasattr(self._engine, "is_task_seeding"):
+            return bool(self._engine.is_task_seeding(task))
         return False
 
     def remove_task(self, task: Any, delete_files: bool = False) -> None:

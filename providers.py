@@ -125,7 +125,7 @@ def _make_no_redirect_handler():
     class _NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             return None
-    return _make_no_redirect_handler()
+    return _NoRedirect()
 
 
 def resolve_form_link(link, sleep=time.sleep, timeout=30):
@@ -171,7 +171,7 @@ def resolve_form_link(link, sleep=time.sleep, timeout=30):
         "method_free": info.get("method") or "Free download",
         "down_direct": "1",
     }).encode()
-    poster = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), _NoRedirect)
+    poster = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), _make_no_redirect_handler())
     request = urllib.request.Request(page_url, data=form, headers={**headers, "Referer": page_url})
     try:
         with poster.open(request, timeout=timeout) as r:

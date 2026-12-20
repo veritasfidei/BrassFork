@@ -2,6 +2,18 @@
 
 All notable changes to **BrassFork** (and its upstream **SilverSpoon** foundation by **billysams21**) are documented in this file.
 
+## [BrassFork v1.0.2.3_01] - 2026-12-20
+
+### Added
+* **Optional BitTorrent Engine (`torrent_engine.py`, `download_backends.py`, `libtorrent_installer.py`)**: Full native BitTorrent support powered by on-demand `libtorrent >= 2.1.3` installed from PyPI into `%LOCALAPPDATA%\BrassFork\extensions\` (never bundled in the slim executable or installer).
+* **BitTorrent Privacy & Security Hardening**: Network/VPN interface kill-switch binding (`bind_interface`), MSE/PE transport encryption (`required` by default), SOCKS5/HTTP proxy with DNS-leak prevention (`proxy_hostnames`, `proxy_peer_connections`, `proxy_tracker_connections`), anonymous mode, single-instance authenticated loopback IPC for `.torrent` / `magnet:` launches, Windows HKCU default-app registration (also integrated into `BrassFork.iss`), and strict path-traversal/symlink/NTFS-ADS validation.
+* **Seeding, Swarm Telemetry & Post-Processing Harmony**: Defaults to a **1.00 (1:1)** fair-share seeding ratio (configurable in **File → Settings → BitTorrent**), displays inline swarm stats and tooltips with zero extra queue columns, adds right-click **Stop Seeding**, **Copy Info Hash**, and themed **Remove & Delete Files…** confirmation, and connects completed/seeding torrents to **Verify Integrity** (trusting SHA-1/SHA-256 piece hashes + on-disk verification) and symlink-safe nested **7-Zip extraction** (with Zip Slip protection and `-aos` seeding-safe extraction).
+* **Developer Options & Internal Build Numbering**: Right-click inside **About BrassFork** for **Developer Options…** (on-demand launchers for setup/triggered dialogs, live runtime/RAM diagnostics, and internal build tracking displayed in both **About BrassFork** and **Developer Options**).
+
+### Performance & Fixes
+* **Dialog & Context-Menu Memory Hygiene (`title_bar.py`, `pyqt_downloader.py`)**: Added deterministic modal/menu disposal (`dispose_dialog`, `_release_resources`), weakref-safe resize helper cleanup, cached 18×18 dialog title-bar icons, and proper menu-owned `QAction`s so RAM stays flat across repeated dialog opens.
+* **Runtime & Shutdown Hardening**: Fixed missing `urllib.request`/`tempfile`/`importlib.util` imports in `libtorrent_installer.py`, fixed `providers.py` no-redirect handler recursion, fixed `TorrentDownloadBackend.is_task_seeding()` override, fixed `bind_interface` + authenticated proxy detection in the VPN status indicator, added missing `math` import for the schedule clock painter, ensured all timers and active extractions stop cleanly on exit, and hardened slim PyInstaller excludes across `build_exe.bat` and CI.
+
 ## [BrassFork v1.0.2.3] - 2026-12-19
 
 ### Added

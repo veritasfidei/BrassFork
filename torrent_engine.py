@@ -654,12 +654,13 @@ def compute_vpn_indicator_state(
     rather than a false "warn"/"VPN: Offline" flash.
     """
     cfg = sanitize_torrent_settings(torrent_settings)
-    iface = (cfg.get("network_interface") or "").strip()
+    iface = (cfg.get("bind_interface") or cfg.get("network_interface") or "").strip()
     proxy_type = (cfg.get("proxy_type") or "none").strip().lower()
     proxy_host = (cfg.get("proxy_host") or "").strip()
     proxy_port = int(cfg.get("proxy_port", 0) or 0)
-    has_proxy = proxy_type in ("socks5", "http") and bool(proxy_host)
-    proxy_label = f"{proxy_type.upper()} ({proxy_host}:{proxy_port})" if has_proxy else ""
+    has_proxy = proxy_type in ("socks5", "socks5_pw", "http", "http_pw") and bool(proxy_host)
+    proxy_display = proxy_type.replace("_pw", "").upper() if has_proxy else ""
+    proxy_label = f"{proxy_display} ({proxy_host}:{proxy_port})" if has_proxy else ""
 
     if not iface and not has_proxy:
         return {"visible": False, "text": "", "level": "hidden", "tooltip": ""}
@@ -667,7 +668,7 @@ def compute_vpn_indicator_state(
     if not iface and has_proxy:
         return {
             "visible": True,
-            "text": f"Proxy: {proxy_type.upper()}",
+            "text": f"Proxy: {proxy_display}",
             "level": "info",
             "tooltip": f"BitTorrent proxy active: {proxy_label}",
         }

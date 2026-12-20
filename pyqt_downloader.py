@@ -6,6 +6,7 @@ import threading
 import re
 import subprocess
 import json
+import math
 import logging
 import logging.handlers
 import tempfile
@@ -745,7 +746,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.2.3_01"
-INTERNAL_BUILD_NUMBER = 43
+INTERNAL_BUILD_NUMBER = 44
 
 
 def format_build_label(version: str = CURRENT_VERSION, build_number: int = INTERNAL_BUILD_NUMBER) -> str:
@@ -1317,6 +1318,9 @@ class ChromiumSetupDialog(ThemedModalDialog):
         super().closeEvent(event)
 
 
+_ACTIVE_INSTALL_WORKERS = set()
+
+
 class BitTorrentSetupDialog(ThemedModalDialog):
     """Optional setup prompt offering on-demand BitTorrent support."""
 
@@ -1395,7 +1399,9 @@ class BitTorrentSetupDialog(ThemedModalDialog):
         self.progress_bar.setRange(0, 0)
         self.status_label.setText("Starting download...")
 
-        self._worker = LibtorrentInstallWorker(parent=self)
+        self._worker = LibtorrentInstallWorker(parent=None)
+        _ACTIVE_INSTALL_WORKERS.add(self._worker)
+        self._worker.finished.connect(lambda w=self._worker: (_ACTIVE_INSTALL_WORKERS.discard(w), w.deleteLater()))
         self._worker.progress_changed.connect(self._on_progress)
         self._worker.install_succeeded.connect(self._on_succeeded)
         self._worker.install_failed.connect(self._on_failed)
@@ -3686,11 +3692,20 @@ class MainWindow(QMainWindow):
         save_history(self.tasks)
         save_settings(self.settings)
         offpeak.allow_sleep()
-        if getattr(self, "_vpn_poll_timer", None) is not None:
-            try:
-                self._vpn_poll_timer.stop()
-            except Exception:
-                pass
+        for _tname in (
+            "timer",
+            "sched_timer",
+            "_chromium_check_timer",
+            "_settings_save_timer",
+            "_history_save_timer",
+            "_vpn_poll_timer",
+        ):
+            _tmr = getattr(self, _tname, None)
+            if _tmr is not None:
+                try:
+                    _tmr.stop()
+                except Exception:
+                    pass
         if hasattr(self, "backend_registry"):
             self.backend_registry.shutdown_all()
         if self._turnstile_solver is not None:
@@ -5580,7 +5595,7 @@ class MainWindow(QMainWindow):
 
     def trigger_history_save(self):
         if not hasattr(self, '_history_save_timer'):
-            self._history_save_timer = QTimer()
+            self._history_save_timer = QTimer(self)
             self._history_save_timer.setSingleShot(True)
             self._history_save_timer.timeout.connect(lambda: save_history(self.tasks))
         QMetaObject.invokeMethod(self._history_save_timer, "start", Qt.ConnectionType.QueuedConnection, Q_ARG(int, 500))
@@ -5731,13 +5746,16 @@ class MainWindow(QMainWindow):
     def show_about_dialog(self):
         html = (
             f"<h3>BrassFork {CURRENT_VERSION} &nbsp;<span style='font-size:12px; font-weight:normal; opacity:0.8;'>Build #{INTERNAL_BUILD_NUMBER}</span></h3>"
-            "<p>A modern, customizable bulk downloader for FuckingFast, DataNodes, FileKeeper, BZZHR, and direct links.</p>"
+            "<p>A modern, customizable bulk downloader for FuckingFast, DataNodes, FileKeeper, BZZHR, direct links, and optional BitTorrent (<code>.torrent</code> / <code>magnet:</code>).</p>"
             f"<p><b>Credits:</b> Forked from the <a href='https://github.com/billysams21/SilverSpoon'>SilverSpoon</a> project "
             f"({UPSTREAM_SILVERSPOON_VERSION}), originally created and developed by <b>billysams21</b>.</p>"
             "<p>Licensed under the <b>GNU General Public License v3.0 (GNU GPLv3)</b>, retaining the original SilverSpoon license.</p>"
             "<hr>"
             f"<h4>What's New in BrassFork {CURRENT_VERSION}:</h4>"
             "<ul>"
+            "<li><b>Optional BitTorrent Integration (libtorrent &gt;= 2.1.3):</b> Slim on-demand PyPI install, VPN/network interface kill-switch binding, MSE/PE encryption, SOCKS5/HTTP proxy with DNS-leak protection, 1.00 fair-share default seeding ratio, inline swarm stats &amp; tooltips, file picker, single-instance <code>.torrent</code>/<code>magnet:</code> handling, piece-verified integrity checks, and symlink-safe nested 7-Zip extraction.</li>"
+            "<li><b>Dialog &amp; Menu Memory Hygiene:</b> Automatic C++ widget and backing-store disposal on modal/menu close plus cached dialog icons to keep RAM flat across repeated opens.</li>"
+            "<li><b>Developer Options Toolkit:</b> Right-click inside <b>About BrassFork</b> for on-demand dialog launchers, live runtime diagnostics, and internal build tracking.</li>"
             "<li><b>Theme Studio (View → Theme → Theme Studio...):</b> Build or remix themes live with a simplified Dark/Light tone toggle, single Primary Accent auto-harmony, adaptive Quick Moods, selectable Button Styles (Flat, Soft Gradient, Jewel Gradient, Glass Outline), 3 bundled neutral wallpapers, real-time color picker preview across Basic and Advanced tabs, and a Manage Themes tab with Ctrl/Shift multi-select.</li>"
             "<li><b>Instant Theme Switching:</b> Eliminated theme-switch UI hangs by removing global font-layout invalidation, skipping redundant palette cascades, pre-scaling wallpapers off the UI thread, and replacing blocking window screenshots with a zero-capture cross-fade veil.</li>"
             "<li><b>Playwright Chromium Security Auto-Updater &amp; Boot Integrity Check:</b> Automatically checks for and silently installs the latest official Google Chrome for Testing Stable builds into your user folder (with HTTPS/host verification and zip-slip protection), verifies core browser files on every boot, prompts with a themed Setup/Repair wizard if Chromium is missing or damaged, defers swaps to next boot whenever downloads are active, and removes the need to bundle Chromium in the installer.</li>"
@@ -6219,7 +6237,7 @@ class MainWindow(QMainWindow):
     def _refresh_vpn_indicator(self, async_probe=True):
         """Event-driven refresh of the Live Telemetry VPN/proxy pill (zero 500ms tick cost)."""
         cfg = sanitize_torrent_settings(self.settings.get("torrent_settings", {}))
-        iface = (cfg.get("network_interface") or "").strip()
+        iface = (cfg.get("bind_interface") or cfg.get("network_interface") or "").strip()
 
         if iface:
             if self._vpn_poll_timer is None:
@@ -6491,7 +6509,7 @@ class MainWindow(QMainWindow):
     def _start_ipc_server(self):
         """Listen on authenticated loopback TCP for magnet/.torrent launches from another invocation."""
         try:
-            self._ipc_sources_received.connect(self._handle_ipc_sources)
+            self._ipc_sources_received.connect(self._handle_ipc_sources, Qt.ConnectionType.UniqueConnection)
             self._ipc_server = LoopbackIpcServer(
                 on_sources=lambda items: self._ipc_sources_received.emit(list(items or []))
             )
@@ -7792,7 +7810,7 @@ class MainWindow(QMainWindow):
 
         # Cancel (or Delete) on any task of the folder stops its extraction.
         def should_stop():
-            return any(t.cancel_flag for t in tasks_in_folder)
+            return self._closing or any(t.cancel_flag for t in tasks_in_folder)
 
         try:
             extractor_type, base_cmd, seven_zip = self._find_extractor()

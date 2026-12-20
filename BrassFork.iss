@@ -1,14 +1,16 @@
+#define MyAppVersion "1.0.2.3_01"
+
 [Setup]
 AppId={{9E5B7C3F-4A2D-4F8B-B3E2-6D0F4C8E2B51}
 AppName=BrassFork
-AppVersion=1.0.2.3_01
+AppVersion={#MyAppVersion}
 AppPublisher=BrassFork
 DefaultDirName={localappdata}\Programs\BrassFork
 DefaultGroupName=BrassFork
 AllowNoIcons=yes
 PrivilegesRequired=lowest
 OutputDir=installer_output
-OutputBaseFilename=BrassFork-1.0.2.3_01-Setup
+OutputBaseFilename=BrassFork-{#MyAppVersion}-Setup
 SetupIconFile=BrassFork.ico
 UninstallDisplayIcon={app}\BrassFork.exe
 Compression=lzma2/normal
@@ -16,6 +18,7 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+ChangesAssociations=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -42,7 +45,7 @@ Root: HKCU; Subkey: "Software\Classes\BrassFork.Magnet"; ValueType: string; Valu
 Root: HKCU; Subkey: "Software\Classes\BrassFork.Magnet"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: torrentassoc
 Root: HKCU; Subkey: "Software\Classes\BrassFork.Magnet\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\BrassFork.exe"",0"; Tasks: torrentassoc
 Root: HKCU; Subkey: "Software\Classes\BrassFork.Magnet\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\BrassFork.exe"" ""%1"""; Tasks: torrentassoc
-Root: HKCU; Subkey: "Software\Classes\magnet"; ValueType: string; ValueName: ""; ValueData: "URL:Magnet Protocol"; Tasks: torrentassoc
+Root: HKCU; Subkey: "Software\Classes\magnet"; ValueType: string; ValueName: ""; ValueData: "URL:Magnet Protocol"; Flags: uninsdeletekey; Tasks: torrentassoc
 Root: HKCU; Subkey: "Software\Classes\magnet"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: torrentassoc
 Root: HKCU; Subkey: "Software\Classes\magnet\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\BrassFork.exe"",0"; Tasks: torrentassoc
 Root: HKCU; Subkey: "Software\Classes\magnet\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\BrassFork.exe"" ""%1"""; Tasks: torrentassoc

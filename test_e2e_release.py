@@ -1,0 +1,274 @@
+"""End-to-end release verification & packaging smoke suite (Task 9 / Build #44)."""
+
+import os
+import re
+import tempfile
+import unittest
+from types import SimpleNamespace
+
+import download_backends as db
+import extraction
+import integrity
+import libtorrent_installer as lti
+import providers
+import torrent_engine as te
+from test_torrent_engine import _FakeLibtorrent
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+class _MiniHandle:
+    def __init__(self, name="Pack.Release"):
+        self._valid = True
+        self._status = SimpleNamespace(
+            progress=0.5,
+            download_rate=2 * 1024 * 1024,
+            upload_rate=512 * 1024,
+            num_peers=12,
+            num_seeds=4,
+            is_seeding=False,
+            paused=False,
+            total_done=500_000,
+            total_wanted=1_000_000,
+            all_time_download=500_000,
+            all_time_upload=100_000,
+            state=3,
+            name=name,
+            errc=SimpleNamespace(value=lambda: 0, message=lambda: ""),
+        )
+
+    def is_valid(self):
+        return self._valid
+
+    def status(self):
+        return self._status
+
+    def pause(self):
+        self._status.paused = True
+
+    def resume(self):
+        self._status.paused = False
+
+    def save_resume_data(self, flags=0):
+        pass
+
+    def set_flags(self, flags):
+        pass
+
+    def unset_flags(self, flags):
+        pass
+
+    def info_hash(self):
+        return "a" * 40
+
+
+class _MiniSession:
+    def __init__(self, settings=None):
+        self.settings = dict(settings or {})
+        self.handles = []
+
+    def apply_settings(self, s):
+        self.settings.update(s)
+
+    def add_torrent(self, params):
+        h = _MiniHandle()
+        self.handles.append(h)
+        return h
+
+    def remove_torrent(self, h, flags=0):
+        h._valid = False
+
+    def pop_alerts(self):
+        return []
+
+    def pause(self):
+        pass
+
+    def abort(self):
+        return SimpleNamespace()
+
+
+class _MiniLT:
+    class torrent_flags:
+        paused = 1
+        auto_managed = 2
+        disable_pex = 4
+
+    class save_resume_flags_t:
+        flush_disk_cache = 1
+        save_info_dict = 2
+
+    class session_flags_t:
+        delete_files = 1
+
+    class settings_pack:
+        pe_forced = 0
+        pe_enabled = 1
+        pe_disabled = 2
+        proxy_type_t = SimpleNamespace(
+            none=0, socks5=1, socks5_pw=2, http=3, http_pw=4
+        )
+
+    def session(self, settings=None):
+        return _MiniSession(settings)
+
+    def parse_magnet_uri(self, uri):
+        return SimpleNamespace(save_path="", flags=0, name="Pack.Release")
+
+
+class TestTask9EndToEndRelease(unittest.TestCase):
+    def test_mixed_http_torrent_verify_extract_seeding_and_shutdown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Create a nested archive inside the torrent save dir
+            pack_dir = os.path.join(tmp, "Pack.Release")
+            os.makedirs(pack_dir)
+            arc_file = os.path.join(pack_dir, "game.part01.rar")
+            with open(arc_file, "wb") as fh:
+                fh.write(b"Rar!\x1a\x07\x01\x00" + b"0" * 64)
+
+            eng = te.TorrentEngine(state_dir=os.path.join(tmp, "state"), lt_module=_FakeLibtorrent())
+            reg = db.BackendRegistry(
+                http_backend=db.HttpDownloadBackend(),
+                torrent_backend=db.TorrentDownloadBackend(engine=eng),
+            )
+
+            http_task = SimpleNamespace(
+                uid="http1",
+                url="https://example.com/file.zip",
+                backend_type="http",
+                status="Queued",
+                cancel_flag=False,
+                pause_flag=False,
+            )
+            tor_task = SimpleNamespace(
+                uid="tor1",
+                url="magnet:?xt=urn:btih:" + "a" * 40 + "&dn=Pack.Release",
+                backend_type="torrent",
+                folder_name="Pack.Release",
+                filename="Pack.Release",
+                save_dir=tmp,
+                status="Queued",
+                progress=0.0,
+                speed=0.0,
+                upload_speed=0.0,
+                peers=0,
+                seeds=0,
+                ratio=0.0,
+                total_size=1_000_000,
+                downloaded_bytes=0,
+                info_hash="a" * 40,
+                torrent_verified=False,
+                torrent_extracted=False,
+                post_process_note="",
+                cancel_flag=False,
+                pause_flag=False,
+            )
+
+            self.assertFalse(reg.is_task_seeding(http_task))
+            self.assertTrue(eng.start_task(tor_task))
+
+            # Transition torrent to Seeding (ratio 0.3 < default 1.0)
+            h = eng._handles[tor_task.uid]
+            h._status.progress = 1.0
+            h._status.is_seeding = True
+            h._status.total_done = 1_000_000
+            h._status.all_time_download = 1_000_000
+            h._status.all_time_upload = 300_000
+            reg.poll_all([http_task, tor_task])
+            self.assertEqual(tor_task.status, "Seeding")
+            self.assertTrue(reg.is_task_seeding(tor_task))
+            self.assertFalse(reg.is_task_seeding(http_task))
+
+            # Verify payload on disk via integrity.py
+            tor_task.downloaded_bytes = 1_000_000
+            ver = integrity.verify_torrent_payload(tor_task)
+            self.assertTrue(ver["ok"], ver)
+            tor_task.torrent_verified = True
+
+            # Discover nested archive volume and verify Zip Slip guard
+            vols = extraction.discover_archive_volumes(tmp, recursive=True, max_depth=3)
+            self.assertEqual([os.path.basename(v) for v in vols], ["game.part01.rar"])
+            self.assertEqual(extraction.validate_entry_paths([("safe/out.bin", 10)], tmp), [])
+            self.assertTrue(extraction.validate_entry_paths([("../escape.exe", 10)], tmp))
+
+            # Mark extracted while still seeding -> poll_all must preserve Seeding
+            tor_task.torrent_extracted = True
+            tor_task.status = te.resolve_post_process_status(tor_task, is_seeding=True)
+            self.assertEqual(tor_task.status, "Seeding")
+
+            # Stop seeding -> promotes to Extracted (keeping files on disk)
+            self.assertTrue(reg.stop_seeding(tor_task))
+            self.assertEqual(tor_task.status, "Extracted")
+            self.assertTrue(os.path.isfile(arc_file))
+            reg.shutdown_all()
+
+    def test_vpn_indicator_reads_bind_interface_and_auth_proxies(self):
+        s_ok = te.compute_vpn_indicator_state(
+            {"bind_interface": "Mullvad", "proxy_type": "socks5_pw", "proxy_host": "127.0.0.1", "proxy_port": 1080},
+            active_interfaces=[("Mullvad", "10.64.0.1")],
+        )
+        self.assertTrue(s_ok["visible"])
+        self.assertEqual(s_ok["level"], "ok")
+        self.assertIn("Mullvad", s_ok["text"])
+        self.assertIn("SOCKS5", s_ok["tooltip"])
+
+        s_proxy = te.compute_vpn_indicator_state(
+            {"bind_interface": "", "proxy_type": "http_pw", "proxy_host": "proxy.local", "proxy_port": 8080},
+            active_interfaces=[],
+        )
+        self.assertTrue(s_proxy["visible"])
+        self.assertEqual(s_proxy["level"], "info")
+        self.assertEqual(s_proxy["text"], "Proxy: HTTP")
+
+    def test_libtorrent_installer_and_providers_imports_clean(self):
+        self.assertTrue(hasattr(lti, "urllib"))
+        self.assertTrue(hasattr(lti, "tempfile"))
+        self.assertTrue(hasattr(lti.importlib, "util"))
+        handler = providers._make_no_redirect_handler()
+        self.assertIsNotNone(handler)
+        self.assertIsNone(handler.redirect_request(None, None, 302, "", {}, "https://x"))
+
+    def test_build_installer_version_parity_and_easter_egg_compliance(self):
+        with open(os.path.join(HERE, "pyqt_downloader.py"), "r", encoding="utf-8") as f:
+            pq = f.read()
+        m_ver = re.search(r'^CURRENT_VERSION\s*=\s*"v([^"]+)"', pq, re.M)
+        m_bld = re.search(r"^INTERNAL_BUILD_NUMBER\s*=\s*(\d+)", pq, re.M)
+        self.assertIsNotNone(m_ver)
+        self.assertIsNotNone(m_bld)
+        ver = m_ver.group(1)
+        self.assertGreaterEqual(int(m_bld.group(1)), 44)
+
+        with open(os.path.join(HERE, "BrassFork.iss"), "r", encoding="utf-8") as f:
+            iss = f.read()
+        self.assertIn(f'#define MyAppVersion "{ver}"', iss)
+        self.assertIn("ChangesAssociations=yes", iss)
+        self.assertIn('Subkey: "Software\\Classes\\magnet"; ValueType: string; ValueName: ""; ValueData: "URL:Magnet Protocol"; Flags: uninsdeletekey', iss)
+
+        with open(os.path.join(HERE, "build_exe.bat"), "r", encoding="utf-8") as f:
+            bat = f.read()
+        self.assertIn("--optimize 2", bat)
+        self.assertIn('--exclude-module "libtorrent"', bat)
+        self.assertNotIn("ms-playwright", bat)
+
+        wf_path = os.path.join(HERE, ".github", "workflows", "build-exe.yml")
+        with open(wf_path, "r", encoding="utf-8") as f:
+            wf = f.read()
+        self.assertIn("--optimize 2", wf)
+        self.assertIn('--exclude-module "libtorrent"', wf)
+
+        # Secret Easter egg must never appear in user-facing docs or About dialog
+        secret_re = re.compile(r"telemetry_runner|snowman|knight|minigame|mini-game|easter.?egg|dino", re.I)
+        for doc_name in ("README.md", "CHANGELOG.md", "CONTRIBUTING.md"):
+            with open(os.path.join(HERE, doc_name), "r", encoding="utf-8") as f:
+                content = f.read()
+            self.assertIsNone(secret_re.search(content), f"Secret Easter egg leaked in {doc_name}")
+            if doc_name in ("README.md", "CHANGELOG.md"):
+                self.assertIn(ver, content, f"Version {ver} missing in {doc_name}")
+
+        about_start = pq.index("def show_about_dialog(self):")
+        about_end = pq.index("def show_warning_dialog(self):", about_start)
+        self.assertIsNone(secret_re.search(pq[about_start:about_end]), "Secret Easter egg leaked in About dialog")
+
+
+if __name__ == "__main__":
+    unittest.main()
