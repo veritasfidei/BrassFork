@@ -1,18 +1,18 @@
-&lt;div align=&quot;center&quot;&gt;
-  &lt;img src=&quot;BrassFork.png&quot; alt=&quot;BrassFork Logo&quot; width=&quot;110&quot; /&gt;
-  &lt;h1&gt;BrassFork&lt;/h1&gt;
-  &lt;p&gt;A desktop bulk downloader for FuckingFast, DataNodes, FileKeeper, BZZHR, and direct links.&lt;/p&gt;
-  &lt;p&gt;
-    &lt;a href=&quot;https://github.com/veritasfidei/BrassFork/releases&quot;&gt;
-      &lt;img src=&quot;https://img.shields.io/badge/release-v1.0.2.3-d4a24c?style=for-the-badge&quot; alt=&quot;Release v1.0.2.3&quot; /&gt;
-    &lt;/a&gt;
-    &lt;a href=&quot;LICENSE&quot;&gt;
-      &lt;img src=&quot;https://img.shields.io/badge/license-GPL--3.0-22c55e?style=for-the-badge&quot; alt=&quot;License GPL-3.0&quot; /&gt;
-    &lt;/a&gt;
-    &lt;img src=&quot;https://img.shields.io/badge/platform-Windows%20%7C%20Linux-1f6feb?style=for-the-badge&quot; alt=&quot;Platform Windows | Linux&quot; /&gt;
-    &lt;img src=&quot;https://img.shields.io/badge/built%20with-PyQt6-8b5cf6?style=for-the-badge&quot; alt=&quot;Built with PyQt6&quot; /&gt;
-  &lt;/p&gt;
-&lt;/div&gt;
+<div align="center">
+  <img src="BrassFork.png" alt="BrassFork Logo" width="110" />
+  <h1>BrassFork</h1>
+  <p>A desktop bulk downloader for FuckingFast, DataNodes, FileKeeper, BZZHR, and direct links.</p>
+  <p>
+    <a href="https://github.com/veritasfidei/BrassFork/releases">
+      <img src="https://img.shields.io/badge/release-v1.0.2.3-d4a24c?style=for-the-badge" alt="Release v1.0.2.3" />
+    </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/license-GPL--3.0-22c55e?style=for-the-badge" alt="License GPL-3.0" />
+    </a>
+    <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-1f6feb?style=for-the-badge" alt="Platform Windows | Linux" />
+    <img src="https://img.shields.io/badge/built%20with-PyQt6-8b5cf6?style=for-the-badge" alt="Built with PyQt6" />
+  </p>
+</div>
 
 &lt;br /&gt;
 
@@ -27,21 +27,21 @@
 ### Theme Studio & Live Customization
 - **Built-in Theme Studio** (**View → Theme → Theme Studio...**): Remix any built-in or custom theme with real-time live preview as you drag across the color palette—no manual JSON or QSS editing required.
 - **Basic & Advanced Controls**: Pick a **Dark** or **Light** tone and a single **Primary Accent** to auto-generate a cohesive palette, choose from four **Button Styles** (**Flat**, **Soft Gradient**, **Jewel Gradient**, **Glass Outline**), apply Dark/Light-adaptive **Quick Moods**, dial in **Background Tint / Scrim**, **Wallpaper Visibility**, and **Card Glass Opacity**, or fine-tune every individual color token in the **Advanced** tab.
-- **Bundled Neutral Wallpapers**: Includes neutral wallpapers in `themes/wallpapers/` designed to take any tint or mood cleanly, alongside custom user themes stored in `~/.silverspoon_themes/` (**View → Theme → Open Themes Folder...**).
+- **Bundled Neutral Wallpapers**: Includes neutral wallpapers in `themes/wallpapers/` designed to take any tint or mood cleanly, alongside custom user themes stored in `~/.silverspoon_themes/` (**View → Theme → Open Themes Folder...**), with support for `theme.json`, optional QSS overrides, and background images.
 - **Manage Themes**: Duplicate, rename, or batch-delete custom themes (`Shift+Click` / `Ctrl+Click` multi-select) while built-in themes (`Dark`, `Light`, `Sanctuary Nocturne`, `Vespers Twilight`) stay pinned and protected at the top.
 
-&lt;table&gt;
-  &lt;tr&gt;
-    &lt;td align=&quot;center&quot; width=&quot;50%&quot;&gt;
-      &lt;img src=&quot;assets/screenshots/theme_studio_basic.png&quot; alt=&quot;Theme Studio Basic Controls&quot; width=&quot;100%&quot; /&gt;&lt;br /&gt;
-      &lt;sub&gt;&lt;b&gt;Theme Studio&lt;/b&gt; — Live accent matching, Quick Moods &amp;amp; tint/opacity controls&lt;/sub&gt;
-    &lt;/td&gt;
-    &lt;td align=&quot;center&quot; width=&quot;50%&quot;&gt;
-      &lt;img src=&quot;assets/screenshots/theme_studio_button_styles.png&quot; alt=&quot;Theme Studio Button Styles&quot; width=&quot;100%&quot; /&gt;&lt;br /&gt;
-      &lt;sub&gt;&lt;b&gt;Button Styles&lt;/b&gt; — Flat, Soft Gradient, Jewel Gradient &amp;amp; Glass Outline&lt;/sub&gt;
-    &lt;/td&gt;
-  &lt;/tr&gt;
-&lt;/table&gt;
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/theme_studio_basic.png" alt="Theme Studio Basic Controls" width="100%" /><br />
+      <sub><b>Theme Studio</b> — Live accent matching, Quick Moods &amp; tint/opacity controls</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/theme_studio_button_styles.png" alt="Theme Studio Button Styles" width="100%" /><br />
+      <sub><b>Button Styles</b> — Flat, Soft Gradient, Jewel Gradient &amp; Glass Outline</sub>
+    </td>
+  </tr>
+</table>
 
 ### Modular Layouts & First-Launch Setup
 - Includes four layout presets under **View → Layout**, plus click-and-drag panel customization (`Ctrl+Shift+L`) so you can arrange, dock, or pop out panels however you prefer.
@@ -85,7 +85,7 @@ Download **BrassFork-1.0.2.3-Setup.exe** from the [Releases](https://github.com/
 
 ### From Source
 ```bash
-git clone https://github.com/veritasfidei/BrassFork.git
+git clone [https://github.com/veritasfidei/BrassFork.git](https://github.com/veritasfidei/BrassFork.git)
 cd BrassFork
 pip install -r requirements.txt
 python pyqt_downloader.py
