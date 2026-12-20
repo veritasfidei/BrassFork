@@ -343,7 +343,12 @@ class TestStep10HardeningRegressions(unittest.TestCase):
             pq = f.read()
         m_bld = re.search(r"^INTERNAL_BUILD_NUMBER\s*=\s*(\d+)", pq, re.M)
         self.assertIsNotNone(m_bld)
-        self.assertGreaterEqual(int(m_bld.group(1)), 59)
+        self.assertGreaterEqual(int(m_bld.group(1)), 60)
+        self.assertIn('"auto_start_on_add": True', pq)
+        self.assertIn("self.auto_start_add_checkbox", pq)
+        self.assertIn("def _apply_bittorrent_wizard_choices(", pq)
+        self.assertIn("self.include_td_checkbox.setVisible(True)", pq)
+        self.assertIn("self.show_bt_cols_checkbox.setVisible(True)", pq)
         # Guard against missing top-level imports (like QThread) crashing startup
         import ast, builtins
         tree = ast.parse(pq)

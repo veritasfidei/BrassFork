@@ -827,7 +827,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.3"
-INTERNAL_BUILD_NUMBER = 59
+INTERNAL_BUILD_NUMBER = 60
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -952,6 +952,7 @@ def load_settings():
         "first_launch_setup_done": False,
         "theme_studio_intro_seen": False,
         "separate_completed_downloads": True,
+        "auto_start_on_add": True,
         "auto_start_on_boot": False,
         "auto_verify_archives": False,
         "auto_check_updates": True,
@@ -1499,6 +1500,24 @@ class BitTorrentSetupDialog(ThemedModalDialog):
         self.dont_show_checkbox.setChecked(False)
         layout.addWidget(self.dont_show_checkbox)
 
+        self.include_td_checkbox = QCheckBox("Include Torrent Details panel in built-in layouts by default")
+        self.include_td_checkbox.setChecked(True)
+        self.include_td_checkbox.setVisible(False)
+        self.include_td_checkbox.setToolTip(
+            "Automatically show the Torrent Details panel in built-in layouts. "
+            "You can change this anytime in File -> Settings -> BitTorrent."
+        )
+        layout.addWidget(self.include_td_checkbox)
+
+        self.show_bt_cols_checkbox = QCheckBox("Show common BitTorrent columns in download queue by default")
+        self.show_bt_cols_checkbox.setChecked(True)
+        self.show_bt_cols_checkbox.setVisible(False)
+        self.show_bt_cols_checkbox.setToolTip(
+            "Automatically display Seeds, Peers, Up Speed, and Ratio columns in the download queue. "
+            "You can also toggle any column by right-clicking the queue header bar."
+        )
+        layout.addWidget(self.show_bt_cols_checkbox)
+
         btn_row = QHBoxLayout()
         btn_row.addStretch()
 
@@ -1517,6 +1536,17 @@ class BitTorrentSetupDialog(ThemedModalDialog):
     @property
     def dont_show_again(self) -> bool:
         return self.dont_show_checkbox.isChecked()
+
+    def dont_show_again_checked(self) -> bool:
+        return self.dont_show_checkbox.isChecked()
+
+    @property
+    def include_torrent_details_in_layouts(self) -> bool:
+        return self.include_td_checkbox.isChecked()
+
+    @property
+    def show_bt_columns_by_default(self) -> bool:
+        return self.show_bt_cols_checkbox.isChecked()
 
     def _start_install(self):
         if self._worker is not None and self._worker.isRunning():
@@ -1551,6 +1581,8 @@ class BitTorrentSetupDialog(ThemedModalDialog):
         self.progress_bar.setValue(100)
         self.status_label.setText(f"BitTorrent support (v{version}) is installed and ready.")
         self.dont_show_checkbox.setVisible(False)
+        self.include_td_checkbox.setVisible(True)
+        self.show_bt_cols_checkbox.setVisible(True)
         self.later_btn.setVisible(False)
         self.install_btn.setText("Continue")
         self.install_btn.setEnabled(True)
@@ -2225,6 +2257,14 @@ class SettingsDialog(ThemedModalDialog):
         )
         layout.addRow("Start minimized to tray at Windows login (Instant Wake):", self.start_on_login_checkbox)
 
+        # Auto-Start Downloads Once Added (ON by default)
+        self.auto_start_add_checkbox = QCheckBox()
+        self.auto_start_add_checkbox.setChecked(self.current_settings.get("auto_start_on_add", True))
+        self.auto_start_add_checkbox.setToolTip(
+            "Automatically begin downloading newly added links, .torrent files, and magnet links right away."
+        )
+        layout.addRow("Auto-start downloads once added:", self.auto_start_add_checkbox)
+
         # Auto-Start Downloads on Boot (Smallest Folder First)
         self.auto_start_boot_checkbox = QCheckBox()
         self.auto_start_boot_checkbox.setChecked(self.current_settings.get("auto_start_on_boot", False))
@@ -2565,6 +2605,7 @@ class SettingsDialog(ThemedModalDialog):
             self.close_to_tray_checkbox.setChecked(False)
             self.start_on_login_checkbox.setChecked(False)
             self.exp_window_anim_checkbox.setChecked(False)
+            self.auto_start_add_checkbox.setChecked(True)
             self.auto_start_boot_checkbox.setChecked(False)
             self.auto_verify_checkbox.setChecked(False)
             self.auto_check_updates_checkbox.setChecked(True)
@@ -2603,6 +2644,7 @@ class SettingsDialog(ThemedModalDialog):
             "experimental_window_animations": self.exp_window_anim_checkbox.isChecked(),
             "first_launch_setup_done": self.current_settings.get("first_launch_setup_done", False),
             "separate_completed_downloads": self.current_settings.get("separate_completed_downloads", True),
+            "auto_start_on_add": self.auto_start_add_checkbox.isChecked(),
             "auto_start_on_boot": self.auto_start_boot_checkbox.isChecked(),
             "auto_verify_archives": self.auto_verify_checkbox.isChecked(),
             "auto_check_updates": self.auto_check_updates_checkbox.isChecked(),
@@ -5525,13 +5567,31 @@ class MainWindow(QMainWindow):
         finally:
             dispose_dialog(dlg)
 
+    def _apply_bittorrent_wizard_choices(self, installed_version, include_td: bool, show_bt_cols: bool):
+        if not installed_version:
+            return
+        self.settings["include_torrent_details_in_layouts"] = bool(include_td)
+        self.settings["show_bt_columns_by_default"] = bool(show_bt_cols)
+        if self.settings.get("layout_preset", layout_manager.DEFAULT_PRESET) != "Custom":
+            self._toggle_panel_visibility("torrent_details", self._should_default_show_torrent_details())
+        vis = dict(self.settings.get("visible_columns") or self._default_queue_column_visibility())
+        for k in COMMON_BT_COLUMN_KEYS:
+            vis[k] = bool(show_bt_cols)
+        self.settings["visible_columns"] = vis
+        self._apply_queue_column_visibility()
+        save_settings(self.settings)
+
     def open_bittorrent_setup_dialog(self):
         dlg = BitTorrentSetupDialog(parent=self)
         try:
             dlg.exec()
             dont_show = bool(dlg.dont_show_again)
+            installed_ver = dlg.installed_version
+            inc_td = bool(dlg.include_torrent_details_in_layouts)
+            show_cols = bool(dlg.show_bt_columns_by_default)
         finally:
             dispose_dialog(dlg)
+        self._apply_bittorrent_wizard_choices(installed_ver, inc_td, show_cols)
         if dont_show and not self.settings.get("hide_bittorrent_prompt", False):
             self.settings["hide_bittorrent_prompt"] = True
             save_settings(self.settings)
@@ -6124,6 +6184,14 @@ class MainWindow(QMainWindow):
                     batch_item.setExpanded(expanded_by_name.get(name, True))
         finally:
             self.tree.blockSignals(False)
+
+        # Automatically start queued/paused downloads in the newly applied order
+        for t in self.tasks:
+            if t.status in ("Queued", "Paused", "Pausing..."):
+                t.error_message = ""
+                t.cancel_flag = False
+                t.pause_flag = False
+                t.status = "Pending"
 
         self.settings["queue_sort_mode"] = sort_mode
         save_settings(self.settings)
@@ -7251,9 +7319,13 @@ class MainWindow(QMainWindow):
         dlg = BitTorrentSetupDialog(self)
         try:
             dlg.exec()
-            dont_show = dlg.dont_show_again_checked()
+            dont_show = bool(dlg.dont_show_again)
+            installed_ver = dlg.installed_version
+            inc_td = bool(dlg.include_torrent_details_in_layouts)
+            show_cols = bool(dlg.show_bt_columns_by_default)
         finally:
             dispose_dialog(dlg)
+        self._apply_bittorrent_wizard_choices(installed_ver, inc_td, show_cols)
         if dont_show:
             self.settings["hide_bittorrent_prompt"] = True
             save_settings(self.settings)
@@ -7265,6 +7337,10 @@ class MainWindow(QMainWindow):
         if low.startswith("magnet:?"):
             display_name = parse_torrent_display_name(cleaned)
             task = DownloadTask(cleaned, save_dir, folder_name=display_name)
+            if self.settings.get("auto_start_on_add", True):
+                task.pause_flag = False
+                task.cancel_flag = False
+                task.status = "Pending"
             self.add_task_to_ui(task)
             return True
 
@@ -7313,6 +7389,10 @@ class MainWindow(QMainWindow):
             )
         else:
             task.total_bytes = int(info.get("total_size", 0) or 0)
+        if self.settings.get("auto_start_on_add", True):
+            task.pause_flag = False
+            task.cancel_flag = False
+            task.status = "Pending"
         self.add_task_to_ui(task)
         return True
 
@@ -7361,8 +7441,13 @@ class MainWindow(QMainWindow):
             )
             if ok and folder_name.strip():
                 folder_name = folder_name.strip()
+                auto_start = bool(self.settings.get("auto_start_on_add", True))
                 for link in http_links:
                     task = DownloadTask(link, save_dir, folder_name)
+                    if auto_start:
+                        task.pause_flag = False
+                        task.cancel_flag = False
+                        task.status = "Pending"
                     self.add_task_to_ui(task)
                 added_any = True
 
