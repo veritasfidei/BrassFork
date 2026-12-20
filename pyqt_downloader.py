@@ -109,7 +109,7 @@ from PyQt6.QtWidgets import (
     QLabel, QLineEdit, QPushButton, QTextEdit, QTreeWidget,
     QTreeWidgetItem, QHeaderView, QColorDialog, QFileDialog, QAbstractItemView,
     QCheckBox, QDialog, QFormLayout, QSpinBox, QDoubleSpinBox, QDialogButtonBox,
-    QMessageBox, QInputDialog, QSplashScreen, QMenu, QStyledItemDelegate,
+    QMessageBox, QInputDialog, QMenu, QStyledItemDelegate,
     QComboBox, QFrame, QGridLayout, QProgressBar, QSizePolicy,
     QDateEdit, QRadioButton, QButtonGroup, QGroupBox,
     QDockWidget, QTabWidget, QBoxLayout, QSystemTrayIcon, QScrollArea
@@ -134,7 +134,6 @@ from theme_manager import (
     get_bundled_themes_dir, get_user_themes_dir, parse_color_rgba,
     has_custom_background_paint,
 )
-from theme_editor import ThemeStudioDialog, ThemeStudioIntroDialog
 from telemetry_runner import TelemetryRunnerEngine, paint_telemetry_runner
 
 def _qcolor(value, fallback="#ffffff", alpha_override=None):
@@ -654,10 +653,7 @@ class ModernTaskDelegate(QStyledItemDelegate):
 
 ProgressBarDelegate = ModernTaskDelegate
 
-from curl_cffi import requests as curl_requests
-from cf_turnstile import TurnstileSolver
 from PyQt6.QtCore import QMetaObject, Q_ARG
-from update_logic import UpdateCheckerThread, SilentUpdateDownloader
 from libtorrent_installer import (
     LibtorrentInstallWorker,
     activate_installed_libtorrent,
@@ -684,13 +680,6 @@ from torrent_engine import (
     parse_torrent_display_name,
     register_windows_torrent_associations,
     sanitize_torrent_settings,
-)
-from chromium_updater import (
-    apply_pending_chromium_update,
-    ChromiumUpdaterThread,
-    ChromiumInstallWorker,
-    has_playwright_chromium,
-    verify_chromium_installation,
 )
 import datetime as _dt
 import scheduler as offpeak
@@ -778,18 +767,20 @@ def load_settings():
         "queue_sort_mode": "auto:smart_default"
     }
     settings_path = get_settings_path()
+    loaded = None
     if os.path.exists(settings_path):
         try:
             with open(settings_path, 'r', encoding='utf-8') as f:
                 loaded = json.load(f)
                 default_settings.update(loaded)
         except Exception:
-            pass
+            loaded = None
 
     default_settings["torrent_settings"] = sanitize_torrent_settings(
         default_settings.get("torrent_settings")
     )
-    save_settings(default_settings)
+    if loaded is None or loaded != default_settings:
+        save_settings(default_settings)
     
     return default_settings
 
@@ -1157,6 +1148,7 @@ class ChromiumSetupDialog(ThemedModalDialog):
         self.progress_bar.setRange(0, 0)
         self.status_label.setText("Connecting to Google Chrome for Testing...")
 
+        from chromium_updater import ChromiumInstallWorker
         self._worker = ChromiumInstallWorker(parent=self)
         self._worker.progress_changed.connect(self._on_progress)
         self._worker.install_succeeded.connect(self._on_succeeded)
@@ -2877,7 +2869,7 @@ class MainWindow(QMainWindow):
     _verify_finished = pyqtSignal(str, object, object, bool)
     _ipc_sources_received = pyqtSignal(list)
 
-    def __init__(self):
+    def __init__(self, initial_settings=None):
         super().__init__()
         self.setWindowTitle(f"BrassFork {CURRENT_VERSION}")
         self.setWindowFlags(
@@ -2903,20 +2895,13 @@ class MainWindow(QMainWindow):
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
         
-        self.settings = load_settings()
+        self.settings = initial_settings if isinstance(initial_settings, dict) else load_settings()
         
         self.tasks = []
         self.max_workers = self.settings.get("max_workers", 3)
-        # Apply any staged Chromium security update atomically before starting downloads or browser sessions
-        try:
-            apply_pending_chromium_update()
-        except Exception as _exc:
-            logging.warning("Pending Chromium update swap skipped: %s", _exc)
-
-        captcha_timeout = self.settings.get("captcha_timeout", 10)
-        self.turnstile_solver = TurnstileSolver(
-            timeout=captcha_timeout, show_window=self.settings.get("show_solver_browser", False))
-        self.dl_session = curl_requests.Session(impersonate="chrome")
+        self._turnstile_solver = None
+        self._dl_session = None
+        self._dl_session_lock = threading.Lock()
         self.is_all_selected = False
         self.extracted_folders = set()
         self.verified_folders = set()
@@ -2927,17 +2912,9 @@ class MainWindow(QMainWindow):
         self._tray_notified = False
         self._completed_separator_item = None
         self._last_completed_layout_sig = None
-        
-        self.setup_ui()
-        self._setup_tray_icon()
-        self._sync_tray_behavior()
-        self.load_tasks_from_history()
-        QTimer.singleShot(900, self._run_boot_auto_start)
-        
-        # Coordinate first-boot Welcome -> Appearance & Layout Setup -> Chromium Setup
-        # triggered on first showEvent so the main window is visible and dimmed behind modals
         self._boot_sequence_scheduled = False
-        activate_installed_libtorrent()
+        self._chromium_updater = None
+
         self.backend_registry = BackendRegistry(
             http_backend=HttpDownloadBackend(
                 worker_starter=lambda t: threading.Thread(
@@ -2948,9 +2925,72 @@ class MainWindow(QMainWindow):
         )
         self.backend_registry.apply_bandwidth_limit(self.settings.get("bandwidth_limit", 0))
 
-        self._chromium_updater = None
+        # Off-peak scheduler state (lightweight in-memory init before UI renders)
+        self.schedule = self.settings.get("schedule") or offpeak.default_schedule()
+        self.offpeak_controller = offpeak.OffPeakScheduler(self.schedule)
+        self.offpeak_session = None
+        self.offpeak_session_uids = None
+        self._offpeak_probing = False
+        self._offpeak_open_ready.connect(self._do_offpeak_open)
+
+        self.setup_ui()
+        self._setup_tray_icon()
+        self._sync_tray_behavior()
+        self.load_tasks_from_history()
+        self._refresh_schedule_indicator()
+
+        # Defer all non-visual startup work until immediately after the first frame paints
+        QTimer.singleShot(0, self._deferred_boot_init)
+
+    @property
+    def dl_session(self):
+        if self._dl_session is None:
+            with self._dl_session_lock:
+                if self._dl_session is None:
+                    from curl_cffi import requests as curl_requests
+                    self._dl_session = curl_requests.Session(impersonate="chrome")
+        return self._dl_session
+
+    @property
+    def turnstile_solver(self):
+        if self._turnstile_solver is None:
+            from cf_turnstile import TurnstileSolver
+            self._turnstile_solver = TurnstileSolver(
+                timeout=self.settings.get("captcha_timeout", 10),
+                show_window=self.settings.get("show_solver_browser", False),
+            )
+        return self._turnstile_solver
+
+    def _deferred_boot_init(self):
+        """Run non-visual startup work after MainWindow is already visible on screen."""
+        if self._closing:
+            return
+        try:
+            from chromium_updater import apply_pending_chromium_update
+            apply_pending_chromium_update()
+        except Exception as _exc:
+            logging.warning("Pending Chromium update swap skipped: %s", _exc)
+
+        activate_installed_libtorrent()
+
+        self.manager_thread = threading.Thread(target=self.download_manager, daemon=True)
+        self.manager_thread.start()
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.update_ui)
+        self.timer.start(500)
+
+        self.sched_timer = QTimer(self)
+        self.sched_timer.timeout.connect(self.scheduler_tick)
+        self.sched_timer.start(30_000)
+
+        self._chromium_check_timer = QTimer(self)
+        self._chromium_check_timer.timeout.connect(lambda: self._start_chromium_update_check(force=False))
+        self._chromium_check_timer.start(12 * 3600 * 1000)
+
         if sys.platform == "win32" and hasattr(sys, 'frozen'):
             if self.settings.get("auto_check_updates", True):
+                from update_logic import UpdateCheckerThread
                 self.update_checker = UpdateCheckerThread(
                     CURRENT_VERSION,
                     GITHUB_REPO,
@@ -2964,37 +3004,10 @@ class MainWindow(QMainWindow):
             if self._has_installed_chromium():
                 self._start_chromium_update_check(force=False)
 
-        # Periodic silent Chromium security check (12h timer; respects 24h cooldown)
-        self._chromium_check_timer = QTimer(self)
-        self._chromium_check_timer.timeout.connect(lambda: self._start_chromium_update_check(force=False))
-        self._chromium_check_timer.start(12 * 3600 * 1000)
-
-        self.manager_thread = threading.Thread(target=self.download_manager, daemon=True)
-        self.manager_thread.start()
-
-        self.timer = QTimer()
-        self.timer.timeout.connect(self.update_ui)
-        self.timer.start(500)
-
-        # Off-peak scheduler: poll on a slow timer; boundaries flip task status.
-        self.schedule = self.settings.get("schedule") or offpeak.default_schedule()
-        self.offpeak_controller = offpeak.OffPeakScheduler(self.schedule)
-        self.offpeak_session = None
-        self.offpeak_session_uids = None
-        self._offpeak_probing = False
-        self._offpeak_open_ready.connect(self._do_offpeak_open)
-        self.sched_timer = QTimer()
-        self.sched_timer.timeout.connect(self.scheduler_tick)
-        self.sched_timer.start(30_000)
-        # Kick a first poll shortly after launch so a wake-launched app (or one
-        # opened mid-window) starts downloading without waiting a full interval.
-        QTimer.singleShot(1500, self.scheduler_tick)
-
-        self._refresh_schedule_indicator()
         self._refresh_wake_task()
-
-        # Offer to finish installing an update that was deferred to "next open".
-        QTimer.singleShot(1200, self._check_pending_update)
+        QTimer.singleShot(350, self._run_boot_auto_start)
+        QTimer.singleShot(800, self._check_pending_update)
+        QTimer.singleShot(1200, self.scheduler_tick)
 
         # First-launch Appearance & Layout Setup is chained after Welcome in _run_first_boot_sequence
 
@@ -3147,7 +3160,8 @@ class MainWindow(QMainWindow):
         offpeak.allow_sleep()
         if hasattr(self, "backend_registry"):
             self.backend_registry.shutdown_all()
-        self.turnstile_solver.stop()
+        if self._turnstile_solver is not None:
+            self._turnstile_solver.stop()
         event.accept()
         app = QApplication.instance()
         if app is not None:
@@ -3813,6 +3827,7 @@ class MainWindow(QMainWindow):
 
     def open_theme_studio(self):
         global _LIVE_DRAG_ACTIVE
+        from theme_editor import ThemeStudioDialog
         dlg = ThemeStudioDialog(
             main_window=self,
             apply_live_fn=lambda spec, background_only=False, live_drag=False: apply_live_theme_spec(QApplication.instance(), spec, background_only=background_only, live_drag=live_drag),
@@ -4416,6 +4431,7 @@ class MainWindow(QMainWindow):
         return os.path.join(app_dir, "playwright-chromium")
 
     def _has_installed_chromium(self) -> bool:
+        from chromium_updater import has_playwright_chromium
         return has_playwright_chromium(bundled_dir=self._get_bundled_chromium_dir())
 
     def open_chromium_setup_dialog(self, status_code: str = "missing", detail: str = ""):
@@ -4446,6 +4462,7 @@ class MainWindow(QMainWindow):
             elif step == "appearance_setup":
                 self.open_appearance_setup_dialog(is_first_launch=True)
         if not getattr(self, "_closing", False):
+            from chromium_updater import verify_chromium_installation
             ok, status_code, detail = verify_chromium_installation(
                 bundled_dir=self._get_bundled_chromium_dir()
             )
@@ -4464,6 +4481,7 @@ class MainWindow(QMainWindow):
             self.open_theme_studio_intro_dialog()
 
     def open_theme_studio_intro_dialog(self):
+        from theme_editor import ThemeStudioIntroDialog
         dlg = ThemeStudioIntroDialog(
             main_window=self,
             on_open_studio_fn=self.open_theme_studio,
@@ -5113,7 +5131,7 @@ class MainWindow(QMainWindow):
                 ("Downloading", "Solving", "Resolving", "Extracting", "Verifying")
             ):
                 return True
-        solver = getattr(self, "turnstile_solver", None)
+        solver = getattr(self, "_turnstile_solver", None)
         if solver is not None and getattr(solver, "_browser", None) is not None:
             return True
         return False
@@ -5127,6 +5145,7 @@ class MainWindow(QMainWindow):
             else os.path.dirname(os.path.abspath(__file__))
         )
         bundled_dir = os.path.join(app_dir, "playwright-chromium")
+        from chromium_updater import ChromiumUpdaterThread
         self._chromium_updater = ChromiumUpdaterThread(
             is_busy_fn=self._has_active_downloads_or_browser,
             bundled_dir=bundled_dir,
@@ -5144,6 +5163,7 @@ class MainWindow(QMainWindow):
     def manual_update_check(self):
         self._manual_update_requested = True
         self._start_chromium_update_check(force=True)
+        from update_logic import UpdateCheckerThread
         self.manual_checker = UpdateCheckerThread(CURRENT_VERSION, GITHUB_REPO, get_settings_path(), force=True)
         self.manual_checker.update_available.connect(self.prompt_update)
         self.manual_checker.check_finished.connect(self.update_last_check_time)
@@ -5186,6 +5206,7 @@ class MainWindow(QMainWindow):
                     "Downloading in the background now — BrassFork will update and restart automatically once finished.",
                 )
 
+        from update_logic import SilentUpdateDownloader
         self._silent_update_worker = SilentUpdateDownloader(version, download_url, parent=self)
         self._silent_update_worker.download_finished.connect(self._apply_silent_update)
         self._silent_update_worker.download_failed.connect(
@@ -5438,8 +5459,9 @@ class MainWindow(QMainWindow):
             self.switch_theme(self.settings.get("theme", "Dark"))
             self.max_workers = self.settings.get("max_workers", 3)
             new_timeout = self.settings.get("captcha_timeout", 10)
-            self.turnstile_solver.TOKEN_TIMEOUT = new_timeout
-            self.turnstile_solver.show_window = self.settings.get("show_solver_browser", False)
+            if self._turnstile_solver is not None:
+                self._turnstile_solver.TOKEN_TIMEOUT = new_timeout
+                self._turnstile_solver.show_window = self.settings.get("show_solver_browser", False)
             default_dir = self.settings.get("default_save_dir", os.path.join(os.path.expanduser("~"), "Downloads"))
             self.dir_input.setText(default_dir)
             self.extract_checkbox.setChecked(self.settings.get("extract_after_download", False))
@@ -7352,31 +7374,10 @@ if __name__ == "__main__":
     initial_settings = load_settings()
     apply_theme(app, initial_settings.get("theme", "Dark"))
     
-    # Determine base directory for assets
-    if hasattr(sys, '_MEIPASS'):
-        base_dir = sys._MEIPASS
-    else:
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        
-    # Show splash screen
-    splash_pixmap = QPixmap(os.path.join(base_dir, "BrassFork.png"))
-    
-    # If the image is extremely large, scale it down for the splash screen
-    if not splash_pixmap.isNull():
-        if splash_pixmap.width() > 600 or splash_pixmap.height() > 400:
-            splash_pixmap = splash_pixmap.scaled(600, 400, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-            
-    splash = QSplashScreen(splash_pixmap, Qt.WindowType.WindowStaysOnTopHint)
-    splash.show()
-    
-    # Allow Qt events to process so the splash screen renders immediately
-    app.processEvents()
-    
-    # Setup window and load things while splash is visible
+    # Create and show MainWindow immediately (zero splash screen, zero artificial delay)
     try:
-        window = MainWindow()
+        window = MainWindow(initial_settings=initial_settings)
     except Exception:
-        splash.close()
         _log_unhandled_exception(*sys.exc_info(), context="Startup crash", show_dialog=True)
         sys.exit(1)
     update_success_marker = os.environ.get("BRASSFORK_UPDATE_SUCCESS_MARKER")
@@ -7386,13 +7387,13 @@ if __name__ == "__main__":
                 marker.write("BrassFork started successfully.\n")
         except OSError:
             pass
-    
-    window._start_ipc_server()
 
-    # After 1 second (1000 ms), close splash and show main window
-    QTimer.singleShot(1000, splash.close)
-    QTimer.singleShot(1000, window.show)
+    window._start_ipc_server()
+    if _background_launch and initial_settings.get("close_to_tray", False) and window._tray_icon is not None:
+        window._tray_icon.show()
+    else:
+        window.show()
     if _cli_sources:
-        QTimer.singleShot(1150, lambda: window.ingest_sources(_cli_sources, from_external=True))
+        QTimer.singleShot(120, lambda: window.ingest_sources(_cli_sources, from_external=True))
     
     sys.exit(app.exec())
