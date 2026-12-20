@@ -123,11 +123,6 @@ from PyQt6.QtCore import (
     Qt, QTimer, QUrl, QEvent, QRectF, QSize, QPoint, QPointF, QDate,
     QByteArray, pyqtSignal, pyqtProperty, QLockFile, QPropertyAnimation, QEasingCurve
 )
-try:
-    from PyQt6.QtNetwork import QLocalServer, QLocalSocket
-except Exception:
-    QLocalServer = None
-    QLocalSocket = None
 from theme_styles import DARK_THEME_QSS, LIGHT_THEME_QSS
 import layout_manager
 import queue_manager
@@ -678,8 +673,10 @@ from download_backends import (
     detect_backend_type,
 )
 from torrent_engine import (
+    LoopbackIpcServer,
     TorrentEngine,
     default_torrent_settings,
+    send_ipc_sources,
     get_windows_association_status,
     inspect_torrent_file,
     list_network_interfaces,
@@ -709,9 +706,6 @@ from segmented import SegmentedDownload, probe as probe_ranges, state_path as se
 CURRENT_VERSION = "v1.0.2.3_01"
 UPSTREAM_SILVERSPOON_VERSION = "v1.6.0"
 GITHUB_REPO = "veritasfidei/BrassFork"
-_IPC_SERVER_NAME = "BrassFork_SingleInstance_IPC"
-
-
 def _normalize_ingest_source(raw: str) -> str:
     text = (raw or "").strip().strip('"').strip("'")
     if not text:
@@ -737,28 +731,9 @@ def _extract_cli_sources(argv_list) -> list:
         if not cleaned or cleaned.startswith("-"):
             continue
         low = cleaned.lower()
-        if low.startswith(("magnet:?", "http://", "https://")) or low.endswith(".torrent"):
+        if low.startswith(("magnet:", "http://", "https://")) or low.endswith(".torrent"):
             sources.append(cleaned)
     return sources
-
-
-def _send_ipc_sources(sources: list, timeout_ms: int = 1200) -> bool:
-    """Forward CLI sources (or an activation ping) to an already-running BrassFork instance."""
-    if QLocalSocket is None:
-        return False
-    try:
-        sock = QLocalSocket()
-        sock.connectToServer(_IPC_SERVER_NAME)
-        if not sock.waitForConnected(timeout_ms):
-            return False
-        payload = json.dumps({"sources": list(sources or [])}).encode("utf-8")
-        sock.write(payload)
-        sock.flush()
-        sock.waitForBytesWritten(timeout_ms)
-        sock.disconnectFromServer()
-        return True
-    except Exception:
-        return False
 
 def get_settings_path():
     return os.path.expanduser("~/.silverspoon_settings.json")
@@ -2900,6 +2875,7 @@ class MainWindow(QMainWindow):
     # succeeds; carries `now` and is handled on the GUI thread.
     _offpeak_open_ready = pyqtSignal(object)
     _verify_finished = pyqtSignal(str, object, object, bool)
+    _ipc_sources_received = pyqtSignal(list)
 
     def __init__(self):
         super().__init__()
@@ -3139,7 +3115,7 @@ class MainWindow(QMainWindow):
         self._closing = True
         if getattr(self, "_ipc_server", None) is not None:
             try:
-                self._ipc_server.close()
+                self._ipc_server.stop()
             except Exception:
                 pass
         if getattr(self, "_resize_helper", None) is not None:
@@ -5694,39 +5670,22 @@ class MainWindow(QMainWindow):
                 self.text_links.setText(text)
 
     def _start_ipc_server(self):
-        """Listen for magnet/.torrent launches from a second BrassFork invocation."""
-        if QLocalServer is None:
-            return
+        """Listen on authenticated loopback TCP for magnet/.torrent launches from another invocation."""
         try:
-            QLocalServer.removeServer(_IPC_SERVER_NAME)
-            self._ipc_server = QLocalServer(self)
-            self._ipc_server.newConnection.connect(self._on_ipc_connection)
-            self._ipc_server.listen(_IPC_SERVER_NAME)
+            self._ipc_sources_received.connect(self._handle_ipc_sources)
+            self._ipc_server = LoopbackIpcServer(
+                on_sources=lambda items: self._ipc_sources_received.emit(list(items or []))
+            )
+            self._ipc_server.start()
         except Exception as exc:
             logging.debug("IPC server unavailable: %s", exc)
             self._ipc_server = None
 
-    def _on_ipc_connection(self):
-        server = getattr(self, "_ipc_server", None)
-        if server is None:
-            return
-        while server.hasPendingConnections():
-            sock = server.nextPendingConnection()
-            if sock is None:
-                continue
-            try:
-                sock.waitForReadyRead(500)
-                raw = bytes(sock.readAll()).decode("utf-8", errors="replace").strip()
-                sock.disconnectFromServer()
-                if not raw:
-                    continue
-                payload = json.loads(raw)
-                sources = [s for s in payload.get("sources", []) if s and s != "__ACTIVATE__"]
-                self._restore_and_activate_window()
-                if sources:
-                    self.ingest_sources(sources, from_external=True)
-            except Exception as exc:
-                logging.debug("Failed reading IPC payload: %s", exc)
+    def _handle_ipc_sources(self, raw_sources):
+        sources = [s for s in (raw_sources or []) if s and s != "__ACTIVATE__"]
+        self._restore_and_activate_window()
+        if sources:
+            self.ingest_sources(sources, from_external=True)
 
     def _restore_and_activate_window(self):
         if self.isHidden():
@@ -5735,6 +5694,14 @@ class MainWindow(QMainWindow):
             self.showNormal()
         self.raise_()
         self.activateWindow()
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                hwnd = int(self.winId())
+                ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                ctypes.windll.user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
 
     def _mime_has_ingest_sources(self, mime_data) -> bool:
         if mime_data is None:
@@ -7362,7 +7329,7 @@ if __name__ == "__main__":
     if not _lock.tryLock(0):
         if _lock.error() == QLockFile.LockError.LockFailedError:
             # Forward magnet/.torrent CLI arguments (or window activation) to the running instance.
-            if _send_ipc_sources(_cli_sources or ["__ACTIVATE__"]):
+            if send_ipc_sources(_cli_sources or ["__ACTIVATE__"]):
                 sys.exit(0)
             if not _background_launch:
                 from PyQt6.QtWidgets import QMessageBox

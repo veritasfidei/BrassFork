@@ -9,6 +9,7 @@ atomic `.fastresume` persistence under `%LOCALAPPDATA%\\BrassFork\\torrent_state
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -18,7 +19,8 @@ import sys
 import threading
 import time
 import urllib.parse
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+import uuid
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import libtorrent_installer
 
@@ -1037,3 +1039,154 @@ def open_windows_default_apps_settings() -> bool:
         return True
     except Exception:
         return False
+
+
+def get_ipc_state_path(override_path: Optional[str] = None) -> str:
+    """Return the per-user file storing BrassFork's active loopback IPC port and auth token."""
+    if override_path:
+        return os.path.abspath(override_path)
+    return os.path.expanduser("~/.brassfork_ipc.json")
+
+
+class LoopbackIpcServer:
+    """Pure-stdlib authenticated TCP loopback IPC server for single-instance handoff.
+
+    Avoids PyQt6.QtNetwork / PyInstaller bundling issues and works reliably on Windows
+    when browsers or Explorer launch BrassFork with magnet: or .torrent arguments.
+    """
+
+    def __init__(
+        self,
+        on_sources: Callable[[List[str]], None],
+        state_path: Optional[str] = None,
+    ):
+        self._on_sources = on_sources
+        self.state_path = get_ipc_state_path(state_path)
+        self._token = uuid.uuid4().hex
+        self._sock: Optional[socket.socket] = None
+        self._thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
+        self.port: int = 0
+
+    def start(self) -> bool:
+        try:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(8)
+            srv.settimeout(0.5)
+            self._sock = srv
+            self.port = int(srv.getsockname()[1])
+            meta = json.dumps(
+                {"port": self.port, "token": self._token, "pid": os.getpid()}
+            ).encode("utf-8")
+            _atomic_write_bytes(self.state_path, meta)
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._serve_loop,
+                name="BrassFork-IpcServer",
+                daemon=True,
+            )
+            self._thread.start()
+            return True
+        except Exception as exc:
+            logging.debug("Failed to start loopback IPC server: %s", exc)
+            self.stop()
+            return False
+
+    def _serve_loop(self) -> None:
+        while not self._stop_event.is_set() and self._sock is not None:
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                conn.settimeout(1.5)
+                chunks: List[bytes] = []
+                total = 0
+                while total < 256 * 1024:
+                    data = conn.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+                    total += len(data)
+                    if b"\n" in data:
+                        break
+                raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+                if not raw:
+                    continue
+                payload = json.loads(raw)
+                if payload.get("token") != self._token:
+                    conn.sendall(b"ERR\n")
+                    continue
+                sources = [str(s) for s in (payload.get("sources") or []) if s]
+                conn.sendall(b"OK\n")
+                try:
+                    self._on_sources(sources)
+                except Exception as cb_exc:
+                    logging.debug("IPC callback error: %s", cb_exc)
+            except Exception as exc:
+                logging.debug("IPC connection error: %s", exc)
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+            self._sock = None
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        self._thread = None
+        try:
+            if os.path.isfile(self.state_path):
+                with open(self.state_path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if data.get("pid") == os.getpid():
+                    os.remove(self.state_path)
+        except Exception:
+            pass
+
+
+def send_ipc_sources(
+    sources: List[str],
+    state_path: Optional[str] = None,
+    retries: int = 5,
+    retry_delay_sec: float = 0.15,
+    timeout_sec: float = 1.5,
+) -> bool:
+    """Send magnet/.torrent CLI sources (or activation ping) to the running BrassFork instance."""
+    path = get_ipc_state_path(state_path)
+    payload_sources = list(sources or ["__ACTIVATE__"])
+    for attempt in range(max(1, int(retries))):
+        try:
+            if not os.path.isfile(path):
+                if attempt + 1 < retries:
+                    time.sleep(retry_delay_sec)
+                continue
+            with open(path, "r", encoding="utf-8") as fh:
+                meta = json.load(fh)
+            port = int(meta.get("port", 0))
+            token = str(meta.get("token", ""))
+            if port <= 0 or not token:
+                return False
+            msg = (json.dumps({"token": token, "sources": payload_sources}) + "\n").encode("utf-8")
+            with socket.create_connection(("127.0.0.1", port), timeout=timeout_sec) as sock:
+                sock.settimeout(timeout_sec)
+                sock.sendall(msg)
+                ack = sock.recv(64).decode("utf-8", errors="replace").strip()
+                if ack == "OK":
+                    return True
+        except Exception:
+            pass
+        if attempt + 1 < retries:
+            time.sleep(retry_delay_sec)
+    return False

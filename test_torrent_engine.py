@@ -6,7 +6,9 @@ import unittest
 from types import SimpleNamespace
 
 from torrent_engine import (
+    LoopbackIpcServer,
     TorrentEngine,
+    send_ipc_sources,
     build_libtorrent_settings_pack,
     default_torrent_settings,
     get_windows_association_status,
@@ -473,6 +475,36 @@ class TestTorrentEngine(unittest.TestCase):
             store[r"Software\BrassFork\Capabilities\URLAssociations"]["magnet"],
             "BrassFork.Magnet",
         )
+
+    def test_loopback_ipc_forwards_magnet_and_rejects_bad_token(self):
+        import json, socket, threading
+
+        received = []
+        evt = threading.Event()
+
+        def _on_sources(items):
+            received.append(list(items))
+            evt.set()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, "ipc.json")
+            srv = LoopbackIpcServer(on_sources=_on_sources, state_path=state_path)
+            self.assertTrue(srv.start())
+            try:
+                magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=TestFile"
+                self.assertTrue(send_ipc_sources([magnet], state_path=state_path))
+                self.assertTrue(evt.wait(2.0))
+                self.assertEqual(received, [[magnet]])
+
+                # Bad auth token must be rejected
+                with socket.create_connection(("127.0.0.1", srv.port), timeout=1.0) as s:
+                    s.sendall((json.dumps({"token": "wrong", "sources": ["magnet:?xt=bad"]}) + "\n").encode())
+                    resp = s.recv(64).decode().strip()
+                self.assertEqual(resp, "ERR")
+                self.assertEqual(len(received), 1)
+            finally:
+                srv.stop()
+            self.assertFalse(os.path.exists(state_path))
 
 if __name__ == "__main__":
     unittest.main()
