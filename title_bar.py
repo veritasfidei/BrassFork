@@ -215,6 +215,20 @@ def dispose_dialog(dialog, *, reclaim_memory: bool = True) -> None:
         _run_deferred_gc()
 
 
+def build_titlebar_menubar_qss(spec: dict) -> str:
+    """Return compact QSS for QMenuBar#integratedMenuBar so it can be folded into
+    the single application-level stylesheet (eliminating a 2nd full repolish on theme switch)."""
+    raw = compute_titlebar_colors(spec or {})
+    return (
+        f"QMenuBar#integratedMenuBar{{background:transparent;border:none;"
+        f"color:{raw['menu_text']};padding:0px 2px;spacing:2px;}}"
+        f"QMenuBar#integratedMenuBar::item{{background:transparent;"
+        f"padding:6px 10px;margin:2px 0px;border-radius:4px;color:{raw['menu_text']};}}"
+        f"QMenuBar#integratedMenuBar::item:selected,QMenuBar#integratedMenuBar::item:pressed{{"
+        f"background-color:{raw['menu_hover_bg']};color:{raw['menu_hover_text']};}}"
+    )
+
+
 if _HAS_PYQT6:
     def _to_qcolor(rgba) -> QColor:
         return QColor(rgba[0], rgba[1], rgba[2], rgba[3])
@@ -420,38 +434,22 @@ if _HAS_PYQT6:
                 )
                 self.icon_label.setPixmap(scaled)
 
-        def apply_theme_spec(self, spec: dict):
+        def apply_theme_spec(self, spec: dict, apply_menubar_qss: bool = False):
             self._palette = compute_titlebar_palette(spec)
             self.min_btn.set_palette_data(self._palette)
             self.max_btn.set_palette_data(self._palette)
             self.close_btn.set_palette_data(self._palette)
 
-            new_menu_qss = (
-                f"""
-                QMenuBar#integratedMenuBar {{
-                    background: transparent;
-                    border: none;
-                    color: {self._palette['menu_text']};
-                    padding: 0px 2px;
-                    spacing: 2px;
-                }}
-                QMenuBar#integratedMenuBar::item {{
-                    background: transparent;
-                    padding: 6px 10px;
-                    margin: 2px 0px;
-                    border-radius: 4px;
-                    color: {self._palette['menu_text']};
-                }}
-                QMenuBar#integratedMenuBar::item:selected,
-                QMenuBar#integratedMenuBar::item:pressed {{
-                    background-color: {self._palette['menu_hover_bg']};
-                    color: {self._palette['menu_hover_text']};
-                }}
-                """
-            )
-            if getattr(self, "_last_menu_qss", None) != new_menu_qss:
-                self.menu_bar.setStyleSheet(new_menu_qss)
-                self._last_menu_qss = new_menu_qss
+            # Integrated menubar rules are folded into the single app-level QSS to avoid
+            # triggering a second full CSS parse + subtree repolish on every theme switch.
+            if apply_menubar_qss:
+                new_menu_qss = build_titlebar_menubar_qss(spec)
+                if getattr(self, "_last_menu_qss", None) != new_menu_qss:
+                    self.menu_bar.setStyleSheet(new_menu_qss)
+                    self._last_menu_qss = new_menu_qss
+            elif getattr(self, "_last_menu_qss", None):
+                self.menu_bar.setStyleSheet("")
+                self._last_menu_qss = ""
             self.update()
 
         def sync_maximized_state(self, is_maximized: bool):

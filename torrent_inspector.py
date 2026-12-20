@@ -495,14 +495,30 @@ if _HAS_PYQT6:
             self.tabs.setTabBar(self._tab_bar)
             root.addWidget(self.tabs, stretch=1)
 
+            self._tab_built: set = set()
+            self._tab_builders = {
+                "torrent_graph": self._populate_swarm_graph_tab_ui,
+                "torrent_trackers": self._populate_trackers_tab_ui,
+                "torrent_peers": self._populate_peers_tab_ui,
+                "torrent_content": self._populate_content_tab_ui,
+                "torrent_webseeds": self._populate_webseeds_tab_ui,
+            }
             self._build_general_tab()
-            self._build_swarm_graph_tab()
-            self._build_trackers_tab()
-            self._build_peers_tab()
-            self._build_content_tab()
-            self._build_webseeds_tab()
+            self._tab_built.add("torrent_general")
+            for _sub_pid, _sub_title in (
+                ("torrent_graph", "Graph"),
+                ("torrent_trackers", "Trackers"),
+                ("torrent_peers", "Peers"),
+                ("torrent_content", "Content"),
+                ("torrent_webseeds", "HTTP Sources"),
+            ):
+                _placeholder = QWidget()
+                if _sub_pid == "torrent_graph":
+                    _placeholder.setStyleSheet("background: transparent;")
+                self._tab_widgets[_sub_pid] = _placeholder
+                self.tabs.addTab(_placeholder, _sub_title)
             self.piece_bar.popout_requested.connect(self.pieces_popout_requested.emit)
-            self.tabs.currentChanged.connect(lambda _idx: self.refresh_now())
+            self.tabs.currentChanged.connect(self._on_tab_changed)
 
             # Live 1-second refresh timer (only runs while visible and bound to a torrent)
             self._refresh_timer = QTimer(self)
@@ -614,9 +630,29 @@ if _HAS_PYQT6:
             self._tab_widgets["torrent_general"] = scroll
             self.tabs.addTab(scroll, "General")
 
-        def _build_swarm_graph_tab(self):
-            tab = QWidget()
-            tab.setStyleSheet("background: transparent;")
+        def _ensure_tab_built(self, panel_id: str) -> None:
+            if panel_id in self._tab_built:
+                return
+            builder = self._tab_builders.get(panel_id)
+            tab = self._tab_widgets.get(panel_id)
+            if builder is not None and tab is not None:
+                builder(tab)
+            self._tab_built.add(panel_id)
+
+        def _panel_id_for_widget(self, w) -> Optional[str]:
+            for pid, tw in self._tab_widgets.items():
+                if tw is w:
+                    return pid
+            return None
+
+        def _on_tab_changed(self, idx: int) -> None:
+            w = self.tabs.widget(idx)
+            pid = self._panel_id_for_widget(w)
+            if pid:
+                self._ensure_tab_built(pid)
+            self.refresh_now()
+
+        def _populate_swarm_graph_tab_ui(self, tab: QWidget):
             lay = QVBoxLayout(tab)
             lay.setContentsMargins(6, 6, 6, 6)
             lay.setSpacing(6)
@@ -646,17 +682,16 @@ if _HAS_PYQT6:
             self.swarm_graph = SwarmActivityGraph(tab)
             lay.addWidget(self.swarm_graph, stretch=1)
 
-            self._tab_widgets["torrent_graph"] = tab
-            self.tabs.addTab(tab, "Graph")
+            return tab
 
         def _on_clear_graph(self):
             if self._task is not None:
                 uid = getattr(self._task, "uid", "")
                 self._history.clear(uid)
-                self.swarm_graph.set_samples([], accent_hex=self._get_accent())
+                if "torrent_graph" in self._tab_built and hasattr(self, "swarm_graph"):
+                    self.swarm_graph.set_samples([], accent_hex=self._get_accent())
 
-        def _build_trackers_tab(self):
-            tab = QWidget()
+        def _populate_trackers_tab_ui(self, tab: QWidget):
             lay = QVBoxLayout(tab)
             lay.setContentsMargins(4, 4, 4, 4)
             lay.setSpacing(4)
@@ -692,11 +727,9 @@ if _HAS_PYQT6:
             self.trackers_tree.customContextMenuRequested.connect(self._show_trackers_menu)
             lay.addWidget(self.trackers_tree, stretch=1)
 
-            self._tab_widgets["torrent_trackers"] = tab
-            self.tabs.addTab(tab, "Trackers")
+            return tab
 
-        def _build_peers_tab(self):
-            tab = QWidget()
+        def _populate_peers_tab_ui(self, tab: QWidget):
             lay = QVBoxLayout(tab)
             lay.setContentsMargins(4, 4, 4, 4)
             lay.setSpacing(4)
@@ -735,11 +768,9 @@ if _HAS_PYQT6:
             self.peers_tree.customContextMenuRequested.connect(self._show_peers_menu)
             lay.addWidget(self.peers_tree, stretch=1)
 
-            self._tab_widgets["torrent_peers"] = tab
-            self.tabs.addTab(tab, "Peers")
+            return tab
 
-        def _build_content_tab(self):
-            tab = QWidget()
+        def _populate_content_tab_ui(self, tab: QWidget):
             lay = QVBoxLayout(tab)
             lay.setContentsMargins(4, 4, 4, 4)
             lay.setSpacing(4)
@@ -767,11 +798,9 @@ if _HAS_PYQT6:
             self.files_tree.customContextMenuRequested.connect(self._show_files_menu)
             lay.addWidget(self.files_tree, stretch=1)
 
-            self._tab_widgets["torrent_content"] = tab
-            self.tabs.addTab(tab, "Content")
+            return tab
 
-        def _build_webseeds_tab(self):
-            tab = QWidget()
+        def _populate_webseeds_tab_ui(self, tab: QWidget):
             lay = QVBoxLayout(tab)
             lay.setContentsMargins(4, 4, 4, 4)
             lay.setSpacing(4)
@@ -794,8 +823,7 @@ if _HAS_PYQT6:
             self.webseeds_tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
             lay.addWidget(self.webseeds_tree, stretch=1)
 
-            self._tab_widgets["torrent_webseeds"] = tab
-            self.tabs.addTab(tab, "HTTP Sources")
+            return tab
 
         # ------------------------------------------------------------------
         # Lifecycle & Live Refresh
@@ -838,6 +866,7 @@ if _HAS_PYQT6:
                     return
 
         def detach_tab_widget(self, panel_id: str):
+            self._ensure_tab_built(panel_id)
             w = self._tab_widgets.get(panel_id)
             if w is None:
                 return None
@@ -974,11 +1003,16 @@ if _HAS_PYQT6:
                 d.get("seeds", 0),
                 d.get("peers", 0),
             )
-            self.graph_stat_dl.setText(f"DL: {format_speed_human(d.get('download_rate', 0.0))}")
-            self.graph_stat_ul.setText(f"UL: {format_speed_human(d.get('upload_rate', 0.0))}")
-            self.graph_stat_seeds.setText(f"Seeds: {d.get('seeds', 0)} ({d.get('total_seeds', 0)})")
-            self.graph_stat_peers.setText(f"Peers: {d.get('peers', 0)} ({d.get('total_peers', 0)})")
-            self.graph_stat_avail.setText(f"Availability: {d.get('availability', 0.0):.2f}")
+            cur_pid = self._panel_id_for_widget(self.tabs.currentWidget())
+            if "torrent_graph" in self._tab_built and (
+                task_switched or cur_pid == "torrent_graph" or "torrent_graph" in self._detached_tab_ids
+            ):
+                self.graph_stat_dl.setText(f"DL: {format_speed_human(d.get('download_rate', 0.0))}")
+                self.graph_stat_ul.setText(f"UL: {format_speed_human(d.get('upload_rate', 0.0))}")
+                self.graph_stat_seeds.setText(f"Seeds: {d.get('seeds', 0)} ({d.get('total_seeds', 0)})")
+                self.graph_stat_peers.setText(f"Peers: {d.get('peers', 0)} ({d.get('total_peers', 0)})")
+                self.graph_stat_avail.setText(f"Availability: {d.get('availability', 0.0):.2f}")
+                self.swarm_graph.set_samples(self._history.get_samples(uid_now), accent_hex=self._get_accent())
 
             # Tab titles with live counts
             trackers = d.get("trackers", [])
@@ -998,17 +1032,22 @@ if _HAS_PYQT6:
                     if _idx >= 0:
                         self.tabs.setTabText(_idx, _txt)
 
-            # Refresh only the currently active secondary tab (plus on task switch) to save CPU
-            cur_tab = self.tabs.currentIndex()
-            if task_switched or cur_tab == 1:
-                self.swarm_graph.set_samples(self._history.get_samples(uid_now), accent_hex=self._get_accent())
-            if task_switched or cur_tab == 2:
+            # Refresh only built & active/detached secondary tabs to save CPU and keep widget tree lean
+            if "torrent_trackers" in self._tab_built and (
+                task_switched or cur_pid == "torrent_trackers" or "torrent_trackers" in self._detached_tab_ids
+            ):
                 self._populate_trackers(trackers)
-            if task_switched or cur_tab == 3:
+            if "torrent_peers" in self._tab_built and (
+                task_switched or cur_pid == "torrent_peers" or "torrent_peers" in self._detached_tab_ids
+            ):
                 self._populate_peers(peers_list)
-            if task_switched or cur_tab == 4:
+            if "torrent_content" in self._tab_built and (
+                task_switched or cur_pid == "torrent_content" or "torrent_content" in self._detached_tab_ids
+            ):
                 self._populate_files(files)
-            if task_switched or cur_tab == 5:
+            if "torrent_webseeds" in self._tab_built and (
+                task_switched or cur_pid == "torrent_webseeds" or "torrent_webseeds" in self._detached_tab_ids
+            ):
                 self._populate_webseeds(web_seeds)
 
         def _populate_trackers(self, trackers: List[Dict[str, Any]]) -> None:

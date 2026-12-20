@@ -2,6 +2,7 @@ import sys
 import os
 import gc
 import time
+from collections import OrderedDict
 import threading
 import re
 import subprocess
@@ -160,20 +161,20 @@ from PyQt6.QtWidgets import (
     QDockWidget, QTabWidget, QBoxLayout, QSystemTrayIcon, QScrollArea, QSplitter
 )
 from PyQt6.QtGui import (
-    QAction, QActionGroup, QDesktopServices, QIcon, QImage, QPixmap, QPixmapCache, QColor, QBrush, 
+    QAction, QActionGroup, QDesktopServices, QIcon, QImage, QImageReader, QPixmap, QPixmapCache, QColor, QBrush, 
     QKeySequence, QPalette, QPainter, QLinearGradient, QPen, QFont,
     QPainterPath
 )
 from PyQt6.QtCore import (
-    Qt, QTimer, QUrl, QEvent, QEventLoop, QRectF, QSize, QPoint, QPointF, QDate,
-    QByteArray, QThread, pyqtSignal, pyqtProperty, QLockFile, QPropertyAnimation, QEasingCurve
+    Qt, QTimer, QUrl, QEvent, QEventLoop, QRect, QRectF, QSize, QPoint, QPointF, QDate,
+    QBuffer, QByteArray, QThread, pyqtSignal, pyqtProperty, QLockFile, QPropertyAnimation, QEasingCurve
 )
 from theme_styles import DARK_THEME_QSS, LIGHT_THEME_QSS
 import layout_manager
 import queue_manager
 from title_bar import (
     CustomTitleBar, FramelessResizeHelper, ThemedModalDialog, ThemedInfoDialog,
-    dispose_dialog,
+    dispose_dialog, build_titlebar_menubar_qss,
     TopMenuBackdropCoordinator, WindowAnimator, install_menu_fade,
 )
 from theme_manager import (
@@ -553,6 +554,8 @@ def is_indeterminate_progress_status(status, progress: float = 0.0) -> bool:
 class ModernTaskDelegate(QStyledItemDelegate):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._status_color_cache = {}
+        self._status_cache_theme_id = None
 
     def paint(self, painter: QPainter, option, index):
         painter.save()
@@ -587,43 +590,62 @@ class ModernTaskDelegate(QStyledItemDelegate):
                 is_dark = window_bg.lightness() < 128
 
                 w_tokens = get_active_theme().get("widgets", {})
-                if is_dark:
-                    if is_error:
-                        key, bg_a, bd_a, fb, fb_t = "status_error", 32, 145, "#ef4444", "#fca5a5"
-                    elif is_done:
-                        key, bg_a, bd_a, fb, fb_t = "status_done", 28, 145, "#22c55e", "#86efac"
-                    elif is_active:
-                        key, bg_a, bd_a, fb, fb_t = "status_active", 28, 145, "#0ea5e9", "#7dd3fc"
-                    elif is_paused:
-                        key, bg_a, bd_a, fb, fb_t = "status_paused", 24, 130, "#eab308", "#fde047"
-                    else:
-                        key, bg_a, bd_a, fb, fb_t = "status_idle", 24, 90, "#64748b", "#cbd5e1"
-                    base_hex = w_tokens.get(key, fb)
-                    bg_color = _qcolor(base_hex, fb, alpha_override=bg_a)
-                    border_color = _qcolor(base_hex, fb, alpha_override=bd_a)
-                    text_color = _qcolor(w_tokens.get(f"{key}_text", fb_t), fb_t)
+                theme_id = id(w_tokens)
+                if self._status_cache_theme_id != theme_id:
+                    self._status_color_cache.clear()
+                    self._status_cache_theme_id = theme_id
+                if is_error:
+                    status_kind = "error"
+                elif is_done:
+                    status_kind = "done"
+                elif is_active:
+                    status_kind = "active"
+                elif is_paused:
+                    status_kind = "paused"
                 else:
-                    # Light mode high-contrast text and solid legible backgrounds
-                    if is_error:
-                        bg_color = QColor(254, 242, 242)
-                        border_color = _qcolor(w_tokens.get("status_error"), "#f87171")
-                        text_color = _qcolor(w_tokens.get("status_error_text"), "#991b1b")
-                    elif is_done:
-                        bg_color = QColor(240, 253, 244)
-                        border_color = _qcolor(w_tokens.get("status_done"), "#4ade80")
-                        text_color = _qcolor(w_tokens.get("status_done_text"), "#166534")
-                    elif is_active:
-                        bg_color = QColor(240, 249, 255)
-                        border_color = _qcolor(w_tokens.get("status_active"), "#38bdf8")
-                        text_color = _qcolor(w_tokens.get("status_active_text"), "#075985")
-                    elif is_paused:
-                        bg_color = QColor(254, 252, 232)
-                        border_color = _qcolor(w_tokens.get("status_paused"), "#facc15")
-                        text_color = _qcolor(w_tokens.get("status_paused_text"), "#854d0e")
+                    status_kind = "idle"
+                ckey = (status_kind, is_dark)
+                cached_colors = self._status_color_cache.get(ckey)
+                if cached_colors is not None:
+                    bg_color, border_color, text_color = cached_colors
+                else:
+                    if is_dark:
+                        if status_kind == "error":
+                            key, bg_a, bd_a, fb, fb_t = "status_error", 32, 145, "#ef4444", "#fca5a5"
+                        elif status_kind == "done":
+                            key, bg_a, bd_a, fb, fb_t = "status_done", 28, 145, "#22c55e", "#86efac"
+                        elif status_kind == "active":
+                            key, bg_a, bd_a, fb, fb_t = "status_active", 28, 145, "#0ea5e9", "#7dd3fc"
+                        elif status_kind == "paused":
+                            key, bg_a, bd_a, fb, fb_t = "status_paused", 24, 130, "#eab308", "#fde047"
+                        else:
+                            key, bg_a, bd_a, fb, fb_t = "status_idle", 24, 90, "#64748b", "#cbd5e1"
+                        base_hex = w_tokens.get(key, fb)
+                        bg_color = _qcolor(base_hex, fb, alpha_override=bg_a)
+                        border_color = _qcolor(base_hex, fb, alpha_override=bd_a)
+                        text_color = _qcolor(w_tokens.get(f"{key}_text", fb_t), fb_t)
                     else:
-                        bg_color = QColor(248, 250, 252)
-                        border_color = _qcolor(w_tokens.get("status_idle"), "#cbd5e1")
-                        text_color = _qcolor(w_tokens.get("status_idle_text"), "#334155")
+                        if status_kind == "error":
+                            bg_color = QColor(254, 242, 242)
+                            border_color = _qcolor(w_tokens.get("status_error"), "#f87171")
+                            text_color = _qcolor(w_tokens.get("status_error_text"), "#991b1b")
+                        elif status_kind == "done":
+                            bg_color = QColor(240, 253, 244)
+                            border_color = _qcolor(w_tokens.get("status_done"), "#4ade80")
+                            text_color = _qcolor(w_tokens.get("status_done_text"), "#166534")
+                        elif status_kind == "active":
+                            bg_color = QColor(240, 249, 255)
+                            border_color = _qcolor(w_tokens.get("status_active"), "#38bdf8")
+                            text_color = _qcolor(w_tokens.get("status_active_text"), "#075985")
+                        elif status_kind == "paused":
+                            bg_color = QColor(254, 252, 232)
+                            border_color = _qcolor(w_tokens.get("status_paused"), "#facc15")
+                            text_color = _qcolor(w_tokens.get("status_paused_text"), "#854d0e")
+                        else:
+                            bg_color = QColor(248, 250, 252)
+                            border_color = _qcolor(w_tokens.get("status_idle"), "#cbd5e1")
+                            text_color = _qcolor(w_tokens.get("status_idle_text"), "#334155")
+                    self._status_color_cache[ckey] = (bg_color, border_color, text_color)
 
                 tag_height = 18
                 tag_y = rect.y() + (rect.height() - tag_height) / 2
@@ -827,7 +849,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.3"
-INTERNAL_BUILD_NUMBER = 63
+INTERNAL_BUILD_NUMBER = 64
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -1062,8 +1084,89 @@ def _trim_process_memory(clear_pixmap_cache: bool = False):
 
 _PREWARMED_BG_IMAGES = {}
 _PREWARMED_SCALED_BG = {}
+_BG_BYTES_CACHE = OrderedDict()
+_BG_BYTES_CACHE_BYTES = 0
+_BG_BYTES_CACHE_MAX_BYTES = 3 * 1024 * 1024  # 3 MiB cap for raw compressed wallpaper bytes
+_BG_BYTES_CACHE_LOCK = threading.Lock()
+_BG_COMPOSITED_MAX_BYTES = 12 * 1024 * 1024  # 12 MiB cap for opaque RGB32 composited backdrops
 _LIVE_QSS_APPLY_COUNT = 0
 _LIVE_DRAG_ACTIVE = False
+
+
+def _read_bg_file_bytes(bg_path: str) -> bytes:
+    """Tier-1 wallpaper cache: keep compressed JPEG/PNG bytes in a 3 MiB LRU so theme
+    toggles never hit disk while using minimal RAM."""
+    global _BG_BYTES_CACHE_BYTES
+    if not bg_path:
+        return b""
+    with _BG_BYTES_CACHE_LOCK:
+        cached = _BG_BYTES_CACHE.get(bg_path)
+        if cached is not None:
+            _BG_BYTES_CACHE.move_to_end(bg_path)
+            return cached
+    if not os.path.isfile(bg_path):
+        return b""
+    try:
+        with open(bg_path, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return b""
+    size = len(raw)
+    if size <= _BG_BYTES_CACHE_MAX_BYTES:
+        with _BG_BYTES_CACHE_LOCK:
+            old = _BG_BYTES_CACHE.pop(bg_path, None)
+            if old is not None:
+                _BG_BYTES_CACHE_BYTES -= len(old)
+            while _BG_BYTES_CACHE and (_BG_BYTES_CACHE_BYTES + size) > _BG_BYTES_CACHE_MAX_BYTES:
+                _, evicted = _BG_BYTES_CACHE.popitem(last=False)
+                _BG_BYTES_CACHE_BYTES -= len(evicted)
+            _BG_BYTES_CACHE[bg_path] = raw
+            _BG_BYTES_CACHE_BYTES += size
+    return raw
+
+
+def _decode_wallpaper_to_target(bg_path: str, target_w_px: int, target_h_px: int, fit: str = "cover") -> QImage:
+    """Fast direct-to-target wallpaper decode using QImageReader + libjpeg-turbo IDCT scaling.
+    Avoids allocating full 4K decoded bitmaps in RAM and outputs opaque Format_RGB32."""
+    raw = _read_bg_file_bytes(bg_path)
+    if not raw:
+        return QImage()
+    tw = max(1, int(target_w_px))
+    th = max(1, int(target_h_px))
+    ba = QByteArray(raw)
+    buf = QBuffer(ba)
+    if not buf.open(QBuffer.OpenModeFlag.ReadOnly):
+        return QImage()
+    try:
+        reader = QImageReader(buf)
+        reader.setAutoTransform(True)
+        src_size = reader.size()
+        if src_size.isValid() and src_size.width() > 0 and src_size.height() > 0:
+            sw, sh = src_size.width(), src_size.height()
+            if fit == "stretch":
+                reader.setScaledSize(QSize(tw, th))
+            elif fit == "contain":
+                scale = min(tw / float(sw), th / float(sh))
+                nw = max(1, int(round(sw * scale)))
+                nh = max(1, int(round(sh * scale)))
+                reader.setScaledSize(QSize(nw, nh))
+            else:
+                # "cover": scale to fill and clip directly inside reader
+                scale = max(tw / float(sw), th / float(sh))
+                nw = max(tw, int(round(sw * scale)))
+                nh = max(th, int(round(sh * scale)))
+                reader.setScaledSize(QSize(nw, nh))
+                cx = max(0, (nw - tw) // 2)
+                cy = max(0, (nh - th) // 2)
+                reader.setScaledClipRect(QRect(cx, cy, tw, th))
+        img = reader.read()
+    finally:
+        buf.close()
+    if img.isNull():
+        return QImage()
+    if img.format() != QImage.Format.Format_RGB32:
+        img = img.convertToFormat(QImage.Format.Format_RGB32)
+    return img
 
 
 def purge_qt_style_caches(app, reset_stylesheet: bool = False):
@@ -1091,10 +1194,13 @@ def purge_qt_style_caches(app, reset_stylesheet: bool = False):
         gc.collect()
 
 
-def _optimize_qss_for_runtime(raw_qss: str, cache_result: bool = True) -> str:
-    """Minify QSS and strip global QWidget font-family/font-size rules (set once on QApplication)
-    so Qt6 skips expensive global QEvent.FontChange + layout sizeHint recalculations on theme switch."""
-    cached = _FAST_QSS_CACHE.get(raw_qss)
+def _optimize_qss_for_runtime(raw_qss: str, cache_result: bool = True, spec: dict = None) -> str:
+    """Minify QSS, strip global QWidget font-family/font-size rules (set once on QApplication),
+    and fold QMenuBar#integratedMenuBar rules into the single app-level stylesheet so Qt6
+    performs ONE CSS parse + repolish pass instead of two on every theme switch."""
+    menu_qss = build_titlebar_menubar_qss(spec) if spec else ""
+    cache_key = (raw_qss, menu_qss)
+    cached = _FAST_QSS_CACHE.get(cache_key)
     if cached is not None:
         return cached
     # Remove CSS comments
@@ -1108,10 +1214,12 @@ def _optimize_qss_for_runtime(raw_qss: str, cache_result: bool = True) -> str:
     s = re.sub(r"(?<![A-Za-z0-9_#:.])QWidget\s*\{([^}]*)\}", _strip_qwidget_font, s)
     # Collapse excess whitespace/blank lines for faster Qt CSS lexing
     s = "\n".join(line.strip() for line in s.splitlines() if line.strip())
+    if menu_qss:
+        s = f"{s}\n{menu_qss}" if s else menu_qss
     if cache_result:
         if len(_FAST_QSS_CACHE) >= 32:
             _FAST_QSS_CACHE.clear()
-        _FAST_QSS_CACHE[raw_qss] = s
+        _FAST_QSS_CACHE[cache_key] = s
     return s
 
 
@@ -1213,10 +1321,13 @@ def apply_theme(app, theme_name, force: bool = False):
     set_active_theme(spec)
     c = spec["colors"]
     base_tone = "Light" if spec.get("base") == "Light" or applied_name == "Light" else "Dark"
-    fast_qss = _optimize_qss_for_runtime(spec["qss"])
+    fast_qss = _optimize_qss_for_runtime(spec["qss"], spec=spec)
 
-    # Freeze repaints across top-level windows so palette + QSS paint in ONE pass
-    frozen_widgets = [w for w in app.topLevelWidgets() if w.isVisible() and w.updatesEnabled()]
+    # Freeze repaints across visible, non-minimized top-level windows so palette + QSS paint in ONE pass
+    frozen_widgets = [
+        w for w in app.topLevelWidgets()
+        if w.isVisible() and not w.isMinimized() and w.updatesEnabled()
+    ]
     for w in frozen_widgets:
         w.setUpdatesEnabled(False)
     try:
@@ -1255,7 +1366,7 @@ def apply_live_theme_spec(app, spec, background_only: bool = False, live_drag: b
 
     _LIVE_DRAG_ACTIVE = bool(live_drag)
     set_active_theme(spec)
-    fast_qss = _optimize_qss_for_runtime(spec.get("qss", ""), cache_result=not live_drag)
+    fast_qss = _optimize_qss_for_runtime(spec.get("qss", ""), cache_result=not live_drag, spec=spec)
 
     # Ultra-fast path: background/scrim/opacity changes when QSS didn't change
     if background_only and fast_qss == _LAST_APPLIED_QSS:
@@ -4217,7 +4328,9 @@ class MainWindow(QMainWindow):
         self._bg_pixmap_path = ""
         self._bg_raw_cache = {}
         self._bg_scaled_cache = {}
-        self._bg_composited_cache = {}
+        self._bg_composited_cache = OrderedDict()
+        self._bg_composited_bytes = 0
+        self._bg_decode_pending_path = ""
         self._theme_transition_overlay = None
         self._settings_save_timer = QTimer(self)
         self._settings_save_timer.setSingleShot(True)
@@ -4819,7 +4932,7 @@ class MainWindow(QMainWindow):
             action = QAction(f"{name} Theme", self.theme_menu, checkable=True)
             self._theme_action_group.addAction(action)
             action.setChecked(name == current_theme)
-            action.triggered.connect(lambda checked=False, t=name: QTimer.singleShot(0, lambda tn=t: self.switch_theme(tn)))
+            action.triggered.connect(lambda checked=False, t=name: (self.theme_menu.hide(), QTimer.singleShot(0, lambda tn=t: self.switch_theme(tn))))
             self.theme_menu.addAction(action)
             self.theme_actions[name] = action
 
@@ -4829,7 +4942,7 @@ class MainWindow(QMainWindow):
                 action = QAction(name, self.theme_menu, checkable=True)
                 self._theme_action_group.addAction(action)
                 action.setChecked(name == current_theme)
-                action.triggered.connect(lambda checked=False, t=name: QTimer.singleShot(0, lambda tn=t: self.switch_theme(tn)))
+                action.triggered.connect(lambda checked=False, t=name: (self.theme_menu.hide(), QTimer.singleShot(0, lambda tn=t: self.switch_theme(tn))))
                 self.theme_menu.addAction(action)
                 self.theme_actions[name] = action
 
@@ -4847,45 +4960,42 @@ class MainWindow(QMainWindow):
         self.theme_menu.addAction(open_folder_action)
 
     def _start_theme_prewarm(self):
-        """Pre-resolve theme specs and decode + pre-scale wallpaper QImages off the UI thread
-        so switching themes later has zero disk, JPEG decode, or SmoothTransformation latency."""
+        """Pre-resolve theme specs, warm Tier-1 compressed wallpaper bytes (<= 3 MiB), and
+        pre-decode 1 wallpaper at physical target pixels off the UI thread."""
         if getattr(self, "_closing", False):
             return
-        target_w = max(1, self.width())
-        target_h = max(1, self.height())
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        phys_w = max(1, int(round(self.width() * dpr)))
+        phys_h = max(1, int(round(self.height() * dpr)))
         def _worker():
             try:
                 for name in list_theme_names():
                     spec = resolve_theme(name)
+                    # Pre-populate compiled runtime QSS cache too
+                    _optimize_qss_for_runtime(spec.get("qss", ""), cache_result=True, spec=spec)
                     bg = spec.get("background", {})
                     bg_path = bg.get("resolved_image", "")
                     fit = bg.get("fit", "cover")
                     if bg_path and os.path.isfile(bg_path):
-                        skey = (bg_path, target_w, target_h, fit)
+                        _read_bg_file_bytes(bg_path)
+                        skey = (bg_path, phys_w, phys_h, fit)
                         if skey not in _PREWARMED_SCALED_BG and len(_PREWARMED_SCALED_BG) < 1:
-                            img = QImage(bg_path)
+                            img = _decode_wallpaper_to_target(bg_path, phys_w, phys_h, fit)
                             if not img.isNull():
-                                if fit == "contain":
-                                    aspect = Qt.AspectRatioMode.KeepAspectRatio
-                                elif fit == "stretch":
-                                    aspect = Qt.AspectRatioMode.IgnoreAspectRatio
-                                else:
-                                    aspect = Qt.AspectRatioMode.KeepAspectRatioByExpanding
-                                _PREWARMED_SCALED_BG[skey] = img.scaled(
-                                    target_w, target_h, aspect, Qt.TransformationMode.SmoothTransformation
-                                )
-                                del img
+                                _PREWARMED_SCALED_BG[skey] = img
             except Exception:
                 pass
-        threading.Thread(target=_worker, daemon=True).start()
+        threading.Thread(target=_worker, name="BrassFork-ThemePrewarm", daemon=True).start()
 
     def reload_themes(self):
         invalidate_theme_cache()
         _PREWARMED_BG_IMAGES.clear()
         _PREWARMED_SCALED_BG.clear()
-        self._bg_raw_cache.clear()
-        self._bg_scaled_cache.clear()
-        self._bg_composited_cache.clear()
+        self._clear_bg_caches()
+        with _BG_BYTES_CACHE_LOCK:
+            _BG_BYTES_CACHE.clear()
+            global _BG_BYTES_CACHE_BYTES
+            _BG_BYTES_CACHE_BYTES = 0
         self._bg_pixmap = None
         self._bg_pixmap_path = ""
         current = self.settings.get("theme", "Dark")
@@ -4925,8 +5035,9 @@ class MainWindow(QMainWindow):
     def _on_theme_studio_saved(self, saved_name: str):
         global _LIVE_QSS_APPLY_COUNT
         invalidate_theme_cache()
-        # Keep raw wallpaper pixmaps warm; only clear composited tint/scrim cache
+        # Keep Tier-1 compressed wallpaper bytes warm; only clear composited tint/scrim cache
         self._bg_composited_cache.clear()
+        self._bg_composited_bytes = 0
         self.settings["theme"] = saved_name
         self._rebuild_theme_menu()
         self.switch_theme(saved_name, force=True)
@@ -4935,6 +5046,7 @@ class MainWindow(QMainWindow):
     def _on_theme_studio_changed(self, active_override: str = None):
         invalidate_theme_cache()
         self._bg_composited_cache.clear()
+        self._bg_composited_bytes = 0
         available = list_theme_names()
         if active_override and active_override in available:
             self.settings["theme"] = active_override
@@ -4942,101 +5054,125 @@ class MainWindow(QMainWindow):
             self.settings["theme"] = "Dark"
         self._rebuild_theme_menu()
 
-    def _get_raw_bg_pixmap(self, bg_path: str):
-        if not bg_path:
-            return None
-        pm = self._bg_raw_cache.get(bg_path)
-        if pm is not None:
-            return pm
-        prewarmed = _PREWARMED_BG_IMAGES.pop(bg_path, None)
-        if prewarmed is not None and not prewarmed.isNull():
-            pm = QPixmap.fromImage(prewarmed)
-        elif os.path.isfile(bg_path):
-            pm = QPixmap(bg_path)
-        else:
-            return None
-        if pm.isNull():
-            return None
-        self._bg_raw_cache.clear()
-        self._bg_raw_cache[bg_path] = pm
-        return pm
+    def _composited_cache_key(self, spec: dict, rect, dpr: float):
+        bg = spec.get("background", {})
+        fit = bg.get("fit", "cover")
+        opacity = float(bg.get("opacity", 0.50))
+        scrim_opacity = float(bg.get("scrim_opacity", 0.50))
+        scrim_color = bg.get("scrim_color", spec["colors"]["window_bg"])
+        win_bg = spec["colors"]["window_bg"]
+        phys_w = max(1, int(round(rect.width() * dpr)))
+        phys_h = max(1, int(round(rect.height() * dpr)))
+        return (
+            self._bg_pixmap_path, phys_w, phys_h, round(dpr, 2), fit,
+            round(opacity, 3), round(scrim_opacity, 3), str(scrim_color), str(win_bg),
+        )
 
-    def _on_bg_ready(self, bg_path: str, raw_img, scaled_img):
+    def _put_composited_bg(self, cache_key, pm: QPixmap):
+        """Tier-2 byte-budgeted LRU (<= 12 MiB) for opaque composited backdrops.
+        Holds 2-3 themes at 1080p/720p for 0 ms instant toggling; caps to 1 at 4K."""
+        pm_bytes = max(1, pm.width() * pm.height() * 4)
+        old = self._bg_composited_cache.pop(cache_key, None)
+        if old is not None:
+            self._bg_composited_bytes = max(0, self._bg_composited_bytes - max(1, old.width() * old.height() * 4))
+        while self._bg_composited_cache and (self._bg_composited_bytes + pm_bytes) > _BG_COMPOSITED_MAX_BYTES:
+            _, evicted = self._bg_composited_cache.popitem(last=False)
+            self._bg_composited_bytes = max(0, self._bg_composited_bytes - max(1, evicted.width() * evicted.height() * 4))
+        self._bg_composited_cache[cache_key] = pm
+        self._bg_composited_bytes += pm_bytes
+
+    def _clear_bg_caches(self):
+        self._bg_raw_cache.clear()
+        self._bg_scaled_cache.clear()
+        self._bg_composited_cache.clear()
+        self._bg_composited_bytes = 0
+
+    def _on_bg_ready(self, bg_path: str, decoded_img, meta):
         if getattr(self, "_closing", False) or bg_path != self._bg_pixmap_path:
             return
-        if raw_img is not None and not raw_img.isNull():
-            pm = QPixmap.fromImage(raw_img)
-            if not pm.isNull():
-                self._bg_raw_cache.clear()
-                self._bg_raw_cache[bg_path] = pm
-                self._bg_pixmap = pm
-                if scaled_img is not None and not scaled_img.isNull():
-                    sp = QPixmap.fromImage(scaled_img)
-                    if not sp.isNull():
-                        spec = get_active_theme()
-                        fit = spec.get("background", {}).get("fit", "cover")
-                        skey = (bg_path, sp.width(), sp.height(), fit)
-                        self._bg_scaled_cache.clear()
-                        self._bg_scaled_cache[skey] = sp
-                self._bg_composited_cache.clear()
+        self._bg_decode_pending_path = ""
+        if decoded_img is not None and not decoded_img.isNull():
+            sp = QPixmap.fromImageInPlace(decoded_img)
+            if not sp.isNull():
+                phys_w, phys_h, fit = meta
+                skey = (bg_path, phys_w, phys_h, fit)
+                self._bg_scaled_cache.clear()
+                self._bg_scaled_cache[skey] = sp
+                self._bg_pixmap = sp
                 self.update()
 
     def reload_theme_background(self, async_load: bool = False, apply_title_bar: bool = True):
         spec = get_active_theme()
         bg = spec.get("background", {})
         bg_path = bg.get("resolved_image", "")
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        rect = self.rect()
         if bg_path != self._bg_pixmap_path:
             self._bg_pixmap_path = bg_path
-            if async_load and bg_path and bg_path not in self._bg_raw_cache and bg_path not in _PREWARMED_BG_IMAGES and os.path.isfile(bg_path):
+            if not bg_path:
                 self._bg_pixmap = None
-                target_w = max(1, self.width())
-                target_h = max(1, self.height())
-                fit = bg.get("fit", "cover")
-                def _decode_worker():
-                    try:
-                        img = QImage(bg_path)
-                        if img.isNull():
-                            return
-                        if fit == "contain":
-                            aspect = Qt.AspectRatioMode.KeepAspectRatio
-                        elif fit == "stretch":
-                            aspect = Qt.AspectRatioMode.IgnoreAspectRatio
-                        else:
-                            aspect = Qt.AspectRatioMode.KeepAspectRatioByExpanding
-                        scaled = img.scaled(target_w, target_h, aspect, Qt.TransformationMode.SmoothTransformation)
-                        self._bg_ready.emit(bg_path, img, scaled)
-                    except Exception:
-                        pass
-                threading.Thread(target=_decode_worker, name="BrassFork-BgDecode", daemon=True).start()
+                self._bg_decode_pending_path = ""
             else:
-                self._bg_pixmap = self._get_raw_bg_pixmap(bg_path)
+                # Fast-path: if exact composited backdrop is already in Tier-2 LRU, zero decode needed!
+                ckey = self._composited_cache_key(spec, rect, dpr)
+                if ckey in self._bg_composited_cache:
+                    self._bg_composited_cache.move_to_end(ckey)
+                    self._bg_pixmap = self._bg_composited_cache[ckey]
+                    self._bg_decode_pending_path = ""
+                else:
+                    phys_w = max(1, int(round(rect.width() * dpr)))
+                    phys_h = max(1, int(round(rect.height() * dpr)))
+                    fit = bg.get("fit", "cover")
+                    skey = (bg_path, phys_w, phys_h, fit)
+                    pre_img = _PREWARMED_SCALED_BG.pop(skey, None)
+                    if pre_img is not None and not pre_img.isNull():
+                        sp = QPixmap.fromImageInPlace(pre_img)
+                        self._bg_scaled_cache.clear()
+                        self._bg_scaled_cache[skey] = sp
+                        self._bg_pixmap = sp
+                        self._bg_decode_pending_path = ""
+                    elif async_load and os.path.isfile(bg_path):
+                        self._bg_pixmap = None
+                        self._bg_decode_pending_path = bg_path
+                        def _decode_worker():
+                            try:
+                                img = _decode_wallpaper_to_target(bg_path, phys_w, phys_h, fit)
+                                if not img.isNull():
+                                    self._bg_ready.emit(bg_path, img, (phys_w, phys_h, fit))
+                            except Exception:
+                                pass
+                        threading.Thread(target=_decode_worker, name="BrassFork-BgDecode", daemon=True).start()
+                    else:
+                        img = _decode_wallpaper_to_target(bg_path, phys_w, phys_h, fit)
+                        if not img.isNull():
+                            sp = QPixmap.fromImageInPlace(img)
+                            self._bg_scaled_cache.clear()
+                            self._bg_scaled_cache[skey] = sp
+                            self._bg_pixmap = sp
+                        else:
+                            self._bg_pixmap = None
         if apply_title_bar and getattr(self, "custom_title_bar", None) is not None:
             self.custom_title_bar.apply_theme_spec(spec)
         for dock in getattr(self, "docks", {}).values():
-            if dock.isFloating():
+            if dock.isVisible() and dock.isFloating():
                 dock.update()
         self.update()
 
-    def _get_scaled_bg_pixmap(self, bg_path: str, size, fit: str):
-        if not bg_path or self._bg_pixmap is None:
+    def _get_scaled_bg_pixmap(self, bg_path: str, phys_w: int, phys_h: int, fit: str):
+        if not bg_path:
             return None
-        skey = (bg_path, size.width(), size.height(), fit)
+        skey = (bg_path, phys_w, phys_h, fit)
         cached = self._bg_scaled_cache.get(skey)
         if cached is not None:
             return cached
         pre_img = _PREWARMED_SCALED_BG.pop(skey, None)
         if pre_img is not None and not pre_img.isNull():
-            scaled = QPixmap.fromImage(pre_img)
+            scaled = QPixmap.fromImageInPlace(pre_img)
         else:
-            if fit == "contain":
-                aspect = Qt.AspectRatioMode.KeepAspectRatio
-            elif fit == "stretch":
-                aspect = Qt.AspectRatioMode.IgnoreAspectRatio
-            else:
-                aspect = Qt.AspectRatioMode.KeepAspectRatioByExpanding
-            scaled = self._bg_pixmap.scaled(
-                size, aspect, Qt.TransformationMode.SmoothTransformation
-            )
+            img = _decode_wallpaper_to_target(bg_path, phys_w, phys_h, fit)
+            if img.isNull():
+                return None
+            scaled = QPixmap.fromImageInPlace(img)
         self._bg_scaled_cache.clear()
         self._bg_scaled_cache[skey] = scaled
         return scaled
@@ -5048,36 +5184,49 @@ class MainWindow(QMainWindow):
         scrim_opacity = float(bg.get("scrim_opacity", 0.50))
         scrim_color = bg.get("scrim_color", spec["colors"]["window_bg"])
         win_bg = spec["colors"]["window_bg"]
-        cache_key = (
-            self._bg_pixmap_path, rect.width(), rect.height(), fit,
-            round(opacity, 3), round(scrim_opacity, 3), str(scrim_color), str(win_bg),
-        )
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        phys_w = max(1, int(round(rect.width() * dpr)))
+        phys_h = max(1, int(round(rect.height() * dpr)))
+        cache_key = self._composited_cache_key(spec, rect, dpr)
         cached = self._bg_composited_cache.get(cache_key)
         if cached is not None:
+            self._bg_composited_cache.move_to_end(cache_key)
+            self._last_painted_bg = cached
             return cached
 
         # During live color dragging, reuse a single scratch QPixmap instead of allocating
         # and caching dozens of multi-megabyte GDI pixmaps in _bg_composited_cache
+        target_sz = QSize(phys_w, phys_h)
         if _LIVE_DRAG_ACTIVE:
             scratch = getattr(self, "_bg_live_scratch", None)
-            if scratch is None or scratch.size() != rect.size():
-                scratch = QPixmap(rect.size())
+            if scratch is None or scratch.size() != target_sz:
+                scratch = QPixmap(target_sz)
+                scratch.setDevicePixelRatio(dpr)
                 self._bg_live_scratch = scratch
             composed = scratch
         else:
-            composed = QPixmap(rect.size())
+            composed = QPixmap(target_sz)
+            composed.setDevicePixelRatio(dpr)
         composed.fill(_qcolor(win_bg, "#101421"))
         cp = QPainter(composed)
-        cp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        if self._bg_pixmap is not None and bg.get("resolved_image") and opacity > 0.005:
-            scaled = self._get_scaled_bg_pixmap(self._bg_pixmap_path, rect.size(), fit)
+        bg_pending = (getattr(self, "_bg_decode_pending_path", "") == self._bg_pixmap_path and self._bg_pixmap is None)
+        if self._bg_pixmap_path and bg.get("resolved_image") and opacity > 0.005 and not bg_pending:
+            scaled = self._get_scaled_bg_pixmap(self._bg_pixmap_path, phys_w, phys_h, fit)
             if scaled is not None and not scaled.isNull():
-                x = (rect.width() - scaled.width()) // 2
-                y = (rect.height() - scaled.height()) // 2
-                cp.setOpacity(max(0.0, min(1.0, opacity)))
-                cp.drawPixmap(x, y, scaled)
-                cp.setOpacity(1.0)
+                scaled.setDevicePixelRatio(dpr)
+                lw = scaled.width() / dpr
+                lh = scaled.height() / dpr
+                x = int(round((rect.width() - lw) * 0.5))
+                y = int(round((rect.height() - lh) * 0.5))
+                if opacity >= 0.995:
+                    cp.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+                    cp.drawPixmap(x, y, scaled)
+                    cp.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+                else:
+                    cp.setOpacity(max(0.0, min(1.0, opacity)))
+                    cp.drawPixmap(x, y, scaled)
+                    cp.setOpacity(1.0)
 
         if scrim_opacity > 0.005:
             scrim_base = _qcolor(scrim_color, "#0d111e")
@@ -5091,9 +5240,8 @@ class MainWindow(QMainWindow):
             cp.fillRect(rect, QBrush(scrim_grad))
         cp.end()
 
-        if not _LIVE_DRAG_ACTIVE:
-            self._bg_composited_cache.clear()
-            self._bg_composited_cache[cache_key] = composed
+        if not _LIVE_DRAG_ACTIVE and not bg_pending:
+            self._put_composited_bg(cache_key, composed)
             self._bg_scaled_cache.clear()  # Never hold duplicate scaled + composited copies
         self._last_painted_bg = composed
         return composed
@@ -5101,7 +5249,7 @@ class MainWindow(QMainWindow):
     def paintEvent(self, event):
         spec = get_active_theme()
         bg = spec.get("background", {})
-        has_wallpaper = self._bg_pixmap is not None and bool(bg.get("resolved_image"))
+        has_wallpaper = bool(self._bg_pixmap_path and bg.get("resolved_image"))
         if not has_wallpaper and not has_custom_background_paint(spec):
             super().paintEvent(event)
             if not self.isMaximized() and not self.isFullScreen():
@@ -5117,7 +5265,20 @@ class MainWindow(QMainWindow):
         rect = self.rect()
         composed = self._get_composited_background(spec, rect)
         painter = QPainter(self)
-        painter.drawPixmap(0, 0, composed)
+        # Fast opaque partial-rect blit (1:1 physical pixels, no alpha blend or smooth filter)
+        dirty = event.rect().intersected(rect)
+        if not dirty.isEmpty():
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            dpr = composed.devicePixelRatio()
+            if abs(dpr - 1.0) > 1e-3:
+                src_rect = QRectF(
+                    dirty.x() * dpr, dirty.y() * dpr,
+                    dirty.width() * dpr, dirty.height() * dpr,
+                )
+                painter.drawPixmap(QRectF(dirty), composed, src_rect)
+            else:
+                painter.drawPixmap(dirty, composed, dirty)
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
 
         if not self.isMaximized() and not self.isFullScreen():
             border_color = _qcolor(
@@ -5133,7 +5294,7 @@ class MainWindow(QMainWindow):
             return
         # Zero-capture cross-fade veil: reuse outgoing cached backdrop or window_bg color (0 ms DWM stall)
         prev_spec = get_active_theme()
-        prev_bg_pixmap = getattr(self, "_last_painted_bg", None) if (self._bg_pixmap is not None) else None
+        prev_bg_pixmap = getattr(self, "_last_painted_bg", None) if self._bg_pixmap_path else None
         prev_fill = _qcolor(prev_spec.get("colors", {}).get("window_bg", "#0d1117"), "#0d1117")
         show_veil = self.isVisible() and self.width() > 0 and self.height() > 0
         if show_veil and getattr(self, "_theme_transition_overlay", None) is not None:
