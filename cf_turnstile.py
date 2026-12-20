@@ -204,6 +204,183 @@ def _set_taskbar_hidden_win32(hidden=True):
         pass
 
 
+class _Win32BrowserJob:
+    """Win32 Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so BrassFork's
+    Chromium process tree vanishes instantaneously on exit or crash without ever
+    touching the user's personal Chrome/Edge browsers."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._handle = None
+        if sys.platform == "win32":
+            self._handle = self._create_job()
+
+    @staticmethod
+    def _create_job():
+        if sys.platform != "win32":
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.windll.kernel32
+            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+            k32.CreateJobObjectW.restype = wintypes.HANDLE
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                return None
+
+            class _IO_COUNTERS(ctypes.Structure):
+                _fields_ = [(n, ctypes.c_uint64) for n in (
+                    "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                    "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+                )]
+
+            class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                    ("IoInfo", _IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+            JobObjectExtendedLimitInformation = 9
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            k32.SetInformationJobObject.argtypes = [
+                wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+            ]
+            k32.SetInformationJobObject.restype = wintypes.BOOL
+            k32.SetInformationJobObject(
+                job, JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info)
+            )
+            return job
+        except Exception:
+            return None
+
+    def assign_pid(self, pid: int) -> bool:
+        if sys.platform != "win32" or not pid:
+            return False
+        with self._lock:
+            if not self._handle:
+                self._handle = self._create_job()
+            job = self._handle
+        if not job:
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.windll.kernel32
+            PROCESS_SET_QUOTA = 0x0100
+            PROCESS_TERMINATE = 0x0001
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            k32.AssignProcessToJobObject.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            proc = k32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, False, int(pid))
+            if not proc:
+                return False
+            try:
+                return bool(k32.AssignProcessToJobObject(job, proc))
+            finally:
+                k32.CloseHandle(proc)
+        except Exception:
+            return False
+
+    def terminate_all(self) -> None:
+        if sys.platform != "win32":
+            return
+        with self._lock:
+            job = self._handle
+            self._handle = None
+        if not job:
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.windll.kernel32
+            k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            k32.TerminateJobObject.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            k32.TerminateJobObject(job, 0)
+            k32.CloseHandle(job)
+        except Exception:
+            pass
+
+
+def _terminate_pid_tree_fast(pid: int, wait: bool = False) -> None:
+    """Terminate a Chromium PID and its child processes immediately without PowerShell."""
+    if not pid:
+        return
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.windll.kernel32
+            PROCESS_TERMINATE = 0x0001
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            k32.TerminateProcess.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            proc = k32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+            if proc:
+                try:
+                    k32.TerminateProcess(proc, 1)
+                finally:
+                    k32.CloseHandle(proc)
+        except Exception:
+            pass
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            cmd = ["taskkill", "/F", "/T", "/PID", str(int(pid))]
+            if wait:
+                subprocess.run(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    creationflags=creationflags,
+                )
+            else:
+                subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creationflags,
+                )
+        except Exception:
+            pass
+    else:
+        try:
+            os.kill(int(pid), 9)
+        except Exception:
+            pass
+
+
 class SolverAborted(Exception):
     """Raised when a single task is paused or cancelled during CAPTCHA resolution."""
 
@@ -234,6 +411,9 @@ class TurnstileSolver:
         self._cookies = None
         self._stop_requested = False
         self._init_lock = threading.Lock()
+        self._pid_lock = threading.Lock()
+        self._active_pids = set()
+        self._win32_job = _Win32BrowserJob()
         self._idle_close_task = None
 
     def _ensure_loop(self):
@@ -383,6 +563,11 @@ class TurnstileSolver:
                         "--disable-background-timer-throttling",
                     ],
                 )
+                _bpid = self._extract_browser_pid(self._browser)
+                if _bpid:
+                    with self._pid_lock:
+                        self._active_pids.add(_bpid)
+                    self._win32_job.assign_pid(_bpid)
                 self._tab = await self._browser.get("about:blank")
                 await self._tab.send(cdp.page.add_script_to_evaluate_on_new_document(
                     """(() => {
@@ -949,7 +1134,51 @@ class TurnstileSolver:
     def cookies(self):
         return self._cookies or {}
 
-    def stop(self):
+    def stop_immediate(self):
+        """Instantaneously terminate BrassFork's Chromium process tree (<5 ms) for app exit.
+        Skips graceful DevTools close and PowerShell WMI scans so Chromium windows vanish
+        simultaneously with BrassFork."""
+        self._stop_requested = True
+        browser = self._browser
+        self._browser = None
+        self._tab = None
+        pids = set()
+        bpid = self._extract_browser_pid(browser)
+        if bpid:
+            pids.add(bpid)
+        with self._pid_lock:
+            pids.update(self._active_pids)
+            self._active_pids.clear()
+        # 1. Instant Win32 Job termination kills main + renderer + GPU + crashpad children
+        try:
+            self._win32_job.terminate_all()
+        except Exception:
+            pass
+        # 2. Defense-in-depth direct process + tree kill (non-blocking)
+        for proc in (
+            getattr(browser, "_process", None),
+            getattr(getattr(browser, "config", None), "browser_process", None),
+        ):
+            if proc is not None:
+                try:
+                    if getattr(proc, "returncode", None) is None:
+                        proc.kill()
+                except Exception:
+                    pass
+        for pid in pids:
+            _terminate_pid_tree_fast(pid, wait=False)
+        loop = self._loop
+        self._loop = None
+        if loop is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except Exception:
+                pass
+
+    def stop(self, immediate: bool = False):
+        if immediate:
+            self.stop_immediate()
+            return
         self._stop_requested = True
         if self._browser is not None and self._loop is not None:
             try:

@@ -305,6 +305,7 @@ def build_libtorrent_settings_pack(
         "active_downloads": -1,
         "active_seeds": -1,
         "active_limit": -1,
+        "stop_tracker_timeout": 1,
     }
 
     # Proxy configuration (DNS leak prevention enabled by default)

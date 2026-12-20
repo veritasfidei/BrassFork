@@ -165,7 +165,7 @@ from PyQt6.QtGui import (
     QPainterPath
 )
 from PyQt6.QtCore import (
-    Qt, QTimer, QUrl, QEvent, QRectF, QSize, QPoint, QPointF, QDate,
+    Qt, QTimer, QUrl, QEvent, QEventLoop, QRectF, QSize, QPoint, QPointF, QDate,
     QByteArray, QThread, pyqtSignal, pyqtProperty, QLockFile, QPropertyAnimation, QEasingCurve
 )
 from theme_styles import DARK_THEME_QSS, LIGHT_THEME_QSS
@@ -827,7 +827,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.3"
-INTERNAL_BUILD_NUMBER = 61
+INTERNAL_BUILD_NUMBER = 62
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -991,11 +991,40 @@ def load_settings():
     
     return default_settings
 
+def _atomic_write_json(target_path: str, payload) -> None:
+    """Atomically write JSON via same-directory temp file + fsync + os.replace with Windows retry."""
+    target_dir = os.path.dirname(os.path.abspath(target_path)) or "."
+    os.makedirs(target_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=".bf_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=4)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, target_path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def save_settings(settings):
     settings_path = get_settings_path()
     try:
-        with open(settings_path, 'w', encoding='utf-8') as f:
-            json.dump(settings, f, indent=4)
+        _atomic_write_json(settings_path, settings)
     except Exception as e:
         logging.error("Failed to save settings: %s", e)
 
@@ -1090,11 +1119,19 @@ class _ThemeTransitionOverlay(QWidget):
     """Zero-capture cross-fade veil using the outgoing cached backdrop or window_bg color.
     Avoids blocking QWidget.grab() / DWM grabWindow() stalls while keeping a silky transition."""
 
-    def __init__(self, target_window, backdrop_pixmap=None, fill_color=None, duration_ms: int = 140):
+    def __init__(
+        self,
+        target_window,
+        backdrop_pixmap=None,
+        fill_color=None,
+        duration_ms: int = 140,
+        auto_start: bool = True,
+    ):
         super().__init__(target_window)
         self._pixmap = backdrop_pixmap
         self._fill_color = fill_color or QColor(13, 17, 23)
         self._opacity = 0.78 if backdrop_pixmap is None else 0.88
+        self._duration_ms = max(1, int(duration_ms))
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
@@ -1103,12 +1140,18 @@ class _ThemeTransitionOverlay(QWidget):
         self.raise_()
 
         self._anim = QPropertyAnimation(self, b"opacity", self)
-        self._anim.setDuration(max(1, int(duration_ms)))
+        self._anim.setDuration(self._duration_ms)
         self._anim.setStartValue(self._opacity)
         self._anim.setEndValue(0.0)
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anim.finished.connect(self._cleanup)
-        self._anim.start()
+        if auto_start:
+            self._anim.start()
+
+    def start_fade(self):
+        if self._anim is not None and self._anim.state() != QPropertyAnimation.State.Running:
+            self.raise_()
+            self._anim.start()
 
     def _get_opacity(self) -> float:
         return self._opacity
@@ -1128,6 +1171,7 @@ class _ThemeTransitionOverlay(QWidget):
         self._cleanup()
 
     def _cleanup(self):
+        self._pixmap = None
         self.hide()
         self.setParent(None)
         self.deleteLater()
@@ -3291,8 +3335,7 @@ def load_history():
 def save_history(tasks):
     history_path = get_history_path()
     try:
-        with open(history_path, 'w', encoding='utf-8') as f:
-            json.dump([t.to_dict() for t in tasks], f, indent=4)
+        _atomic_write_json(history_path, [t.to_dict() for t in tasks])
     except Exception as e:
         logging.error("Failed to save history: %s", e)
 
@@ -4027,9 +4070,13 @@ class MainWindow(QMainWindow):
         if not self._closing and animator is not None and self._window_animations_enabled() and animator.intercept_close():
             event.ignore()
             return
+        if self._closing:
+            event.accept()
+            return
         self._closing = True
-        # Capture layout & column widths while window is still valid, then hide immediately
-        # so File -> Exit feels instantaneous with zero visible UI freeze.
+        app = QApplication.instance()
+
+        # 1. Capture layout & column widths while window is still valid (<1 ms)
         col_widths = dict(self.settings.get("column_widths") or {})
         for i in range(self.tree.columnCount()):
             if not self.tree.isColumnHidden(i):
@@ -4039,26 +4086,8 @@ class MainWindow(QMainWindow):
         self.settings["column_widths"] = col_widths
         if hasattr(self, "_capture_layout_state"):
             self._capture_layout_state()
-        if self._tray_icon is not None:
-            try:
-                self._tray_icon.hide()
-            except Exception:
-                pass
-        if getattr(self, "_ipc_server", None) is not None:
-            try:
-                self._ipc_server.stop()
-            except Exception:
-                pass
-        if getattr(self, "_resize_helper", None) is not None:
-            try:
-                _app_inst = QApplication.instance()
-                if _app_inst is not None:
-                    _app_inst.removeEventFilter(self._resize_helper)
-            except Exception:
-                pass
-        save_history(self.tasks)
-        save_settings(self.settings)
-        offpeak.allow_sleep()
+
+        # 2. Stop all UI timers immediately so no callbacks fire during teardown
         for _tname in (
             "timer",
             "sched_timer",
@@ -4066,6 +4095,7 @@ class MainWindow(QMainWindow):
             "_settings_save_timer",
             "_history_save_timer",
             "_vpn_poll_timer",
+            "_progress_anim_timer",
         ):
             _tmr = getattr(self, _tname, None)
             if _tmr is not None:
@@ -4078,14 +4108,66 @@ class MainWindow(QMainWindow):
                 self.torrent_inspector._refresh_timer.stop()
             except Exception:
                 pass
-        if hasattr(self, "backend_registry"):
-            self.backend_registry.shutdown_all()
-        if self._turnstile_solver is not None:
-            self._turnstile_solver.stop()
-        event.accept()
-        app = QApplication.instance()
+
+        # 3. Hide-first instant visual exit: tray + main window + floating docks + dialogs vanish in <15 ms
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.hide()
+            except Exception:
+                pass
         if app is not None:
-            app.quit()
+            try:
+                app.setQuitOnLastWindowClosed(False)
+                for _w in app.topLevelWidgets():
+                    try:
+                        _w.hide()
+                    except Exception:
+                        pass
+                app.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+            except Exception:
+                pass
+        else:
+            self.hide()
+
+        # 4. Kill Chromium solver process tree immediately (<5 ms, zero lingering windows)
+        if self._turnstile_solver is not None:
+            try:
+                self._turnstile_solver.stop_immediate()
+            except Exception:
+                pass
+
+        # 5. Remove event filters, release sleep lock, stop IPC, and persist JSON atomically (invisible)
+        if getattr(self, "_resize_helper", None) is not None and app is not None:
+            try:
+                app.removeEventFilter(self._resize_helper)
+            except Exception:
+                pass
+        if getattr(self, "_ipc_server", None) is not None:
+            try:
+                self._ipc_server.stop()
+            except Exception:
+                pass
+        offpeak.allow_sleep()
+        save_history(self.tasks)
+        save_settings(self.settings)
+
+        # 6. Flush BitTorrent fastresume & stop HTTP backends on a bounded daemon thread, then hard-exit
+        event.accept()
+        def _bg_finalize():
+            try:
+                if hasattr(self, "backend_registry"):
+                    self.backend_registry.shutdown_all()
+            except Exception:
+                pass
+
+        t_fin = threading.Thread(target=_bg_finalize, name="BrassFork-Shutdown", daemon=True)
+        t_fin.start()
+        t_fin.join(timeout=1.6)
+        try:
+            logging.shutdown()
+        except Exception:
+            pass
+        os._exit(0)
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -4362,6 +4444,7 @@ class MainWindow(QMainWindow):
 
         # MAIN QUEUE TREE
         self.tree = QTreeWidget()
+        self.tree.setUniformRowHeights(True)
         self.tree.setColumnCount(len(QUEUE_COLUMNS))
         self.tree.setHeaderLabels([c[1] for c in QUEUE_COLUMNS])
         self.tree.setItemDelegate(ProgressBarDelegate(self.tree))
@@ -4792,14 +4875,10 @@ class MainWindow(QMainWindow):
                     bg_path = bg.get("resolved_image", "")
                     fit = bg.get("fit", "cover")
                     if bg_path and os.path.isfile(bg_path):
-                        img = _PREWARMED_BG_IMAGES.get(bg_path)
-                        if img is None:
+                        skey = (bg_path, target_w, target_h, fit)
+                        if skey not in _PREWARMED_SCALED_BG and len(_PREWARMED_SCALED_BG) < 3:
                             img = QImage(bg_path)
                             if not img.isNull():
-                                _PREWARMED_BG_IMAGES[bg_path] = img
-                        if img is not None and not img.isNull():
-                            skey = (bg_path, target_w, target_h, fit)
-                            if skey not in _PREWARMED_SCALED_BG:
                                 if fit == "contain":
                                     aspect = Qt.AspectRatioMode.KeepAspectRatio
                                 elif fit == "stretch":
@@ -4809,6 +4888,7 @@ class MainWindow(QMainWindow):
                                 _PREWARMED_SCALED_BG[skey] = img.scaled(
                                     target_w, target_h, aspect, Qt.TransformationMode.SmoothTransformation
                                 )
+                                del img
             except Exception:
                 pass
         threading.Thread(target=_worker, daemon=True).start()
@@ -4891,7 +4971,7 @@ class MainWindow(QMainWindow):
             return None
         if pm.isNull():
             return None
-        while len(self._bg_raw_cache) >= 4:
+        while len(self._bg_raw_cache) >= 2:
             self._bg_raw_cache.pop(next(iter(self._bg_raw_cache)))
         self._bg_raw_cache[bg_path] = pm
         return pm
@@ -4902,7 +4982,7 @@ class MainWindow(QMainWindow):
         if raw_img is not None and not raw_img.isNull():
             pm = QPixmap.fromImage(raw_img)
             if not pm.isNull():
-                while len(self._bg_raw_cache) >= 4:
+                while len(self._bg_raw_cache) >= 2:
                     self._bg_raw_cache.pop(next(iter(self._bg_raw_cache)))
                 self._bg_raw_cache[bg_path] = pm
                 self._bg_pixmap = pm
@@ -4912,7 +4992,7 @@ class MainWindow(QMainWindow):
                         spec = get_active_theme()
                         fit = spec.get("background", {}).get("fit", "cover")
                         skey = (bg_path, sp.width(), sp.height(), fit)
-                        while len(self._bg_scaled_cache) >= 4:
+                        while len(self._bg_scaled_cache) >= 2:
                             self._bg_scaled_cache.pop(next(iter(self._bg_scaled_cache)))
                         self._bg_scaled_cache[skey] = sp
                 self.update()
@@ -4973,7 +5053,7 @@ class MainWindow(QMainWindow):
             scaled = self._bg_pixmap.scaled(
                 size, aspect, Qt.TransformationMode.SmoothTransformation
             )
-        while len(self._bg_scaled_cache) >= 4:
+        while len(self._bg_scaled_cache) >= 2:
             self._bg_scaled_cache.pop(next(iter(self._bg_scaled_cache)))
         self._bg_scaled_cache[skey] = scaled
         return scaled
@@ -5029,7 +5109,7 @@ class MainWindow(QMainWindow):
         cp.end()
 
         if not _LIVE_DRAG_ACTIVE:
-            while len(self._bg_composited_cache) >= 6:
+            while len(self._bg_composited_cache) >= 3:
                 self._bg_composited_cache.pop(next(iter(self._bg_composited_cache)))
             self._bg_composited_cache[cache_key] = composed
         self._last_painted_bg = composed
@@ -5068,17 +5148,63 @@ class MainWindow(QMainWindow):
         if not force and _LAST_APPLIED_THEME_NAME == theme_name:
             self._sync_theme_menu_checks(theme_name)
             return
-        # Zero-capture cross-fade veil: reuse outgoing cached backdrop or window_bg color (0 ms DWM stall)
+
+        # Monotonic token cancels any stale queued switch if the user clicks rapidly
+        token = getattr(self, "_theme_switch_token", 0) + 1
+        self._theme_switch_token = token
+
         prev_spec = get_active_theme()
         prev_bg_pixmap = getattr(self, "_last_painted_bg", None) if (self._bg_pixmap is not None) else None
         prev_fill = _qcolor(prev_spec.get("colors", {}).get("window_bg", "#0d1117"), "#0d1117")
-        show_veil = self.isVisible() and self.width() > 0 and self.height() > 0
-        if show_veil and getattr(self, "_theme_transition_overlay", None) is not None:
+        show_veil = (
+            self.isVisible()
+            and self.width() > 0
+            and self.height() > 0
+            and prev_spec.get("name") != theme_name
+        )
+        if getattr(self, "_theme_transition_overlay", None) is not None:
             try:
                 self._theme_transition_overlay.cancel()
             except Exception:
                 pass
             self._theme_transition_overlay = None
+
+        if hasattr(self, "theme_actions"):
+            for name, action in self.theme_actions.items():
+                action.setChecked(name == theme_name)
+
+        # Veil-first perceived zero latency: paint the opaque transition veil IMMEDIATELY
+        # on the very next frame, then commit QSS/palette underneath before starting the fade.
+        if show_veil and not force:
+            overlay = _ThemeTransitionOverlay(
+                self,
+                backdrop_pixmap=prev_bg_pixmap,
+                fill_color=prev_fill,
+                duration_ms=140,
+                auto_start=False,
+            )
+            self._theme_transition_overlay = overlay
+            overlay.repaint()
+            QTimer.singleShot(
+                0,
+                lambda tk=token, tn=theme_name, ov=overlay: self._commit_theme_switch(tk, tn, force=False, overlay=ov),
+            )
+            return
+
+        self._commit_theme_switch(token, theme_name, force=force, overlay=None)
+        if show_veil:
+            self._theme_transition_overlay = _ThemeTransitionOverlay(
+                self, backdrop_pixmap=prev_bg_pixmap, fill_color=prev_fill, duration_ms=140, auto_start=True
+            )
+
+    def _commit_theme_switch(self, token: int, theme_name: str, force: bool = False, overlay=None):
+        if token != getattr(self, "_theme_switch_token", 0) or getattr(self, "_closing", False):
+            if overlay is not None:
+                try:
+                    overlay.cancel()
+                except Exception:
+                    pass
+            return
 
         spec = apply_theme(QApplication.instance(), theme_name, force=force)
         applied_name = spec.get("name", theme_name)
@@ -5091,10 +5217,8 @@ class MainWindow(QMainWindow):
             for name, action in self.theme_actions.items():
                 action.setChecked(name == applied_name)
 
-        if show_veil and prev_spec.get("name") != applied_name:
-            self._theme_transition_overlay = _ThemeTransitionOverlay(
-                self, backdrop_pixmap=prev_bg_pixmap, fill_color=prev_fill, duration_ms=100
-            )
+        if overlay is not None and overlay is getattr(self, "_theme_transition_overlay", None):
+            overlay.start_fade()
 
 
     # ------------------------------------------------------------------
