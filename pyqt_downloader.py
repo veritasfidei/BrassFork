@@ -124,8 +124,13 @@ def _log_unhandled_exception(exc_type, exc_value, exc_tb, context="Unhandled exc
             )
             cb = QCheckBox("Don't warn me again")
             box.setCheckBox(cb)
-            box.exec()
-            if cb.isChecked():
+            try:
+                box.exec()
+                checked = cb.isChecked()
+            finally:
+                box.setParent(None)
+                box.deleteLater()
+            if checked:
                 _set_error_popup_suppressed(True)
     except Exception:
         pass
@@ -746,7 +751,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.2.3_01"
-INTERNAL_BUILD_NUMBER = 44
+INTERNAL_BUILD_NUMBER = 46
 
 
 def format_build_label(version: str = CURRENT_VERSION, build_number: int = INTERNAL_BUILD_NUMBER) -> str:
@@ -845,6 +850,7 @@ def load_settings():
         "start_minimized_on_login": False,
         "experimental_window_animations": False,
         "first_launch_setup_done": False,
+        "theme_studio_intro_seen": False,
         "separate_completed_downloads": True,
         "auto_start_on_boot": False,
         "auto_verify_archives": False,
@@ -856,11 +862,19 @@ def load_settings():
     }
     settings_path = get_settings_path()
     loaded = None
+    default_panel_vis = dict(default_settings["panel_visibility"])
     if os.path.exists(settings_path):
         try:
             with open(settings_path, 'r', encoding='utf-8') as f:
                 loaded = json.load(f)
-                default_settings.update(loaded)
+                if isinstance(loaded, dict):
+                    default_settings.update(loaded)
+                    if isinstance(loaded.get("panel_visibility"), dict):
+                        merged_vis = dict(default_panel_vis)
+                        merged_vis.update(loaded["panel_visibility"])
+                        default_settings["panel_visibility"] = merged_vis
+                    else:
+                        default_settings["panel_visibility"] = dict(default_panel_vis)
         except Exception:
             loaded = None
     if not default_settings.get("theme"):
@@ -1632,6 +1646,7 @@ class DeveloperOptionsDialog(ThemedModalDialog):
 
     def __init__(self, main_window, parent=None):
         self.main_window = main_window
+        self.base_dir = getattr(main_window, "base_dir", "")
         icon_path = main_window._resolve_dialog_icon_path() if hasattr(main_window, "_resolve_dialog_icon_path") else ""
         super().__init__(
             title=f"Developer Options — Build #{INTERNAL_BUILD_NUMBER}",
@@ -1847,8 +1862,8 @@ class DeveloperOptionsDialog(ThemedModalDialog):
 
     def _reset_first_boot_flags(self):
         self.main_window.settings["show_warning_dialog"] = True
-        self.main_window.settings["appearance_setup_completed"] = False
-        self.main_window.settings["theme_studio_intro_shown"] = False
+        self.main_window.settings["first_launch_setup_done"] = False
+        self.main_window.settings["theme_studio_intro_seen"] = False
         save_settings(self.main_window.settings)
         self._set_feedback("First-boot flags reset (will prompt on next launch).")
 
@@ -2560,7 +2575,11 @@ class SettingsDialog(ThemedModalDialog):
         self.bt_progress_bar.setRange(0, 0)
         self.bt_status_label.setText("Starting download...")
 
-        self._bt_worker = LibtorrentInstallWorker(parent=self)
+        self._bt_worker = LibtorrentInstallWorker(parent=None)
+        _ACTIVE_INSTALL_WORKERS.add(self._bt_worker)
+        self._bt_worker.finished.connect(
+            lambda w=self._bt_worker: (_ACTIVE_INSTALL_WORKERS.discard(w), w.deleteLater())
+        )
         self._bt_worker.progress_changed.connect(self._on_bt_progress)
         self._bt_worker.install_succeeded.connect(self._on_bt_succeeded)
         self._bt_worker.install_failed.connect(self._on_bt_failed)
@@ -2606,10 +2625,29 @@ class SettingsDialog(ThemedModalDialog):
             self.bt_progress_bar.setVisible(False)
             self._refresh_bt_tab_state()
 
+    def _stop_bt_worker(self):
+        worker = self._bt_worker
+        self._bt_worker = None
+        if worker is not None:
+            for sig, slot in (
+                (worker.progress_changed, self._on_bt_progress),
+                (worker.install_succeeded, self._on_bt_succeeded),
+                (worker.install_failed, self._on_bt_failed),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except Exception:
+                    pass
+            if worker.isRunning():
+                worker.request_cancel()
+                worker.wait(1500)
+
+    def done(self, result):
+        self._stop_bt_worker()
+        super().done(result)
+
     def closeEvent(self, event):
-        if self._bt_worker is not None and self._bt_worker.isRunning():
-            self._bt_worker.request_cancel()
-            self._bt_worker.wait(2000)
+        self._stop_bt_worker()
         super().closeEvent(event)
 
 
@@ -2914,7 +2952,7 @@ class DownloadTask:
         task.torrent_verified = bool(data.get("torrent_verified", False))
         task.torrent_extracted = bool(data.get("torrent_extracted", False))
         task.post_process_note = data.get("post_process_note", "") or ""
-        if task.status in ("Extracting...", "Verifying..."):
+        if task.status in ("Extracting...", "Verifying...", "Seeding"):
             task.status = resolve_post_process_status(task, is_seeding=False)
         # A name taken from the server (links like bzzhr.to/<id> carry none).
         if data.get("filename") and data["filename"] != task.filename:
@@ -2932,8 +2970,14 @@ def load_history():
         try:
             with open(history_path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
-                for item_data in data:
-                    tasks.append(DownloadTask.from_dict(item_data))
+                if isinstance(data, list):
+                    for item_data in data:
+                        if not isinstance(item_data, dict):
+                            continue
+                        try:
+                            tasks.append(DownloadTask.from_dict(item_data))
+                        except Exception as item_exc:
+                            logging.warning("Skipping malformed history entry: %s", item_exc)
         except Exception:
             pass
     return tasks
@@ -5986,11 +6030,30 @@ class MainWindow(QMainWindow):
         self.settings.pop("pending_update", None)
         save_settings(self.settings)
         if zip_path and os.path.exists(zip_path):
-            extract_dir = os.path.join(tempfile.gettempdir(), f"brassfork_extract_{int(time.time())}")
+            import stat as _stat
+            extract_dir = tempfile.mkdtemp(prefix="brassfork_extract_")
+            extract_real = os.path.realpath(extract_dir)
             
             try:
                 with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-                    zip_ref.extractall(extract_dir)
+                    for member in zip_ref.infolist():
+                        mname = member.filename
+                        if not mname or mname.endswith("/"):
+                            continue
+                        mode = (member.external_attr >> 16) & 0xFFFF
+                        if _stat.S_ISLNK(mode):
+                            raise ValueError(f"Blocked symlink in update archive: {mname}")
+                        if ":" in mname:
+                            raise ValueError(f"Blocked unsafe colon/ADS path in update archive: {mname}")
+                        norm_rel = os.path.normpath(mname)
+                        if os.path.isabs(norm_rel) or norm_rel.startswith(".."):
+                            raise ValueError(f"Blocked unsafe path in update archive: {mname}")
+                        target = os.path.realpath(os.path.join(extract_real, norm_rel))
+                        if os.path.commonpath([extract_real, target]) != extract_real:
+                            raise ValueError(f"Blocked zip-slip path in update archive: {mname}")
+                        os.makedirs(os.path.dirname(target), exist_ok=True)
+                        with zip_ref.open(member, "r") as zsrc, open(target, "wb") as zdst:
+                            shutil.copyfileobj(zsrc, zdst)
                     
                 new_app_dir = None
                 for root, _, files in os.walk(extract_dir):
@@ -6031,9 +6094,13 @@ class MainWindow(QMainWindow):
                     ok_btn = msg_box.addButton(QMessageBox.StandardButton.Ok)
                     msg_box.setDefaultButton(ok_btn)
                     
-                    msg_box.exec()
+                    try:
+                        msg_box.exec()
+                        clicked_copy = (msg_box.clickedButton() == copy_btn)
+                    finally:
+                        dispose_dialog(msg_box)
                     
-                    if msg_box.clickedButton() == copy_btn:
+                    if clicked_copy:
                         QApplication.clipboard().setText(extract_dir)
                         QMessageBox.information(self, "Copied", "Directory path copied to clipboard.")
                         
@@ -6144,8 +6211,11 @@ class MainWindow(QMainWindow):
         later_btn = box.addButton("Install on next open", QMessageBox.ButtonRole.ActionRole)
         box.addButton("Not yet", QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(now_btn)
-        box.exec()
-        clicked = box.clickedButton()
+        try:
+            box.exec()
+            clicked = box.clickedButton()
+        finally:
+            dispose_dialog(box)
         if clicked == now_btn:
             self._apply_downloaded_update(task.filepath, task.update_version)
         elif clicked == later_btn:
@@ -7596,9 +7666,13 @@ class MainWindow(QMainWindow):
         box.setInformativeText(detail_text)
         redownload_btn = box.addButton("Re-download Corrupt Files", QMessageBox.ButtonRole.AcceptRole)
         box.addButton("Close", QMessageBox.ButtonRole.RejectRole)
-        box.exec()
+        try:
+            box.exec()
+            clicked_redownload = (box.clickedButton() == redownload_btn)
+        finally:
+            dispose_dialog(box)
 
-        if box.clickedButton() == redownload_btn:
+        if clicked_redownload:
             corrupt_tasks = [t for t in tasks_checked if t.status == "Corrupt"]
             for t in corrupt_tasks:
                 if getattr(t, "backend_type", "http") == "torrent" and hasattr(self, "backend_registry"):

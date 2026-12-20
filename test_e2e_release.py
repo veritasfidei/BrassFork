@@ -248,6 +248,8 @@ class TestTask9EndToEndRelease(unittest.TestCase):
             bat = f.read()
         self.assertIn("--optimize 2", bat)
         self.assertIn('--exclude-module "libtorrent"', bat)
+        self.assertIn('cd /d "%~dp0"', bat)
+        self.assertIn(r".venv\Scripts\pyinstaller.exe", bat)
         self.assertNotIn("ms-playwright", bat)
 
         wf_path = os.path.join(HERE, ".github", "workflows", "build-exe.yml")
@@ -269,6 +271,75 @@ class TestTask9EndToEndRelease(unittest.TestCase):
         about_end = pq.index("def show_warning_dialog(self):", about_start)
         self.assertIsNone(secret_re.search(pq[about_start:about_end]), "Secret Easter egg leaked in About dialog")
 
+
+
+class TestStep10HardeningRegressions(unittest.TestCase):
+    def test_update_url_allowlist(self):
+        import update_logic
+        self.assertTrue(update_logic.is_allowed_update_url("https://github.com/veritasfidei/BrassFork/releases/download/v1.0.2.3_01/BrassFork.zip"))
+        self.assertTrue(update_logic.is_allowed_update_url("https://objects.githubusercontent.com/github-production-release-asset/foo.zip"))
+        self.assertFalse(update_logic.is_allowed_update_url("http://github.com/veritasfidei/BrassFork/releases/download/v1.0.2.3_01/BrassFork.zip"))
+        self.assertFalse(update_logic.is_allowed_update_url("https://evil.example.com/BrassFork.zip"))
+        self.assertFalse(update_logic.is_allowed_update_url("https://user:pass@github.com/foo.zip"))
+
+    def test_safe_extract_wheel_blocks_symlinks_and_ads(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Symlink entry
+            sym_whl = os.path.join(tmp, "sym.whl")
+            with zipfile.ZipFile(sym_whl, "w") as zf:
+                zi = zipfile.ZipInfo("evil_link")
+                zi.external_attr = (0o120777 << 16)
+                zf.writestr(zi, "/etc/passwd")
+            with self.assertRaises(ValueError):
+                lti.safe_extract_wheel(sym_whl, os.path.join(tmp, "out1"))
+
+            # 2. NTFS ADS entry
+            ads_whl = os.path.join(tmp, "ads.whl")
+            with zipfile.ZipFile(ads_whl, "w") as zf:
+                zf.writestr("libtorrent/mod.pyd:hidden", b"bad")
+            with self.assertRaises(ValueError):
+                lti.safe_extract_wheel(ads_whl, os.path.join(tmp, "out2"))
+
+    def test_extraction_validate_entry_paths_blocks_ads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = extraction.validate_entry_paths([("game/file.bin:ads", 10), ("game/ok.bin", 20)], tmp)
+            self.assertEqual(bad, ["game/file.bin:ads"])
+
+    def test_ipc_server_rejects_oversized_and_non_dict_payloads(self):
+        import socket
+        received = []
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = os.path.join(tmp, "ipc.json")
+            srv = te.LoopbackIpcServer(on_sources=lambda s: received.extend(s), state_path=state_file)
+            self.assertTrue(srv.start())
+            try:
+                # Non-dict JSON payload
+                with socket.create_connection(("127.0.0.1", srv.port), timeout=2.0) as sock:
+                    sock.sendall(b"[1, 2, 3]\n")
+                    resp = sock.recv(64)
+                self.assertIn(b"ERR", resp)
+
+                # Oversized > 256KB payload
+                with socket.create_connection(("127.0.0.1", srv.port), timeout=2.0) as sock:
+                    sock.sendall(b"A" * (300 * 1024) + b"\n")
+                    resp2 = sock.recv(64)
+                self.assertIn(b"ERR", resp2)
+                self.assertEqual(received, [])
+            finally:
+                srv.stop()
+
+    def test_build_45_and_dev_reset_keys_and_seeding_recovery(self):
+        with open(os.path.join(HERE, "pyqt_downloader.py"), "r", encoding="utf-8") as f:
+            pq = f.read()
+        m_bld = re.search(r"^INTERNAL_BUILD_NUMBER\s*=\s*(\d+)", pq, re.M)
+        self.assertIsNotNone(m_bld)
+        self.assertGreaterEqual(int(m_bld.group(1)), 45)
+        self.assertIn('self.main_window.settings["first_launch_setup_done"] = False', pq)
+        self.assertIn('self.main_window.settings["theme_studio_intro_seen"] = False', pq)
+        self.assertNotIn("appearance_setup_completed", pq)
+        self.assertNotIn("theme_studio_intro_shown", pq)
+        self.assertIn('if task.status in ("Extracting...", "Verifying...", "Seeding"):', pq)
 
 if __name__ == "__main__":
     unittest.main()

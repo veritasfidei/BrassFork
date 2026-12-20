@@ -9,6 +9,7 @@ atomic `.fastresume` persistence under `%LOCALAPPDATA%\\BrassFork\\torrent_state
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import math
@@ -203,11 +204,11 @@ def validate_torrent_relative_path(rel_path: str, save_dir: str) -> str:
         if stem in _WIN_RESERVED_NAMES:
             raise ValueError(f"Blocked reserved Windows device name in torrent path: {rel_path!r}")
 
-    base_abs = os.path.abspath(save_dir)
-    target_abs = os.path.abspath(os.path.join(base_abs, *parts))
-    if os.path.commonpath([base_abs, target_abs]) != base_abs:
+    base_real = os.path.realpath(save_dir)
+    target_real = os.path.realpath(os.path.join(base_real, *parts))
+    if os.path.commonpath([base_real, target_real]) != base_real:
         raise ValueError(f"Blocked path escape outside save directory: {rel_path!r}")
-    return target_abs
+    return target_real
 
 
 def validate_torrent_info_paths(torrent_info: Any, save_dir: str) -> None:
@@ -1069,7 +1070,7 @@ class TorrentEngine:
             task.progress = 100.0
             task.speed = 0.0
             task.upload_speed = 0.0
-            if task.status not in ACTIVE_POST_PROCESS_STATUSES:
+            if task.status not in PROTECTED_TORRENT_STATUSES:
                 task.status = resolve_post_process_status(task, is_seeding=False)
             return True
         return False
@@ -1196,10 +1197,10 @@ class TorrentEngine:
                             if task.status not in ACTIVE_POST_PROCESS_STATUSES and task.status not in TERMINAL_POST_PROCESS_STATUSES:
                                 task.status = "Seeding"
                     elif not getattr(st, "has_metadata", True):
-                        if task.status not in ACTIVE_POST_PROCESS_STATUSES:
+                        if task.status not in PROTECTED_TORRENT_STATUSES:
                             task.status = "Fetching Metadata..."
                     else:
-                        if task.status not in ACTIVE_POST_PROCESS_STATUSES:
+                        if task.status not in PROTECTED_TORRENT_STATUSES:
                             task.status = "Downloading"
                 except Exception as exc:
                     logging.debug("Failed polling torrent %s: %s", uid, exc)
@@ -1520,6 +1521,11 @@ class LoopbackIpcServer:
                 {"port": self.port, "token": self._token, "pid": os.getpid()}
             ).encode("utf-8")
             _atomic_write_bytes(self.state_path, meta)
+            if os.name != "nt":
+                try:
+                    os.chmod(self.state_path, 0o600)
+                except OSError:
+                    pass
             self._stop_event.clear()
             self._thread = threading.Thread(
                 target=self._serve_loop,
@@ -1545,19 +1551,30 @@ class LoopbackIpcServer:
                 conn.settimeout(1.5)
                 chunks: List[bytes] = []
                 total = 0
-                while total < 256 * 1024:
+                oversized = False
+                while True:
                     data = conn.recv(4096)
                     if not data:
                         break
-                    chunks.append(data)
                     total += len(data)
+                    if total > 256 * 1024:
+                        oversized = True
+                        break
+                    chunks.append(data)
                     if b"\n" in data:
                         break
+                if oversized:
+                    conn.sendall(b"ERR\n")
+                    continue
                 raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
                 if not raw:
                     continue
                 payload = json.loads(raw)
-                if payload.get("token") != self._token:
+                if not isinstance(payload, dict):
+                    conn.sendall(b"ERR\n")
+                    continue
+                provided_token = payload.get("token")
+                if not isinstance(provided_token, str) or not hmac.compare_digest(provided_token, self._token):
                     conn.sendall(b"ERR\n")
                     continue
                 sources = [str(s) for s in (payload.get("sources") or []) if s]

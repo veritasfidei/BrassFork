@@ -41,6 +41,32 @@ def is_newer_version(latest_version: str, current_version: str) -> bool:
     return latest_key is not None and current_key is not None and latest_key > current_key
 
 
+
+ALLOWED_UPDATE_HOSTS = frozenset({
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+})
+
+
+def is_allowed_update_url(url: str) -> bool:
+    """Return True iff url is HTTPS on an official GitHub release host."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    try:
+        import urllib.parse
+        parsed = urllib.parse.urlparse(url.strip())
+    except Exception:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username or parsed.password:
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in ALLOWED_UPDATE_HOSTS
+
+
 def select_release_asset(assets: list):
     """Pick the best BrassFork Windows release asset from GitHub Releases API.
 
@@ -225,20 +251,51 @@ if _HAS_PYQT6:
                 safe_name = re.sub(r'[<>:"/\\|?*]', "_", raw_name)
                 dest_path = os.path.join(update_dir, safe_name)
 
+                if not is_allowed_update_url(self.download_url):
+                    raise RuntimeError("Blocked untrusted update download URL.")
+
+                class _SafeUpdateRedirect(urllib.request.HTTPRedirectHandler):
+                    def redirect_request(self, req, fp, code, msg, headers, newurl):
+                        if not is_allowed_update_url(newurl):
+                            raise RuntimeError(f"Blocked redirect to untrusted update host: {newurl}")
+                        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+                opener = urllib.request.build_opener(_SafeUpdateRedirect())
                 req = urllib.request.Request(
                     self.download_url,
                     headers={"User-Agent": f"BrassFork-Updater/{self.version}"},
                 )
-                with urllib.request.urlopen(req, timeout=120) as resp:
-                    with open(dest_path, "wb") as out:
-                        while True:
-                            chunk = resp.read(65536)
-                            if not chunk:
-                                break
-                            out.write(chunk)
-
-                if not os.path.isfile(dest_path) or os.path.getsize(dest_path) <= 0:
-                    raise RuntimeError("Downloaded update file is empty.")
+                tmp_path = dest_path + ".tmp"
+                written = 0
+                expected_len = None
+                try:
+                    with opener.open(req, timeout=120) as resp:
+                        if not is_allowed_update_url(resp.geturl()):
+                            raise RuntimeError("Blocked untrusted final update URL.")
+                        cl = resp.headers.get("Content-Length")
+                        if cl and cl.strip().isdigit():
+                            expected_len = int(cl.strip())
+                        with open(tmp_path, "wb") as out:
+                            while True:
+                                chunk = resp.read(65536)
+                                if not chunk:
+                                    break
+                                out.write(chunk)
+                                written += len(chunk)
+                    if written <= 0:
+                        raise RuntimeError("Downloaded update file is empty.")
+                    if expected_len is not None and written != expected_len:
+                        raise RuntimeError(
+                            f"Truncated update download ({written} of {expected_len} bytes)."
+                        )
+                    os.replace(tmp_path, dest_path)
+                except Exception:
+                    if os.path.exists(tmp_path):
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
+                    raise
 
                 self.download_finished.emit(self.version, dest_path)
             except Exception as exc:

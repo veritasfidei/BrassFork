@@ -12,6 +12,7 @@ import importlib
 import importlib.util
 import tempfile
 import urllib.request
+import hmac
 import json
 import logging
 import os
@@ -149,24 +150,31 @@ def verify_sha256(filepath: str, expected_hex: str) -> bool:
     with open(filepath, "rb") as f:
         for chunk in iter(lambda: f.read(1024 * 128), b""):
             h.update(chunk)
-    return h.hexdigest().lower() == (expected_hex or "").strip().lower()
+    return hmac.compare_digest(h.hexdigest().lower(), (expected_hex or "").strip().lower())
 
 
 def safe_extract_wheel(wheel_path: str, dest_dir: str) -> None:
+    """Safely extract a .whl archive into dest_dir while blocking zip-slip, symlinks, and ADS."""
+    import stat as _stat
     import zipfile
-    """Safely extract a .whl archive into dest_dir while blocking zip-slip paths."""
-    dest_abs = os.path.abspath(dest_dir)
-    os.makedirs(dest_abs, exist_ok=True)
+    os.makedirs(dest_dir, exist_ok=True)
+    dest_real = os.path.realpath(dest_dir)
     with zipfile.ZipFile(wheel_path, "r") as zf:
         for member in zf.infolist():
             name = member.filename
             if not name or name.endswith("/"):
                 continue
+            # Reject POSIX symlink entries inside wheel archives
+            mode = (member.external_attr >> 16) & 0xFFFF
+            if _stat.S_ISLNK(mode):
+                raise ValueError(f"Blocked symlink entry in wheel archive: {name}")
+            if ":" in name:
+                raise ValueError(f"Blocked unsafe colon/ADS archive path: {name}")
             norm_rel = os.path.normpath(name)
             if os.path.isabs(norm_rel) or norm_rel.startswith(".."):
                 raise ValueError(f"Blocked unsafe archive path: {name}")
-            target = os.path.abspath(os.path.join(dest_abs, norm_rel))
-            if os.path.commonpath([dest_abs, target]) != dest_abs:
+            target = os.path.realpath(os.path.join(dest_real, norm_rel))
+            if os.path.commonpath([dest_real, target]) != dest_real:
                 raise ValueError(f"Blocked zip-slip path traversal: {name}")
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with zf.open(member, "r") as src, open(target, "wb") as dst:
@@ -308,14 +316,19 @@ def install_libtorrent_from_wheel(
         shutil.rmtree(backup_dir, ignore_errors=True)
     if os.path.exists(current_dir):
         os.replace(current_dir, backup_dir)
+    swapped = False
     try:
         os.replace(staging_dir, current_dir)
+        swapped = True
     except Exception:
         if os.path.exists(backup_dir) and not os.path.exists(current_dir):
-            os.replace(backup_dir, current_dir)
+            try:
+                os.replace(backup_dir, current_dir)
+            except Exception:
+                pass
         raise
     finally:
-        if os.path.exists(backup_dir):
+        if swapped and os.path.exists(backup_dir):
             shutil.rmtree(backup_dir, ignore_errors=True)
 
     activate_installed_libtorrent(override_root=override_root)
@@ -351,11 +364,19 @@ def fetch_and_install_libtorrent(
         return bool(cancel_check and cancel_check())
 
     _report("Checking for latest BitTorrent support package...", 0, 0)
+    class _AllowlistedRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if not is_allowed_download_url(newurl):
+                raise ValueError(f"Blocked untrusted redirect host: {newurl}")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    opener = urllib.request.build_opener(_AllowlistedRedirect())
+
     req = urllib.request.Request(
         PYPI_LIBTORRENT_JSON_URL,
         headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with opener.open(req, timeout=20) as resp:
         payload = json.loads(resp.read().decode("utf-8", "replace"))
 
     if _cancelled():
@@ -381,7 +402,7 @@ def fetch_and_install_libtorrent(
         _report(f"Downloading BitTorrent support v{ver}...", 0, total_size if total_size > 0 else 0)
         dl_req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         downloaded = 0
-        with urllib.request.urlopen(dl_req, timeout=60) as resp, open(tmp_wheel, "wb") as out:
+        with opener.open(dl_req, timeout=60) as resp, open(tmp_wheel, "wb") as out:
             content_len = int(resp.headers.get("Content-Length") or total_size or 0)
             while True:
                 if _cancelled():

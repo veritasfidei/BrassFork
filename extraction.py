@@ -138,6 +138,20 @@ def _should_skip_scan_dir(name: str) -> bool:
     )
 
 
+def _is_symlink_or_reparse(path: str) -> bool:
+    """Return True if path is a symlink or a Windows NTFS reparse point (junction/symlink)."""
+    try:
+        if os.path.islink(path):
+            return True
+        st = os.lstat(path)
+        attrs = getattr(st, "st_file_attributes", 0)
+        if attrs & 0x0400:  # FILE_ATTRIBUTE_REPARSE_POINT
+            return True
+    except OSError:
+        return True
+    return False
+
+
 def discover_archive_volumes(
     root_dir: str,
     recursive: bool = False,
@@ -169,7 +183,7 @@ def discover_archive_volumes(
                     d
                     for d in dirnames
                     if not _should_skip_scan_dir(d)
-                    and not os.path.islink(os.path.join(dirpath, d))
+                    and not _is_symlink_or_reparse(os.path.join(dirpath, d))
                 ),
                 key=str.lower,
             )
@@ -180,7 +194,7 @@ def discover_archive_volumes(
                 continue
 
             full = os.path.join(dirpath, fname)
-            if os.path.islink(full) or not os.path.isfile(full):
+            if _is_symlink_or_reparse(full) or not os.path.isfile(full):
                 continue
 
             m = _MULTIPART_RAR_ANY_RE.match(fname.lower())
@@ -208,7 +222,7 @@ def validate_entry_paths(entries, dest_dir: str) -> list:
     for item in entries:
         entry = item[0] if isinstance(item, (tuple, list)) else str(item)
         norm = entry.replace("\\", "/")
-        if not norm or norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+        if not norm or norm.startswith("/") or ":" in norm:
             unsafe.append(entry)
             continue
         try:
