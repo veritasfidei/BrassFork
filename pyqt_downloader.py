@@ -128,8 +128,7 @@ import layout_manager
 import queue_manager
 from title_bar import (
     CustomTitleBar, FramelessResizeHelper, ThemedModalDialog, ThemedInfoDialog,
-    TopMenuBackdropCoordinator, install_menu_fade,
-    enable_win32_dwm_animations, handle_win32_nccalcsize,
+    TopMenuBackdropCoordinator, WindowAnimator, install_menu_fade,
 )
 import integrity
 from theme_manager import (
@@ -2883,7 +2882,8 @@ class MainWindow(QMainWindow):
             | Qt.WindowType.WindowMinimizeButtonHint
             | Qt.WindowType.WindowMaximizeButtonHint
         )
-        self._dwm_applied = False
+        self._window_animator = WindowAnimator(self)
+        self._first_show_animated = False
         self.resize(1000, 650)
         self.custom_title_bar = None
         self._resize_helper = FramelessResizeHelper(self)
@@ -3104,12 +3104,11 @@ class MainWindow(QMainWindow):
         self._force_quit = True
         self.close()
 
-    def nativeEvent(self, eventType, message):
-        if getattr(self, "_dwm_applied", False):
-            handled, result = handle_win32_nccalcsize(eventType, message)
-            if handled:
-                return True, result
-        return super().nativeEvent(eventType, message)
+    def animate_minimize(self):
+        self._window_animator.animate_minimize()
+
+    def animate_toggle_maximize(self):
+        self._window_animator.animate_toggle_maximize()
 
     def closeEvent(self, event):
         if (
@@ -3137,6 +3136,9 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 logging.error("Close-to-tray failed, exiting normally: %s", exc)
 
+        if not self._closing and self._window_animator.intercept_close():
+            event.ignore()
+            return
         self._closing = True
         # Capture layout & column widths while window is still valid, then hide immediately
         # so File -> Exit feels instantaneous with zero visible UI freeze.
@@ -3178,6 +3180,8 @@ class MainWindow(QMainWindow):
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() == QEvent.Type.WindowStateChange:
+            if not self.isMinimized() and self.windowOpacity() < 0.99:
+                self._window_animator.animate_open(duration_ms=110)
             if getattr(self, "custom_title_bar", None) is not None:
                 self.custom_title_bar.sync_maximized_state(self.isMaximized())
             self.update()
@@ -4454,10 +4458,10 @@ class MainWindow(QMainWindow):
             save_settings(self.settings)
 
     def showEvent(self, event):
-        if not getattr(self, "_dwm_applied", False):
-            self._dwm_applied = True
-            enable_win32_dwm_animations(int(self.winId()))
         super().showEvent(event)
+        if not getattr(self, "_first_show_animated", False):
+            self._first_show_animated = True
+            self._window_animator.animate_open()
         if not getattr(self, "_boot_sequence_scheduled", False):
             self._boot_sequence_scheduled = True
             QTimer.singleShot(120, self._run_first_boot_sequence)

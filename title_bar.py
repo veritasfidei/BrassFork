@@ -1,4 +1,3 @@
-import sys
 """Custom frameless integrated title bar for BrassFork.
 
 Replaces the native Windows title bar with a sleek GitHub Desktop-style unified
@@ -403,13 +402,19 @@ if _HAS_PYQT6:
             self.max_btn.set_maximized(is_maximized)
 
         def _on_minimize(self):
-            if self._window is not None:
+            if self._window is None:
+                return
+            if hasattr(self._window, "animate_minimize"):
+                self._window.animate_minimize()
+            else:
                 self._window.showMinimized()
 
         def _on_toggle_maximize(self):
             if self._window is None:
                 return
-            if self._window.isMaximized():
+            if hasattr(self._window, "animate_toggle_maximize"):
+                self._window.animate_toggle_maximize()
+            elif self._window.isMaximized():
                 self._window.showNormal()
             else:
                 self._window.showMaximized()
@@ -1299,182 +1304,125 @@ if _HAS_PYQT6:
             )
         return menu._brassfork_fade_ctrl
 
+if _HAS_PYQT:
+    class WindowAnimator(QObject):
+        """Pure-Qt smooth window open, close, minimize, and maximize/restore animations.
 
-# ---------------------------------------------------------------------------
-# Native Windows DWM Animations (Open / Close / Minimize / Maximize / Shadow)
-# ---------------------------------------------------------------------------
-WM_NCCALCSIZE = 0x0083
-_WS_THICKFRAME = 0x00040000
-_WS_CAPTION = 0x00C00000
-_WS_MINIMIZEBOX = 0x00020000
-_WS_MAXIMIZEBOX = 0x00010000
-_WS_SYSMENU = 0x00080000
-_WS_CLIPCHILDREN = 0x02000000
-_GWL_STYLE = -16
-_SWP_FRAMECHANGED = 0x0020
-_SWP_NOMOVE = 0x0002
-_SWP_NOSIZE = 0x0001
-_SWP_NOZORDER = 0x0004
-_SWP_NOACTIVATE = 0x0010
-_MONITOR_DEFAULTTONEAREST = 0x00000002
-_WIN32_APIS_CONFIGURED = False
+        Uses only standard PyQt6 QPropertyAnimation (windowOpacity / geometry) with zero
+        Win32 ctypes hooks or nativeEvent overrides so it is 100% crash-free on every Qt 6 build.
+        """
 
+        def __init__(self, window):
+            super().__init__(window)
+            self._window = window
+            self._opacity_anim = None
+            self._geom_anim = None
+            self._closing_done = False
+            self._closing_running = False
+            self._normal_geom = None
 
-def _configure_win32_apis():
-    """Set explicit 64-bit-safe argtypes and restypes on all Win32/DWM functions once."""
-    global _WIN32_APIS_CONFIGURED
-    import ctypes
-    from ctypes import wintypes
+        def _stop_opacity(self):
+            if self._opacity_anim is not None:
+                try:
+                    self._opacity_anim.stop()
+                except Exception:
+                    pass
+                self._opacity_anim = None
 
-    user32 = ctypes.windll.user32
-    dwmapi = ctypes.windll.dwmapi
-    if not _WIN32_APIS_CONFIGURED:
-        get_wl = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
-        set_wl = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
-        get_wl.argtypes = [wintypes.HWND, ctypes.c_int]
-        get_wl.restype = ctypes.c_ssize_t
-        set_wl.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
-        set_wl.restype = ctypes.c_ssize_t
+        def _stop_geom(self):
+            if self._geom_anim is not None:
+                try:
+                    self._geom_anim.stop()
+                except Exception:
+                    pass
+                self._geom_anim = None
 
-        user32.SetWindowPos.argtypes = [
-            wintypes.HWND,
-            wintypes.HWND,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            wintypes.UINT,
-        ]
-        user32.SetWindowPos.restype = wintypes.BOOL
+        def animate_open(self, duration_ms: int = 130):
+            """Smooth fade-in when the window first appears or restores."""
+            self._stop_opacity()
+            self._window.setWindowOpacity(0.0)
+            anim = QPropertyAnimation(self._window, b"windowOpacity", self)
+            anim.setDuration(duration_ms)
+            anim.setStartValue(0.0)
+            anim.setEndValue(1.0)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._opacity_anim = anim
+            anim.start()
 
-        user32.IsZoomed.argtypes = [wintypes.HWND]
-        user32.IsZoomed.restype = wintypes.BOOL
+        def animate_minimize(self, duration_ms: int = 95):
+            """Smooth fade-out before minimizing to the taskbar."""
+            self._stop_opacity()
+            anim = QPropertyAnimation(self._window, b"windowOpacity", self)
+            anim.setDuration(duration_ms)
+            anim.setStartValue(self._window.windowOpacity())
+            anim.setEndValue(0.0)
+            anim.setEasingCurve(QEasingCurve.Type.InCubic)
 
-        user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
-        user32.MonitorFromWindow.restype = wintypes.HMONITOR
+            def _finish():
+                self._window.showMinimized()
+                self._window.setWindowOpacity(1.0)
 
-        user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
-        user32.GetMonitorInfoW.restype = wintypes.BOOL
+            anim.finished.connect(_finish)
+            self._opacity_anim = anim
+            anim.start()
 
-        dwmapi.DwmExtendFrameIntoClientArea.argtypes = [wintypes.HWND, ctypes.c_void_p]
-        dwmapi.DwmExtendFrameIntoClientArea.restype = ctypes.c_long
+        def animate_toggle_maximize(self, duration_ms: int = 135):
+            """Smooth geometry transition when maximizing or restoring."""
+            self._stop_geom()
+            win = self._window
+            screen = win.screen() or QApplication.primaryScreen()
+            if screen is None:
+                win.showNormal() if win.isMaximized() else win.showMaximized()
+                return
+            avail = screen.availableGeometry()
 
-        dwmapi.DwmSetWindowAttribute.argtypes = [
-            wintypes.HWND,
-            wintypes.DWORD,
-            ctypes.c_void_p,
-            wintypes.DWORD,
-        ]
-        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
-        _WIN32_APIS_CONFIGURED = True
-    return user32, dwmapi
+            if win.isMaximized():
+                target = self._normal_geom if (self._normal_geom is not None and self._normal_geom.isValid()) else QRect(
+                    avail.x() + max(0, (avail.width() - 1000) // 2),
+                    avail.y() + max(0, (avail.height() - 650) // 2),
+                    min(1000, avail.width()),
+                    min(650, avail.height()),
+                )
+                win.showNormal()
+                win.setGeometry(avail)
+                anim = QPropertyAnimation(win, b"geometry", self)
+                anim.setDuration(duration_ms)
+                anim.setStartValue(avail)
+                anim.setEndValue(target)
+                anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+                self._geom_anim = anim
+                anim.start()
+            else:
+                self._normal_geom = QRect(win.geometry())
+                anim = QPropertyAnimation(win, b"geometry", self)
+                anim.setDuration(duration_ms)
+                anim.setStartValue(self._normal_geom)
+                anim.setEndValue(avail)
+                anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+                anim.finished.connect(win.showMaximized)
+                self._geom_anim = anim
+                anim.start()
 
+        def intercept_close(self, duration_ms: int = 95) -> bool:
+            """Return True if close should pause for a fast fade-out, False to close immediately."""
+            if self._closing_done:
+                return False
+            if self._closing_running:
+                return True
+            self._closing_running = True
+            self._stop_opacity()
+            anim = QPropertyAnimation(self._window, b"windowOpacity", self)
+            anim.setDuration(duration_ms)
+            anim.setStartValue(self._window.windowOpacity())
+            anim.setEndValue(0.0)
+            anim.setEasingCurve(QEasingCurve.Type.InCubic)
 
-def enable_win32_dwm_animations(hwnd: int) -> bool:
-    """Restore native Windows DWM open/close/minimize/maximize animations and shadow
-    on a frameless Qt window without showing the native OS title bar (paired with
-    handle_win32_nccalcsize in nativeEvent)."""
-    if sys.platform != "win32" or not hwnd:
-        return False
-    try:
-        import ctypes
-        from ctypes import wintypes
+            def _finish_close():
+                self._closing_done = True
+                self._closing_running = False
+                self._window.close()
 
-        user32, dwmapi = _configure_win32_apis()
-        get_wl = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
-        set_wl = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
-
-        h = wintypes.HWND(int(hwnd))
-        style = get_wl(h, _GWL_STYLE)
-        new_style = (
-            style
-            | _WS_THICKFRAME
-            | _WS_CAPTION
-            | _WS_MINIMIZEBOX
-            | _WS_MAXIMIZEBOX
-            | _WS_SYSMENU
-            | _WS_CLIPCHILDREN
-        )
-        set_wl(h, _GWL_STYLE, new_style)
-
-        class _MARGINS(ctypes.Structure):
-            _fields_ = [
-                ("cxLeftWidth", ctypes.c_int),
-                ("cxRightWidth", ctypes.c_int),
-                ("cyTopHeight", ctypes.c_int),
-                ("cyBottomHeight", ctypes.c_int),
-            ]
-
-        margins = _MARGINS(1, 1, 1, 1)
-        dwmapi.DwmExtendFrameIntoClientArea(h, ctypes.byref(margins))
-
-        try:
-            corner_pref = ctypes.c_int(2)  # DWMWCP_ROUND (Windows 11)
-            dwmapi.DwmSetWindowAttribute(
-                h,
-                33,  # DWMWA_WINDOW_CORNER_PREFERENCE
-                ctypes.byref(corner_pref),
-                ctypes.sizeof(corner_pref),
-            )
-        except Exception:
-            pass
-
-        user32.SetWindowPos(
-            h,
-            None,
-            0,
-            0,
-            0,
-            0,
-            _SWP_FRAMECHANGED | _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE,
-        )
-        return True
-    except Exception:
-        return False
-
-
-def handle_win32_nccalcsize(event_type, message):
-    """Handle Windows WM_NCCALCSIZE so the OS title bar stays hidden while DWM
-    animations remain active. Clamps maximized geometry to the monitor work area."""
-    if sys.platform != "win32" or not message:
-        return False, 0
-    try:
-        if bytes(event_type) not in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
-            return False, 0
-        import ctypes
-        from ctypes import wintypes
-
-        msg = wintypes.MSG.from_address(int(message))
-        if msg.message != WM_NCCALCSIZE or not msg.wParam or not msg.lParam:
-            return False, 0
-
-        user32, _ = _configure_win32_apis()
-        if user32.IsZoomed(msg.hwnd):
-            class _NCCALCSIZE_PARAMS(ctypes.Structure):
-                _fields_ = [
-                    ("rgrc", wintypes.RECT * 3),
-                    ("lppos", ctypes.c_void_p),
-                ]
-
-            class _MONITORINFO(ctypes.Structure):
-                _fields_ = [
-                    ("cbSize", wintypes.DWORD),
-                    ("rcMonitor", wintypes.RECT),
-                    ("rcWork", wintypes.RECT),
-                    ("dwFlags", wintypes.DWORD),
-                ]
-
-            hmon = user32.MonitorFromWindow(msg.hwnd, _MONITOR_DEFAULTTONEAREST)
-            if hmon:
-                mi = _MONITORINFO()
-                mi.cbSize = ctypes.sizeof(_MONITORINFO)
-                if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
-                    params = ctypes.cast(msg.lParam, ctypes.POINTER(_NCCALCSIZE_PARAMS)).contents
-                    params.rgrc[0].left = mi.rcWork.left
-                    params.rgrc[0].top = mi.rcWork.top
-                    params.rgrc[0].right = mi.rcWork.right
-                    params.rgrc[0].bottom = mi.rcWork.bottom
-
-        return True, 0
-    except Exception:
-        return False, 0
+            anim.finished.connect(_finish_close)
+            self._opacity_anim = anim
+            anim.start()
+            return True
