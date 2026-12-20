@@ -113,11 +113,14 @@ from PyQt6.QtWidgets import (
     QDockWidget, QTabWidget, QBoxLayout, QSystemTrayIcon, QScrollArea
 )
 from PyQt6.QtGui import (
-    QAction, QDesktopServices, QIcon, QPixmap, QColor, QBrush, 
+    QAction, QDesktopServices, QIcon, QImage, QPixmap, QColor, QBrush, 
     QKeySequence, QPalette, QPainter, QLinearGradient, QPen, QFont,
     QPainterPath
 )
-from PyQt6.QtCore import Qt, QTimer, QUrl, QEvent, QRectF, QSize, QPoint, QPointF, QDate, QByteArray, pyqtSignal, QLockFile
+from PyQt6.QtCore import (
+    Qt, QTimer, QUrl, QEvent, QRectF, QSize, QPoint, QPointF, QDate,
+    QByteArray, pyqtSignal, pyqtProperty, QLockFile, QPropertyAnimation, QEasingCurve
+)
 from theme_styles import DARK_THEME_QSS, LIGHT_THEME_QSS
 import layout_manager
 import queue_manager
@@ -125,8 +128,8 @@ from title_bar import CustomTitleBar, FramelessResizeHelper, ThemedModalDialog, 
 import integrity
 from theme_manager import (
     BUILTIN_THEMES, get_active_theme, set_active_theme,
-    list_theme_names, resolve_theme, get_bundled_themes_dir,
-    get_user_themes_dir, parse_color_rgba,
+    list_theme_names, resolve_theme, invalidate_theme_cache,
+    get_bundled_themes_dir, get_user_themes_dir, parse_color_rgba,
 )
 
 def _qcolor(value, fallback="#ffffff", alpha_override=None):
@@ -622,37 +625,113 @@ def save_settings(settings):
     except Exception as e:
         logging.error("Failed to save settings: %s", e)
 
-def apply_theme(app, theme_name):
+_LAST_APPLIED_THEME_NAME = None
+_LAST_APPLIED_STYLE_NAME = None
+_PREWARMED_BG_IMAGES = {}  # bg_path -> QImage (decoded off the UI thread)
+
+
+class _ThemeTransitionOverlay(QWidget):
+    """Lightweight snapshot cross-fade overlay for smooth, non-blocking theme transitions."""
+
+    def __init__(self, target_window, snapshot: QPixmap, duration_ms: int = 175):
+        super().__init__(target_window)
+        self._snapshot = snapshot
+        self._opacity = 1.0
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+        self.setGeometry(target_window.rect())
+        self.show()
+        self.raise_()
+
+        self._anim = QPropertyAnimation(self, b"opacity", self)
+        self._anim.setDuration(max(1, int(duration_ms)))
+        self._anim.setStartValue(1.0)
+        self._anim.setEndValue(0.0)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.finished.connect(self._cleanup)
+        self._anim.start()
+
+    def _get_opacity(self) -> float:
+        return self._opacity
+
+    def _set_opacity(self, value: float):
+        self._opacity = max(0.0, min(1.0, float(value)))
+        self.update()
+
+    opacity = pyqtProperty(float, fget=_get_opacity, fset=_set_opacity)
+
+    def cancel(self):
+        if self._anim is not None:
+            try:
+                self._anim.stop()
+            except Exception:
+                pass
+        self._cleanup()
+
+    def _cleanup(self):
+        self.hide()
+        self.setParent(None)
+        self.deleteLater()
+
+    def paintEvent(self, event):
+        if self._opacity <= 0.005 or self._snapshot.isNull():
+            return
+        painter = QPainter(self)
+        painter.setOpacity(self._opacity)
+        painter.drawPixmap(0, 0, self._snapshot)
+
+
+def apply_theme(app, theme_name, force: bool = False):
+    global _LAST_APPLIED_THEME_NAME, _LAST_APPLIED_STYLE_NAME
     spec = resolve_theme(theme_name)
+    applied_name = spec.get("name", theme_name)
+    if not force and _LAST_APPLIED_THEME_NAME == applied_name:
+        return spec
+
     set_active_theme(spec)
     c = spec["colors"]
+    target_style = (
+        ("windowsvista" if sys.platform == "win32" else "Fusion")
+        if (spec.get("is_builtin") and applied_name == "Light")
+        else "Fusion"
+    )
 
-    if spec.get("is_builtin") and spec.get("name") == "Light":
-        app.setStyle("windowsvista" if sys.platform == "win32" else "Fusion")
-    else:
-        app.setStyle("Fusion")
+    # Freeze repaints across top-level windows so style + palette + QSS paint in ONE pass
+    frozen_widgets = [w for w in app.topLevelWidgets() if w.isVisible() and w.updatesEnabled()]
+    for w in frozen_widgets:
+        w.setUpdatesEnabled(False)
+    try:
+        if _LAST_APPLIED_STYLE_NAME != target_style:
+            app.setStyle(target_style)
+            _LAST_APPLIED_STYLE_NAME = target_style
 
-    palette = QPalette()
-    palette.setColor(QPalette.ColorRole.Window, _qcolor(c.get("palette_window", c["window_bg"])))
-    palette.setColor(QPalette.ColorRole.WindowText, _qcolor(c["text"]))
-    palette.setColor(QPalette.ColorRole.Base, _qcolor(c.get("palette_base", c["surface_solid"])))
-    palette.setColor(QPalette.ColorRole.AlternateBase, _qcolor(c.get("palette_alt_base", c["surface_solid"])))
-    palette.setColor(QPalette.ColorRole.ToolTipBase, _qcolor(c["tooltip_bg"]))
-    palette.setColor(QPalette.ColorRole.ToolTipText, _qcolor(c["tooltip_text"]))
-    palette.setColor(QPalette.ColorRole.Text, _qcolor(c["text"]))
-    palette.setColor(QPalette.ColorRole.Button, _qcolor(c["surface_solid"]))
-    palette.setColor(QPalette.ColorRole.ButtonText, _qcolor(c["text_secondary"]))
-    palette.setColor(QPalette.ColorRole.BrightText, _qcolor(c.get("bright_text", "#ff7b72")))
-    palette.setColor(QPalette.ColorRole.Link, _qcolor(c["accent"]))
-    palette.setColor(QPalette.ColorRole.Highlight, _qcolor(c["accent_bg"]))
-    palette.setColor(QPalette.ColorRole.HighlightedText, _qcolor(c["accent_text"]))
-    app.setPalette(palette)
-    app.setStyleSheet(spec["qss"])
+        palette = QPalette()
+        palette.setColor(QPalette.ColorRole.Window, _qcolor(c.get("palette_window", c["window_bg"])))
+        palette.setColor(QPalette.ColorRole.WindowText, _qcolor(c["text"]))
+        palette.setColor(QPalette.ColorRole.Base, _qcolor(c.get("palette_base", c["surface_solid"])))
+        palette.setColor(QPalette.ColorRole.AlternateBase, _qcolor(c.get("palette_alt_base", c["surface_solid"])))
+        palette.setColor(QPalette.ColorRole.ToolTipBase, _qcolor(c["tooltip_bg"]))
+        palette.setColor(QPalette.ColorRole.ToolTipText, _qcolor(c["tooltip_text"]))
+        palette.setColor(QPalette.ColorRole.Text, _qcolor(c["text"]))
+        palette.setColor(QPalette.ColorRole.Button, _qcolor(c["surface_solid"]))
+        palette.setColor(QPalette.ColorRole.ButtonText, _qcolor(c["text_secondary"]))
+        palette.setColor(QPalette.ColorRole.BrightText, _qcolor(c.get("bright_text", "#ff7b72")))
+        palette.setColor(QPalette.ColorRole.Link, _qcolor(c["accent"]))
+        palette.setColor(QPalette.ColorRole.Highlight, _qcolor(c["accent_bg"]))
+        palette.setColor(QPalette.ColorRole.HighlightedText, _qcolor(c["accent_text"]))
+        app.setPalette(palette)
+        app.setStyleSheet(spec["qss"])
 
-    for widget in app.topLevelWidgets():
-        if hasattr(widget, "reload_theme_background"):
-            widget.reload_theme_background()
-        widget.update()
+        for widget in app.topLevelWidgets():
+            if hasattr(widget, "reload_theme_background"):
+                widget.reload_theme_background()
+    finally:
+        for w in frozen_widgets:
+            w.setUpdatesEnabled(True)
+            w.update()
+
+    _LAST_APPLIED_THEME_NAME = applied_name
     return spec
 
 def format_error_message(error, max_length=160):
@@ -2046,10 +2125,17 @@ class MainWindow(QMainWindow):
         self.theme_actions = {}
         self._bg_pixmap = None
         self._bg_pixmap_path = ""
+        self._bg_raw_cache = {}
+        self._bg_composited_cache = {}
         self._bg_scaled_cache = None
         self._bg_cache_key = None
+        self._theme_transition_overlay = None
+        self._settings_save_timer = QTimer(self)
+        self._settings_save_timer.setSingleShot(True)
+        self._settings_save_timer.timeout.connect(lambda: save_settings(self.settings))
         self._rebuild_theme_menu()
         self.reload_theme_background()
+        QTimer.singleShot(1600, self._start_theme_prewarm)
 
         self.layout_menu = view_menu.addMenu("&Layout")
         self.layout_preset_actions = {}
@@ -2547,7 +2633,7 @@ class MainWindow(QMainWindow):
         for name in BUILTIN_THEMES:
             action = QAction(f"{name} Theme", self, checkable=True)
             action.setChecked(name == current_theme)
-            action.triggered.connect(lambda checked=False, t=name: self.switch_theme(t))
+            action.triggered.connect(lambda checked=False, t=name: QTimer.singleShot(0, lambda tn=t: self.switch_theme(tn)))
             self.theme_menu.addAction(action)
             self.theme_actions[name] = action
 
@@ -2556,7 +2642,7 @@ class MainWindow(QMainWindow):
             for name in custom_themes:
                 action = QAction(name, self, checkable=True)
                 action.setChecked(name == current_theme)
-                action.triggered.connect(lambda checked=False, t=name: self.switch_theme(t))
+                action.triggered.connect(lambda checked=False, t=name: QTimer.singleShot(0, lambda tn=t: self.switch_theme(tn)))
                 self.theme_menu.addAction(action)
                 self.theme_actions[name] = action
 
@@ -2569,10 +2655,35 @@ class MainWindow(QMainWindow):
         open_folder_action.triggered.connect(self.open_themes_folder)
         self.theme_menu.addAction(open_folder_action)
 
+    def _start_theme_prewarm(self):
+        """Pre-resolve theme specs and decode wallpaper QImages off the UI thread
+        so switching themes later has zero disk/JPEG decode latency."""
+        if getattr(self, "_closing", False):
+            return
+        def _worker():
+            try:
+                for name in list_theme_names():
+                    spec = resolve_theme(name)
+                    bg_path = spec.get("background", {}).get("resolved_image", "")
+                    if bg_path and bg_path not in _PREWARMED_BG_IMAGES and os.path.isfile(bg_path):
+                        img = QImage(bg_path)
+                        if not img.isNull():
+                            _PREWARMED_BG_IMAGES[bg_path] = img
+            except Exception:
+                pass
+        threading.Thread(target=_worker, daemon=True).start()
+
     def reload_themes(self):
+        invalidate_theme_cache()
+        _PREWARMED_BG_IMAGES.clear()
+        self._bg_raw_cache.clear()
+        self._bg_composited_cache.clear()
+        self._bg_pixmap = None
+        self._bg_pixmap_path = ""
         current = self.settings.get("theme", "Dark")
         self._rebuild_theme_menu()
-        self.switch_theme(current)
+        self.switch_theme(current, force=True)
+        QTimer.singleShot(200, self._start_theme_prewarm)
 
     def open_themes_folder(self):
         user_dir = get_user_themes_dir()
@@ -2585,24 +2696,90 @@ class MainWindow(QMainWindow):
             pass
         QDesktopServices.openUrl(QUrl.fromLocalFile(target))
 
+    def _get_raw_bg_pixmap(self, bg_path: str):
+        if not bg_path:
+            return None
+        pm = self._bg_raw_cache.get(bg_path)
+        if pm is not None:
+            return pm
+        prewarmed = _PREWARMED_BG_IMAGES.pop(bg_path, None)
+        if prewarmed is not None and not prewarmed.isNull():
+            pm = QPixmap.fromImage(prewarmed)
+        elif os.path.isfile(bg_path):
+            pm = QPixmap(bg_path)
+        else:
+            return None
+        if pm.isNull():
+            return None
+        if len(self._bg_raw_cache) >= 8:
+            self._bg_raw_cache.pop(next(iter(self._bg_raw_cache)))
+        self._bg_raw_cache[bg_path] = pm
+        return pm
+
     def reload_theme_background(self):
         spec = get_active_theme()
         bg_path = spec.get("background", {}).get("resolved_image", "")
         if bg_path != self._bg_pixmap_path:
             self._bg_pixmap_path = bg_path
-            self._bg_scaled_cache = None
-            self._bg_cache_key = None
-            if bg_path and os.path.isfile(bg_path):
-                pm = QPixmap(bg_path)
-                self._bg_pixmap = pm if not pm.isNull() else None
-            else:
-                self._bg_pixmap = None
+            self._bg_pixmap = self._get_raw_bg_pixmap(bg_path)
         if getattr(self, "custom_title_bar", None) is not None:
             self.custom_title_bar.apply_theme_spec(spec)
         for dock in getattr(self, "docks", {}).values():
             if dock.isFloating():
                 dock.update()
         self.update()
+
+    def _get_composited_background(self, spec: dict, rect):
+        bg = spec.get("background", {})
+        fit = bg.get("fit", "cover")
+        opacity = float(bg.get("opacity", 0.50))
+        scrim_opacity = float(bg.get("scrim_opacity", 0.50))
+        scrim_color = bg.get("scrim_color", spec["colors"]["window_bg"])
+        win_bg = spec["colors"]["window_bg"]
+        cache_key = (
+            self._bg_pixmap_path, rect.width(), rect.height(), fit,
+            round(opacity, 3), round(scrim_opacity, 3), str(scrim_color), str(win_bg),
+        )
+        cached = self._bg_composited_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        # Composite base fill + scaled wallpaper + readability scrim ONCE into a cached QPixmap
+        composed = QPixmap(rect.size())
+        composed.fill(_qcolor(win_bg, "#101421"))
+        cp = QPainter(composed)
+        cp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        if fit == "contain":
+            aspect = Qt.AspectRatioMode.KeepAspectRatio
+        elif fit == "stretch":
+            aspect = Qt.AspectRatioMode.IgnoreAspectRatio
+        else:
+            aspect = Qt.AspectRatioMode.KeepAspectRatioByExpanding
+        scaled = self._bg_pixmap.scaled(
+            rect.size(), aspect, Qt.TransformationMode.SmoothTransformation
+        )
+        x = (rect.width() - scaled.width()) // 2
+        y = (rect.height() - scaled.height()) // 2
+        cp.setOpacity(max(0.0, min(1.0, opacity)))
+        cp.drawPixmap(x, y, scaled)
+        cp.setOpacity(1.0)
+
+        scrim_base = _qcolor(scrim_color, "#0d111e")
+        top_alpha = max(0, min(255, int(round((scrim_opacity + 0.08) * 255))))
+        mid_alpha = max(0, min(255, int(round(scrim_opacity * 255))))
+        bot_alpha = max(0, min(255, int(round((scrim_opacity + 0.12) * 255))))
+        scrim_grad = QLinearGradient(0, 0, 0, rect.height())
+        scrim_grad.setColorAt(0.0, QColor(scrim_base.red(), scrim_base.green(), scrim_base.blue(), top_alpha))
+        scrim_grad.setColorAt(0.5, QColor(scrim_base.red(), scrim_base.green(), scrim_base.blue(), mid_alpha))
+        scrim_grad.setColorAt(1.0, QColor(scrim_base.red(), scrim_base.green(), scrim_base.blue(), bot_alpha))
+        cp.fillRect(rect, QBrush(scrim_grad))
+        cp.end()
+
+        if len(self._bg_composited_cache) >= 8:
+            self._bg_composited_cache.pop(next(iter(self._bg_composited_cache)))
+        self._bg_composited_cache[cache_key] = composed
+        return composed
 
     def paintEvent(self, event):
         spec = get_active_theme()
@@ -2619,50 +2796,10 @@ class MainWindow(QMainWindow):
                 border_painter.drawRect(0, 0, self.width() - 1, self.height() - 1)
             return
 
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         rect = self.rect()
-
-        # Solid base fill behind the wallpaper
-        painter.fillRect(rect, _qcolor(spec["colors"]["window_bg"], "#101421"))
-
-        # Scale & cache wallpaper for smooth resizing
-        fit = bg.get("fit", "cover")
-        cache_key = (self._bg_pixmap_path, rect.width(), rect.height(), fit)
-        if self._bg_cache_key != cache_key or self._bg_scaled_cache is None:
-            if fit == "contain":
-                aspect = Qt.AspectRatioMode.KeepAspectRatio
-            elif fit == "stretch":
-                aspect = Qt.AspectRatioMode.IgnoreAspectRatio
-            else:
-                aspect = Qt.AspectRatioMode.KeepAspectRatioByExpanding
-            self._bg_scaled_cache = self._bg_pixmap.scaled(
-                rect.size(), aspect, Qt.TransformationMode.SmoothTransformation
-            )
-            self._bg_cache_key = cache_key
-
-        pm = self._bg_scaled_cache
-        x = (rect.width() - pm.width()) // 2
-        y = (rect.height() - pm.height()) // 2
-
-        opacity = float(bg.get("opacity", 0.50))
-        painter.save()
-        painter.setOpacity(max(0.0, min(1.0, opacity)))
-        painter.drawPixmap(x, y, pm)
-        painter.restore()
-
-        # Readability scrim + gentle vertical vignette so all UI text stays crisp
-        scrim_opacity = float(bg.get("scrim_opacity", 0.50))
-        scrim_base = _qcolor(bg.get("scrim_color", spec["colors"]["window_bg"]), "#0d111e")
-        top_alpha = max(0, min(255, int(round((scrim_opacity + 0.08) * 255))))
-        mid_alpha = max(0, min(255, int(round(scrim_opacity * 255))))
-        bot_alpha = max(0, min(255, int(round((scrim_opacity + 0.12) * 255))))
-
-        scrim_grad = QLinearGradient(0, 0, 0, rect.height())
-        scrim_grad.setColorAt(0.0, QColor(scrim_base.red(), scrim_base.green(), scrim_base.blue(), top_alpha))
-        scrim_grad.setColorAt(0.5, QColor(scrim_base.red(), scrim_base.green(), scrim_base.blue(), mid_alpha))
-        scrim_grad.setColorAt(1.0, QColor(scrim_base.red(), scrim_base.green(), scrim_base.blue(), bot_alpha))
-        painter.fillRect(rect, QBrush(scrim_grad))
+        composed = self._get_composited_background(spec, rect)
+        painter = QPainter(self)
+        painter.drawPixmap(0, 0, composed)
 
         if not self.isMaximized() and not self.isFullScreen():
             border_color = _qcolor(
@@ -2672,17 +2809,35 @@ class MainWindow(QMainWindow):
             painter.setPen(QPen(border_color, 1))
             painter.drawRect(0, 0, rect.width() - 1, rect.height() - 1)
 
-    def switch_theme(self, theme_name):
-        spec = apply_theme(QApplication.instance(), theme_name)
+    def switch_theme(self, theme_name, force: bool = False):
+        if not force and _LAST_APPLIED_THEME_NAME == theme_name:
+            return
+        # Capture lightweight snapshot for smooth cross-fade before swapping theme underneath
+        snapshot = None
+        if self.isVisible() and self.width() > 0 and self.height() > 0:
+            if getattr(self, "_theme_transition_overlay", None) is not None:
+                try:
+                    self._theme_transition_overlay.cancel()
+                except Exception:
+                    pass
+                self._theme_transition_overlay = None
+            snapshot = self.grab()
+
+        spec = apply_theme(QApplication.instance(), theme_name, force=force)
         applied_name = spec.get("name", theme_name)
         self.settings["theme"] = applied_name
-        save_settings(self.settings)
+        if getattr(self, "_settings_save_timer", None) is not None:
+            self._settings_save_timer.start(180)
+        else:
+            save_settings(self.settings)
         if hasattr(self, "theme_actions"):
             for name, action in self.theme_actions.items():
                 action.setChecked(name == applied_name)
-        self.reload_theme_background()
         if hasattr(self, '_reorganize_completed_section'):
             self._reorganize_completed_section(force=False)
+
+        if snapshot is not None and not snapshot.isNull():
+            self._theme_transition_overlay = _ThemeTransitionOverlay(self, snapshot, duration_ms=175)
 
 
     # ------------------------------------------------------------------

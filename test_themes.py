@@ -105,5 +105,17 @@ class TestThemeManager(unittest.TestCase):
         self.assertEqual(tm.parse_color_rgba("rgb(10, 20, 30)"), (10, 20, 30, 255))
 
 
+
+    def test_resolve_theme_caches_and_invalidates_cleanly(self):
+        import theme_manager
+        theme_manager.invalidate_theme_cache()
+        first = theme_manager.resolve_theme("Sanctuary Nocturne")
+        second = theme_manager.resolve_theme("Sanctuary Nocturne")
+        self.assertIs(first, second)
+        theme_manager.invalidate_theme_cache()
+        third = theme_manager.resolve_theme("Sanctuary Nocturne")
+        self.assertIsNot(first, third)
+        self.assertEqual(first["name"], third["name"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
