@@ -841,6 +841,7 @@ from torrent_engine import (
     LoopbackIpcServer,
     TORRENT_ACTIVE_STATUSES,
     TorrentEngine,
+    cleanup_empty_task_folder,
     compute_vpn_indicator_state,
     default_torrent_settings,
     format_torrent_speed,
@@ -874,7 +875,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.4"
-INTERNAL_BUILD_NUMBER = 80
+INTERNAL_BUILD_NUMBER = 83
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -9152,7 +9153,7 @@ class MainWindow(QMainWindow):
                     sdir = getattr(task, "save_dir", "") or ""
                     bdir = getattr(task, "base_save_dir", "") or ""
                     if sdir and os.path.isdir(sdir) and os.path.normcase(os.path.realpath(sdir)) not in remaining_dirs:
-                        torrent_engine.cleanup_empty_task_folder(sdir, bdir)
+                        cleanup_empty_task_folder(sdir, bdir)
 
         if hasattr(self, "torrent_inspector"):
             self._sync_torrent_inspector_selection()

@@ -25,7 +25,7 @@ jobs:
 
       - name: Build with PyInstaller
         run: >
-          pyinstaller --noconfirm --clean --noconsole --onedir --noupx --optimize 2 --specpath build --version-file="version_info.txt" --icon="BrassFork.ico"
+          pyinstaller --noconfirm --clean --noconsole --onedir --noupx --optimize 2 --version-file="version_info.txt" --icon="BrassFork.ico"
           --add-binary "7z.exe;." --add-binary "7z.dll;."
           --add-data "BrassFork.ico;." --add-data "BrassFork.png;."
           --add-data "theme_assets;theme_assets" --add-data "themes;themes"

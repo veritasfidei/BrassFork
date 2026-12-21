@@ -757,10 +757,13 @@ def safe_delete_torrent_payload(task: Any) -> int:
         return 0
 
     candidates: List[str] = []
-    filename = (getattr(task, "filename", "") or "").strip()
-    if filename and "\x00" not in filename and not filename.startswith("magnet:"):
-        if not os.path.isabs(filename) and ".." not in filename.replace("\\", "/").split("/"):
-            candidates.append(os.path.join(resolved_root, filename))
+    for attr_name in ("filename", "folder_name"):
+        val = (getattr(task, attr_name, "") or "").strip()
+        if val and "\x00" not in val and not val.startswith("magnet:"):
+            if not os.path.isabs(val) and ".." not in val.replace("\\", "/").split("/"):
+                cand_path = os.path.join(resolved_root, val)
+                if cand_path not in candidates:
+                    candidates.append(cand_path)
 
     filepath = (getattr(task, "filepath", "") or "").strip()
     if filepath and "\x00" not in filepath:
@@ -1617,21 +1620,42 @@ class TorrentEngine:
         if delete_files:
             save_dir = getattr(task, "save_dir", "") or ""
             base_save_dir = getattr(task, "base_save_dir", "") or ""
+            sub_names = [
+                v for v in (
+                    (getattr(task, "folder_name", "") or "").strip(),
+                    (getattr(task, "filename", "") or "").strip(),
+                )
+                if v and "\x00" not in v and not v.startswith("magnet:") and not os.path.isabs(v)
+                and ".." not in v.replace("\\", "/").split("/")
+            ]
+
+            def _cleanup_all_folders() -> bool:
+                removed_any = False
+                if save_dir and os.path.isdir(save_dir):
+                    for sub in dict.fromkeys(sub_names):
+                        sub_path = os.path.join(save_dir, sub)
+                        if os.path.isdir(sub_path):
+                            if cleanup_empty_task_folder(sub_path, save_dir):
+                                removed_any = True
+                if cleanup_empty_task_folder(save_dir, base_save_dir):
+                    removed_any = True
+                return removed_any
+
             if not removed_live:
                 safe_delete_torrent_payload(task)
-                cleanup_empty_task_folder(save_dir, base_save_dir)
+                _cleanup_all_folders()
             else:
                 # libtorrent removes files asynchronously on its disk thread; clean up leftover
                 # torrent subfolder and empty task folder once disk unlinks finish.
                 def _deferred_folder_cleanup():
-                    for delay in (0.35, 1.0, 2.5):
+                    for delay in (0.35, 1.0, 2.5, 5.0, 10.0):
                         time.sleep(delay)
                         try:
                             safe_delete_torrent_payload(task)
                         except Exception:
                             pass
                         try:
-                            if cleanup_empty_task_folder(save_dir, base_save_dir):
+                            if _cleanup_all_folders():
                                 return
                         except Exception:
                             pass

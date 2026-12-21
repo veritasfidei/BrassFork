@@ -1,6 +1,6 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 0, 4, 80),
+    filevers=(1, 0, 4, 83),
     prodvers=(1, 0, 4, 0),
     mask=0x3f,
     flags=0x0,
@@ -16,8 +16,8 @@ VSVersionInfo(
           '040904B0',
           [
             StringStruct('CompanyName', 'BrassFork'),
-            StringStruct('FileDescription', 'BrassFork BitTorrent Client and Download Manager'),
-            StringStruct('FileVersion', '1.0.4.80'),
+            StringStruct('FileDescription', 'BrassFork'),
+            StringStruct('FileVersion', '1.0.4.83'),
             StringStruct('InternalName', 'BrassFork'),
             StringStruct('LegalCopyright', 'Copyright (c) BrassFork Contributors (GNU GPLv3)'),
             StringStruct('OriginalFilename', 'BrassFork.exe'),
