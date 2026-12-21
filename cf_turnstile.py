@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 
 import nodriver
@@ -113,20 +114,132 @@ def _kill_profile_chromium(profile_dir):
     return
 
 
-def _set_taskbar_hidden_win32(hidden=True, target_pids=None):
+def _win32_query_process_exe(pid: int) -> str:
+    """Return normalized executable path for a PID using QueryFullProcessImageNameW."""
+    if sys.platform != "win32" or not pid:
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.windll.kernel32
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+        ]
+        k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        proc = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not proc:
+            return ""
+        try:
+            buf_len = wintypes.DWORD(1024)
+            buf = ctypes.create_unicode_buffer(buf_len.value)
+            if k32.QueryFullProcessImageNameW(proc, 0, buf, ctypes.byref(buf_len)):
+                return os.path.normcase(os.path.abspath(buf.value))
+        finally:
+            k32.CloseHandle(proc)
+    except Exception:
+        pass
+    return ""
+
+
+def _win32_taskbar_list_set_visible(hwnds, visible: bool) -> None:
+    """Remove or restore Windows taskbar buttons via ITaskbarList::DeleteTab / AddTab."""
+    if sys.platform != "win32" or not hwnds:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD),
+                ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        CLSID_TaskbarList = _GUID(
+            0x56FDF344, 0xFD6D, 0x11D0,
+            (ctypes.c_ubyte * 8)(0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90),
+        )
+        IID_ITaskbarList = _GUID(
+            0x56FDF342, 0xFD6D, 0x11D0,
+            (ctypes.c_ubyte * 8)(0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90),
+        )
+        CLSCTX_INPROC_SERVER = 1
+
+        ole32 = ctypes.windll.ole32
+        ole32.CoInitialize.argtypes = [ctypes.c_void_p]
+        ole32.CoInitialize.restype = ctypes.c_long
+        ole32.CoUninitialize.argtypes = []
+        ole32.CoUninitialize.restype = None
+        ole32.CoCreateInstance.argtypes = [
+            ctypes.POINTER(_GUID), ctypes.c_void_p, wintypes.DWORD,
+            ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p),
+        ]
+        ole32.CoCreateInstance.restype = ctypes.c_long
+
+        hr_init = ole32.CoInitialize(None)
+        co_inited = hr_init in (0, 1)  # S_OK or S_FALSE
+        obj_ptr = ctypes.c_void_p()
+        try:
+            hr = ole32.CoCreateInstance(
+                ctypes.byref(CLSID_TaskbarList), None, CLSCTX_INPROC_SERVER,
+                ctypes.byref(IID_ITaskbarList), ctypes.byref(obj_ptr),
+            )
+            if hr != 0 or not obj_ptr.value:
+                return
+            vtbl = ctypes.cast(
+                ctypes.cast(obj_ptr, ctypes.POINTER(ctypes.c_void_p)).contents,
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            ReleaseFn = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)
+            HrInitFn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)
+            TabFn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.HWND)
+            try:
+                HrInitFn(vtbl[3])(obj_ptr)
+                tab_op = TabFn(vtbl[4] if visible else vtbl[5])  # AddTab=4, DeleteTab=5
+                for hwnd in hwnds:
+                    tab_op(obj_ptr, hwnd)
+            finally:
+                ReleaseFn(vtbl[2])(obj_ptr)
+        finally:
+            if co_inited:
+                ole32.CoUninitialize()
+    except Exception:
+        pass
+
+
+def _is_dedicated_chromium_exe(exe_path: str) -> bool:
+    low = (exe_path or "").lower()
+    return ("playwright-chromium" in low) or ("ms-playwright" in low)
+
+
+def _set_taskbar_hidden_win32(hidden=True, target_pids=None, target_exe_path=None):
     """Hide/restore BrassFork's Chromium window from the Windows taskbar.
 
-    Uses WS_EX_TOOLWINDOW so Chromium stays rendered at full speed off-screen
-    (Turnstile still passes) while showing zero taskbar icons.
-    When target_pids is provided, matches strictly by owning process ID so
-    Windows 11 DPI/multi-monitor clamping never causes BrassFork's own window
-    to be skipped, and personal Chrome/Edge windows are never touched.
+    Uses WS_EX_TOOLWINDOW + SWP_FRAMECHANGED + ITaskbarList::DeleteTab so Chromium
+    stays rendered at full speed off-screen while showing zero taskbar icons.
+    Matches strictly by owning PID, or by exact executable path when using BrassFork's
+    dedicated playwright-chromium binary (never touching personal Chrome/Edge).
     Returns True if at least one matching Chromium window was processed.
     """
     if sys.platform != "win32":
         return False
     pid_filter = {int(p) for p in (target_pids or ()) if p}
-    matched_any = False
+    norm_exe = (
+        os.path.normcase(os.path.abspath(target_exe_path))
+        if target_exe_path and _is_dedicated_chromium_exe(target_exe_path)
+        else ""
+    )
+    matched_hwnds = []
+    pid_exe_cache = {}
     try:
         import ctypes
         from ctypes import wintypes
@@ -135,8 +248,12 @@ def _set_taskbar_hidden_win32(hidden=True, target_pids=None):
         GWL_EXSTYLE = -20
         WS_EX_APPWINDOW = 0x00040000
         WS_EX_TOOLWINDOW = 0x00000080
-        SW_HIDE = 0
-        SW_SHOWNOACTIVATE = 4
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOZORDER = 0x0004
+        SWP_NOACTIVATE = 0x0010
+        SWP_FRAMECHANGED = 0x0020
+        SWP_FLAGS = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
 
         class RECT(ctypes.Structure):
             _fields_ = [
@@ -158,8 +275,11 @@ def _set_taskbar_hidden_win32(hidden=True, target_pids=None):
         user32.GetWindowLongW.restype = wintypes.LONG
         user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
         user32.SetWindowLongW.restype = wintypes.LONG
-        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-        user32.ShowWindow.restype = wintypes.BOOL
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
 
         EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         user32.EnumWindows.argtypes = [EnumWindowsProc, wintypes.LPARAM]
@@ -167,44 +287,51 @@ def _set_taskbar_hidden_win32(hidden=True, target_pids=None):
         class_buf = ctypes.create_unicode_buffer(64)
 
         def _cb(hwnd, _lparam):
-            nonlocal matched_any
             try:
                 if not user32.IsWindowVisible(hwnd):
                     return True
                 user32.GetClassNameW(hwnd, class_buf, 64)
                 if class_buf.value != "Chrome_WidgetWin_1":
                     return True
-                if pid_filter:
-                    owner_pid = wintypes.DWORD(0)
-                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner_pid))
-                    if int(owner_pid.value) not in pid_filter:
-                        return True
-                elif hidden:
+                owner_pid_dw = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner_pid_dw))
+                owner_pid = int(owner_pid_dw.value)
+                matched = False
+                if pid_filter and owner_pid in pid_filter:
+                    matched = True
+                elif norm_exe and owner_pid:
+                    exe = pid_exe_cache.get(owner_pid)
+                    if exe is None:
+                        exe = _win32_query_process_exe(owner_pid)
+                        pid_exe_cache[owner_pid] = exe
+                    if exe == norm_exe:
+                        matched = True
+                elif not pid_filter and not norm_exe and hidden:
                     rect = RECT()
-                    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-                        return True
-                    # Fallback when no PID filter is available: only touch off-screen windows
-                    if rect.left > -5000 and rect.top > -5000:
-                        return True
-                matched_any = True
+                    if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                        if rect.left <= -5000 or rect.top <= -5000:
+                            matched = True
+                if not matched:
+                    return True
+                matched_hwnds.append(hwnd)
                 ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
                 if hidden:
                     new_ex = (ex | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
                 else:
                     new_ex = (ex | WS_EX_APPWINDOW) & ~WS_EX_TOOLWINDOW
                 if new_ex != ex:
-                    user32.ShowWindow(hwnd, SW_HIDE)
                     user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex)
-                    user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+                    user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FLAGS)
             except Exception:
                 pass
             return True
 
         user32.EnumWindows(EnumWindowsProc(_cb), 0)
+        if matched_hwnds:
+            _win32_taskbar_list_set_visible(matched_hwnds, visible=not hidden)
     except Exception:
         pass
-    return matched_any
-
+    return bool(matched_hwnds)
 
 class _Win32BrowserJob:
     """Win32 Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so BrassFork's
@@ -415,6 +542,8 @@ class TurnstileSolver:
         self._init_lock = threading.Lock()
         self._pid_lock = threading.Lock()
         self._active_pids = set()
+        self._browser_exe_path = None
+        self._temp_profile_dir = None
         self._win32_job = _Win32BrowserJob()
         self._idle_close_task = None
 
@@ -472,12 +601,9 @@ class TurnstileSolver:
         pid = getattr(browser, "_process_pid", None)
         if pid:
             return int(pid)
-        for proc in (
-            getattr(browser, "_process", None),
-            getattr(getattr(browser, "config", None), "browser_process", None),
-        ):
-            if proc is not None and getattr(proc, "pid", None):
-                return int(proc.pid)
+        proc = getattr(browser, "_process", None)
+        if proc is not None and getattr(proc, "pid", None):
+            return int(proc.pid)
         return None
 
     def _tracked_pids_snapshot(self):
@@ -489,27 +615,25 @@ class TurnstileSolver:
         if sys.platform != "win32" or self.show_window or self._revealed:
             return False
         pids = self._tracked_pids_snapshot()
+        exe_path = getattr(self, "_browser_exe_path", None)
         deadline = time.monotonic() + max(0.05, float(timeout))
         hid = False
         while time.monotonic() < deadline:
             if self._revealed or self.show_window or self._browser is None:
                 return hid
-            if _set_taskbar_hidden_win32(True, target_pids=pids):
+            if _set_taskbar_hidden_win32(True, target_pids=pids, target_exe_path=exe_path):
                 hid = True
                 # One follow-up pass in case Chromium re-applies styles while mapping the initial tab
                 await asyncio.sleep(0.15)
                 if not self._revealed and not self.show_window and self._browser is not None:
-                    _set_taskbar_hidden_win32(True, target_pids=pids)
+                    _set_taskbar_hidden_win32(True, target_pids=pids, target_exe_path=exe_path)
                 return True
             await asyncio.sleep(0.05)
         return hid
 
-    def _force_kill_browser_tree(self, browser, pid):
+    def _force_kill_browser_tree(self, browser, pid, saved_proc=None):
         """Ensure the entire Chromium process tree is terminated (no zombie windows)."""
-        for proc in (
-            getattr(browser, "_process", None),
-            getattr(getattr(browser, "config", None), "browser_process", None),
-        ):
+        for proc in (saved_proc, getattr(browser, "_process", None)):
             if proc is not None:
                 try:
                     if getattr(proc, "returncode", None) is None:
@@ -526,59 +650,55 @@ class TurnstileSolver:
         if pid:
             pids_to_kill.add(int(pid))
         for p in pids_to_kill:
-            try:
-                if sys.platform == "win32":
-                    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                    subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(p)],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=5,
-                        creationflags=creationflags,
-                    )
-                else:
-                    os.kill(p, 9)
-            except Exception:
-                pass
+            _terminate_pid_tree_fast(p, wait=True)
         _kill_profile_chromium(self._profile_dir)
 
-    async def _wait_profile_unlocked(self, timeout=1.5):
+    def _is_profile_locked(self, profile_dir):
+        for name in ("SingletonLock", "lockfile"):
+            path = os.path.join(profile_dir, name)
+            if os.path.exists(path) or os.path.islink(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    return True
+        return False
+
+    async def _wait_profile_unlocked(self, timeout=1.5, profile_dir=None):
         """Wait briefly for Chromium's profile lockfile to clear before relaunching."""
-        lock_candidates = [
-            os.path.join(self._profile_dir, name)
-            for name in ("SingletonLock", "lockfile")
-        ]
+        target_dir = profile_dir or self._profile_dir
         deadline = time.monotonic() + max(0.0, float(timeout))
         while time.monotonic() < deadline:
-            locked = False
-            for path in lock_candidates:
-                if os.path.exists(path) or os.path.islink(path):
-                    try:
-                        os.remove(path)
-                    except OSError:
-                        locked = True
-            if not locked:
-                return
+            if not self._is_profile_locked(target_dir):
+                return True
             await asyncio.sleep(0.1)
+        return not self._is_profile_locked(target_dir)
+
+    def _cleanup_temp_profile_dir(self):
+        tmp_dir = getattr(self, "_temp_profile_dir", None)
+        self._temp_profile_dir = None
+        if tmp_dir and os.path.isdir(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     async def _close_browser(self):
         browser = self._browser
         self._browser = None
         self._tab = None
-        if not browser:
-            return
         pid = self._extract_browser_pid(browser)
-        try:
-            logger.info("TurnstileSolver: stopping browser (pid=%s)", pid)
-            result = browser.stop()
-            if inspect.isawaitable(result):
-                await asyncio.wait_for(result, timeout=2.0)
-            await asyncio.sleep(0.25)
-        except Exception as e:
-            logger.error("TurnstileSolver: error stopping browser gracefully: %s", e)
-        finally:
-            self._force_kill_browser_tree(browser, pid)
+        # Capture _process before browser.stop() because nodriver clears it synchronously.
+        saved_proc = getattr(browser, "_process", None) if browser is not None else None
+        if browser is not None:
+            try:
+                logger.info("TurnstileSolver: stopping browser (pid=%s)", pid)
+                result = browser.stop()
+                if inspect.isawaitable(result):
+                    await asyncio.wait_for(result, timeout=2.0)
+                await asyncio.sleep(0.25)
+            except Exception as e:
+                logger.error("TurnstileSolver: error stopping browser gracefully: %s", e)
+        if browser is not None or pid or self._tracked_pids_snapshot():
+            self._force_kill_browser_tree(browser, pid, saved_proc=saved_proc)
             await self._wait_profile_unlocked(timeout=1.5)
+        self._cleanup_temp_profile_dir()
 
     async def _ensure_browser(self):
         if self._browser is not None:
@@ -591,15 +711,28 @@ class TurnstileSolver:
             )
         os.makedirs(self._profile_dir, exist_ok=True)
         _kill_profile_chromium(self._profile_dir)
-        _clear_crash_state(self._profile_dir)
+        active_profile = self._profile_dir
+        if not await self._wait_profile_unlocked(timeout=0.5, profile_dir=self._profile_dir):
+            # Another process still holds the shared profile lock; use an isolated temp
+            # profile instead of triggering Chrome's single-instance New Tab window handoff.
+            self._cleanup_temp_profile_dir()
+            self._temp_profile_dir = tempfile.mkdtemp(prefix="brassfork_cf_")
+            active_profile = self._temp_profile_dir
+            logger.warning("TurnstileSolver: profile locked; using isolated profile %s", active_profile)
+        _clear_crash_state(active_profile)
+
         last_err = None
+        started_browser = None
+        started_pid = None
+        started_proc = None
+        started_exe = None
         for bp in candidates:
             try:
                 logger.info("TurnstileSolver: starting browser %s", bp)
-                self._browser = await nodriver.start(
+                started_browser = await nodriver.start(
                     headless=False,
                     browser_executable_path=bp,
-                    user_data_dir=self._profile_dir,
+                    user_data_dir=active_profile,
                     sandbox=False,
                     browser_args=[
                         "--no-first-run",
@@ -618,50 +751,74 @@ class TurnstileSolver:
                         "--disable-background-timer-throttling",
                     ],
                 )
-                _bpid = self._extract_browser_pid(self._browser)
-                if _bpid:
-                    with self._pid_lock:
-                        self._active_pids.add(_bpid)
-                    self._win32_job.assign_pid(_bpid)
-                self._tab = await self._browser.get("about:blank")
-                await self._tab.send(cdp.page.add_script_to_evaluate_on_new_document(
-                    """(() => {
-                        Object.defineProperty(window, 'open', {
-                            configurable: true, writable: false, value: () => null,
-                        });
-                        const blockBlank = e => {
-                            const el = e.target?.closest?.('a[target="_blank"], form[target="_blank"]');
-                            if (el) { el.target = '_self'; e.preventDefault(); }
-                        };
-                        document.addEventListener('click', blockBlank, true);
-                        document.addEventListener('auxclick', blockBlank, true);
-                        const origAnchorClick = HTMLAnchorElement.prototype.click;
-                        HTMLAnchorElement.prototype.click = function () {
-                            if (this.target === '_blank') this.target = '_self';
-                            return origAnchorClick.call(this);
-                        };
-                        const origFormSubmit = HTMLFormElement.prototype.submit;
-                        HTMLFormElement.prototype.submit = function () {
-                            if (this.target === '_blank') this.target = '_self';
-                            return origFormSubmit.call(this);
-                        };
-                        new MutationObserver(records => {
-                            for (const r of records)
-                                for (const n of r.addedNodes)
-                                    if (n.nodeType === 1 && n.getAttribute?.('target') === '_blank')
-                                        n.setAttribute('target', '_self');
-                        }).observe(document, {childList: true, subtree: true});
-                    })();"""
-                ))
-                if not self.show_window:
-                    await self._hide_taskbar_if_needed(timeout=2.0)
-                logger.info("TurnstileSolver: browser ready, popup creation blocked")
-                return
+                started_pid = self._extract_browser_pid(started_browser)
+                started_proc = getattr(started_browser, "_process", None)
+                started_exe = os.path.normcase(os.path.abspath(bp))
+                break
             except Exception as e:
                 last_err = e
-                logger.warning("TurnstileSolver: %s failed: %s", bp, e)
-                self._browser = None
-        raise RuntimeError(f"No candidate browser could start. Last error: {last_err}")
+                logger.warning("TurnstileSolver: %s failed to start: %s", bp, e)
+                started_browser = None
+
+        if started_browser is None:
+            self._cleanup_temp_profile_dir()
+            raise RuntimeError(f"No candidate browser could start. Last error: {last_err}")
+
+        # Phase B: bind process tracking immediately and never leak the browser on setup failure.
+        self._browser = started_browser
+        self._browser_exe_path = started_exe
+        if started_pid:
+            with self._pid_lock:
+                self._active_pids.add(started_pid)
+            self._win32_job.assign_pid(started_pid)
+        try:
+            self._tab = await self._browser.get("about:blank")
+            await self._tab.send(cdp.page.add_script_to_evaluate_on_new_document(
+                """(() => {
+                    Object.defineProperty(window, 'open', {
+                        configurable: true, writable: false, value: () => null,
+                    });
+                    const blockBlank = e => {
+                        const el = e.target?.closest?.('a[target="_blank"], form[target="_blank"]');
+                        if (el) { el.target = '_self'; e.preventDefault(); }
+                    };
+                    document.addEventListener('click', blockBlank, true);
+                    document.addEventListener('auxclick', blockBlank, true);
+                    const origAnchorClick = HTMLAnchorElement.prototype.click;
+                    HTMLAnchorElement.prototype.click = function () {
+                        if (this.target === '_blank') this.target = '_self';
+                        return origAnchorClick.call(this);
+                    };
+                    const origFormSubmit = HTMLFormElement.prototype.submit;
+                    HTMLFormElement.prototype.submit = function () {
+                        if (this.target === '_blank') this.target = '_self';
+                        return origFormSubmit.call(this);
+                    };
+                    new MutationObserver(records => {
+                        for (const r of records)
+                            for (const n of r.addedNodes)
+                                if (n.nodeType === 1 && n.getAttribute?.('target') === '_blank')
+                                    n.setAttribute('target', '_self');
+                    }).observe(document, {childList: true, subtree: true});
+                })();"""
+            ))
+            if not self.show_window:
+                await self._hide_taskbar_if_needed(timeout=2.0)
+            logger.info("TurnstileSolver: browser ready, popup creation blocked")
+        except Exception as e:
+            logger.error("TurnstileSolver: browser setup failed after launch: %s", e)
+            self._browser = None
+            self._tab = None
+            try:
+                res = started_browser.stop()
+                if inspect.isawaitable(res):
+                    await asyncio.wait_for(res, timeout=1.5)
+            except Exception:
+                pass
+            self._force_kill_browser_tree(started_browser, started_pid, saved_proc=started_proc)
+            await self._wait_profile_unlocked(timeout=1.5, profile_dir=active_profile)
+            self._cleanup_temp_profile_dir()
+            raise
 
     async def _navigate(self, link, referrer=None):
         if self._tab is None:
@@ -712,7 +869,7 @@ class TurnstileSolver:
             raise RuntimeError("Tab hijacked or failed to load correct URL.")
             
         if not self.show_window and not self._revealed and sys.platform == "win32":
-            _set_taskbar_hidden_win32(True, target_pids=self._tracked_pids_snapshot())
+            _set_taskbar_hidden_win32(True, target_pids=self._tracked_pids_snapshot(), target_exe_path=getattr(self, '_browser_exe_path', None))
         logger.info("TurnstileSolver: page loaded: %s", page_url)
         return tab
 
@@ -763,7 +920,7 @@ class TurnstileSolver:
         try:
             if not self.show_window:
                 await tab.set_window_state(left=50, top=50, width=500, height=550, state="normal")
-                _set_taskbar_hidden_win32(False, target_pids=self._tracked_pids_snapshot())
+                _set_taskbar_hidden_win32(False, target_pids=self._tracked_pids_snapshot(), target_exe_path=getattr(self, '_browser_exe_path', None))
             await tab.bring_to_front()
         except Exception as e:
             logger.warning("TurnstileSolver: could not show the window: %s", e)
@@ -778,7 +935,7 @@ class TurnstileSolver:
         try:
             if not self.show_window:
                 await tab.set_window_state(left=-32000, top=-32000, width=500, height=550, state="normal")
-                _set_taskbar_hidden_win32(True, target_pids=self._tracked_pids_snapshot())
+                await self._hide_taskbar_if_needed(timeout=1.0)
         except Exception as e:
             logger.warning("TurnstileSolver: could not hide the window: %s", e)
         if self._notify:
@@ -1102,18 +1259,8 @@ class TurnstileSolver:
             await self._sleep_interruptible(0.4, should_stop)
         await self._ensure_browser()
         self._check_aborted(should_stop)
-        try:
-            logger.info("TurnstileSolver: resolving %s", link)
-            tab = await self._navigate(link)
-        except SolverAborted:
-            raise
-        except Exception as e:
-            self._check_aborted(should_stop)
-            logger.error("TurnstileSolver: initial navigation failed: %s", e)
-            await self._close_browser()
-            await self._ensure_browser()
-            self._check_aborted(should_stop)
-            tab = await self._navigate(link)
+        logger.info("TurnstileSolver: resolving %s", link)
+        tab = await self._navigate(link)
 
         try:
             await self._sleep_interruptible(2.0, should_stop)

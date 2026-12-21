@@ -162,7 +162,12 @@ class HttpDownloadBackend(DownloadBackend):
         task._run_token = getattr(task, "_run_token", 0) + 1
         task.status = "Starting..."
         if self._worker_starter is not None:
-            self._worker_starter(task)
+            task._http_worker_active = True
+            try:
+                self._worker_starter(task)
+            except Exception:
+                task._http_worker_active = False
+                raise
         return True
 
     def pause_task(self, task: Any) -> None:

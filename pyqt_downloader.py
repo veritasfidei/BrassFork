@@ -875,7 +875,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.4.1"
-INTERNAL_BUILD_NUMBER = 84
+INTERNAL_BUILD_NUMBER = 85
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -4618,6 +4618,7 @@ class MainWindow(QMainWindow):
         self.tasks = []
         self.max_workers = self.settings.get("max_workers", 3)
         self._turnstile_solver = None
+        self._turnstile_solver_lock = threading.Lock()
         self._dl_session = None
         self._dl_session_lock = threading.Lock()
         self.is_all_selected = False
@@ -4677,11 +4678,13 @@ class MainWindow(QMainWindow):
     @property
     def turnstile_solver(self):
         if self._turnstile_solver is None:
-            from cf_turnstile import TurnstileSolver
-            self._turnstile_solver = TurnstileSolver(
-                timeout=self.settings.get("captcha_timeout", 10),
-                show_window=self.settings.get("show_solver_browser", False),
-            )
+            with self._turnstile_solver_lock:
+                if self._turnstile_solver is None:
+                    from cf_turnstile import TurnstileSolver
+                    self._turnstile_solver = TurnstileSolver(
+                        timeout=self.settings.get("captcha_timeout", 10),
+                        show_window=self.settings.get("show_solver_browser", False),
+                    )
         return self._turnstile_solver
 
     def _deferred_boot_init(self):
@@ -9118,6 +9121,7 @@ class MainWindow(QMainWindow):
                 self.backend_registry.remove_task(task, delete_files=delete_files)
                 task.status = "Cancelled"
             else:
+                task._run_token = getattr(task, "_run_token", 0) + 1
                 task.status = "Cancelled"
                 if delete_files:
                     task._delete_files_on_cancel = True
@@ -9185,8 +9189,14 @@ class MainWindow(QMainWindow):
             if os.path.normcase(os.path.realpath(sdir)) in remaining_dirs:
                 continue
             cleanup_empty_task_folder(sdir, bdir)
-            if os.path.isdir(sdir):
-                needs_retry = True
+            if os.path.isdir(sdir) and bdir and os.path.isdir(bdir):
+                try:
+                    r_base = os.path.realpath(bdir)
+                    r_save = os.path.realpath(sdir)
+                    if r_save != r_base and os.path.commonpath([r_base, r_save]) == r_base:
+                        needs_retry = True
+                except ValueError:
+                    pass
         return needs_retry
 
     def _delete_http_task_files_with_retry(self, targets, retry_delays=(0.25, 0.75, 1.5, 3.0, 6.0)):
@@ -10505,6 +10515,9 @@ class MainWindow(QMainWindow):
 
                 now = time.time()
                 samples = deque([(now, task.downloaded_bytes)])
+                if _stopped():
+                    _finalize_stopped()
+                    return
                 with open(task.filepath, mode) as f:
                     while True:
                         if task.pause_flag:
@@ -10686,7 +10699,7 @@ class MainWindow(QMainWindow):
         try:
             self._download_worker_body(task, my_token)
         finally:
-            if getattr(task, "_run_token", 0) == my_token or getattr(task, "_http_worker_active", False):
+            if getattr(task, "_run_token", 0) == my_token:
                 task._http_worker_active = False
             if getattr(task, "_delete_files_on_cancel", False):
                 self._cleanup_http_targets_once([(
@@ -10775,6 +10788,9 @@ class MainWindow(QMainWindow):
         task.error_message = ""
         
         try:
+            if _stopped():
+                _finalize_stopped()
+                return
             if not os.path.exists(task.save_dir):
                 try:
                     os.makedirs(task.save_dir, exist_ok=True)
