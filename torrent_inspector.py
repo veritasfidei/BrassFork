@@ -1241,12 +1241,23 @@ if _HAS_PYQT6:
                     eng.set_torrent_download_limit(self._task, self.spin_dl_limit.value())
                     eng.set_torrent_upload_limit(self._task, self.spin_ul_limit.value())
                 mode = self.combo_ratio_mode.currentData() if hasattr(self, "combo_ratio_mode") else "global"
+                old_status = getattr(self._task, "status", "")
                 if mode == "global":
                     self._task.seed_ratio_limit = None
                 elif mode == "unlimited":
                     self._task.seed_ratio_limit = -1.0
                 else:
                     self._task.seed_ratio_limit = round(float(self.spin_ratio_limit.value()), 2)
+                # If this torrent had already stopped at its old ratio limit and the new limit
+                # allows more uploading, resume seeding immediately.
+                if eng and old_status in ("Completed", "Completed ✓", "Extracted", "Extract Cancelled", "Verified"):
+                    eff = eng.get_effective_seed_ratio_limit(self._task) if hasattr(eng, "get_effective_seed_ratio_limit") else -1.0
+                    cur_ratio = float(getattr(self._task, "ratio", 0.0) or 0.0)
+                    if eff < 0.0 or cur_ratio < eff:
+                        self._task.pause_flag = False
+                        self._task.cancel_flag = False
+                        self._task.status = "Seeding"
+                        eng.start_task(self._task)
                 self._notify_mutated()
                 self.refresh_now()
 

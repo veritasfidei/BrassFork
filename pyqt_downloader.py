@@ -871,7 +871,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.4"
-INTERNAL_BUILD_NUMBER = 74
+INTERNAL_BUILD_NUMBER = 75
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -7140,6 +7140,15 @@ class MainWindow(QMainWindow):
             menu.addAction(fl_act)
 
             menu.addSeparator()
+            start_seed_act = QAction("Start Seeding", menu)
+            start_seed_act.setEnabled(any(
+                t.status in ("Completed", "Completed ✓", "Extracted", "Extract Cancelled", "Verified", "Paused")
+                and float(getattr(t, "progress", 0.0) or 0.0) >= 100.0
+                for t in torrent_selected
+            ))
+            start_seed_act.triggered.connect(self.start_seeding_selected)
+            menu.addAction(start_seed_act)
+
             stop_seed_act = QAction("Stop Seeding", menu)
             stop_seed_act.setEnabled(any(t.status == "Seeding" for t in torrent_selected))
             stop_seed_act.triggered.connect(self.stop_seeding_selected)
@@ -9129,13 +9138,69 @@ class MainWindow(QMainWindow):
                     new_limit = -1.0
                 else:
                     new_limit = round(float(spin.value()), 2)
+                resumed_any = False
+                eng = getattr(getattr(self, "backend_registry", None), "torrent_engine", None)
                 for t in targets:
                     t.seed_ratio_limit = new_limit
+                    if t.status in ("Completed", "Completed ✓", "Extracted", "Extract Cancelled", "Verified"):
+                        eff = (
+                            eng.get_effective_seed_ratio_limit(t)
+                            if (eng is not None and hasattr(eng, "get_effective_seed_ratio_limit"))
+                            else (new_limit if new_limit is not None else -1.0)
+                        )
+                        cur_ratio = float(getattr(t, "ratio", 0.0) or 0.0)
+                        if eff < 0.0 or cur_ratio < eff:
+                            t.pause_flag = False
+                            t.cancel_flag = False
+                            t.status = "Seeding"
+                            if hasattr(self, "backend_registry"):
+                                self.backend_registry.start_task(t)
+                            resumed_any = True
                 save_history(self.tasks)
+                if resumed_any:
+                    self._reorganize_completed_section(force=True)
                 if getattr(self, "torrent_inspector", None) is not None:
                     self.torrent_inspector.refresh_now()
         finally:
             dispose_dialog(dlg)
+
+    def start_seeding_selected(self):
+        """Resume seeding selected completed/paused torrent task(s)."""
+        if not self._ensure_bittorrent_ready_for_ingest():
+            return
+        changed = False
+        eng = getattr(getattr(self, "backend_registry", None), "torrent_engine", None)
+        for task in self.get_selected_tasks():
+            if getattr(task, "backend_type", "http") != "torrent":
+                continue
+            if task.status == "Seeding":
+                continue
+            if float(getattr(task, "progress", 0.0) or 0.0) < 100.0 and task.status not in (
+                "Completed", "Completed ✓", "Extracted", "Extract Cancelled", "Verified"
+            ):
+                continue
+            # If the torrent already reached its ratio limit, switch it to Unlimited so it
+            # doesn't stop right back out on the very next poll tick.
+            eff = (
+                eng.get_effective_seed_ratio_limit(task)
+                if (eng is not None and hasattr(eng, "get_effective_seed_ratio_limit"))
+                else -1.0
+            )
+            cur_ratio = float(getattr(task, "ratio", 0.0) or 0.0)
+            if eff >= 0.0 and cur_ratio >= eff:
+                task.seed_ratio_limit = -1.0
+            task.pause_flag = False
+            task.cancel_flag = False
+            task.seed_mode = True
+            task.status = "Seeding"
+            if hasattr(self, "backend_registry"):
+                self.backend_registry.start_task(task)
+            changed = True
+        if changed:
+            self._reorganize_completed_section(force=True)
+            self.trigger_history_save()
+            if getattr(self, "torrent_inspector", None) is not None:
+                self.torrent_inspector.refresh_now()
 
     def stop_seeding_selected(self):
         """Stop seeding selected torrent task(s) while keeping downloaded files on disk."""
@@ -9145,6 +9210,7 @@ class MainWindow(QMainWindow):
                 if hasattr(self, "backend_registry") and self.backend_registry.stop_seeding(task):
                     changed = True
         if changed:
+            self._reorganize_completed_section(force=True)
             self.trigger_history_save()
 
     def copy_info_hash_selected(self):

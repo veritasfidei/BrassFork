@@ -1080,9 +1080,14 @@ class TorrentEngine:
                     try:
                         st_now = existing.status()
                         has_meta = bool(getattr(st_now, "has_metadata", True))
+                        is_seed_now = bool(getattr(st_now, "is_seeding", False)) or float(getattr(st_now, "progress", 0.0)) >= 1.0
                     except Exception:
                         has_meta = True
-                    task.status = "Downloading" if has_meta else "Fetching Metadata..."
+                        is_seed_now = False
+                    if is_seed_now or getattr(task, "status", "") == "Seeding" or getattr(task, "seed_mode", False):
+                        task.status = "Seeding"
+                    else:
+                        task.status = "Downloading" if has_meta else "Fetching Metadata..."
                     return True
                 except Exception as exc:
                     task.status = "Error"
@@ -1403,7 +1408,7 @@ class TorrentEngine:
                         if not self._check_seeding_limit(task, handle):
                             task.progress = 100.0
                             task.speed = 0.0
-                            if task.status not in ACTIVE_POST_PROCESS_STATUSES and task.status not in TERMINAL_POST_PROCESS_STATUSES:
+                            if task.status not in ACTIVE_POST_PROCESS_STATUSES:
                                 task.status = "Seeding"
                     if handle is not None:
                         self._request_resume_save(handle)
