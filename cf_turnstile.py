@@ -107,25 +107,10 @@ def _kill_profile_chromium(profile_dir):
     Never touches the user's personal Chrome/Edge browsers. Prevents multiple
     orphaned Chromium windows from piling up in the taskbar.
     """
-    marker = os.path.basename(os.path.normpath(profile_dir)) or "silverspoon_browser_profile"
-    if sys.platform != "win32":
-        return
-    try:
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        ps_cmd = (
-            "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
-            f"Where-Object {{ $_.CommandLine -like '*{marker}*' }} | "
-            "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
-        )
-        subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=6,
-            creationflags=creationflags,
-        )
-    except Exception:
-        pass
+    # Child Chromium processes are bound to _Win32BrowserJob and terminated via the job
+    # handle or direct tracked PIDs rather than spawning a hidden PowerShell WMI sweep.
+    _ = profile_dir
+    return
 
 
 def _set_taskbar_hidden_win32(hidden=True):

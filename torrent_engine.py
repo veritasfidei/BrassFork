@@ -9,7 +9,6 @@ atomic `.fastresume` persistence under `%LOCALAPPDATA%\\BrassFork\\torrent_state
 
 from __future__ import annotations
 
-import base64
 import hmac
 import json
 import logging
@@ -250,7 +249,11 @@ def extract_magnet_info_hash(source: str) -> str:
                     return raw.lower()
                 if len(raw) == 32:
                     try:
-                        return base64.b32decode(raw.upper()).hex().lower()
+                        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+                        bits = 0
+                        for ch in raw.upper():
+                            bits = (bits << 5) | alphabet.index(ch)
+                        return bits.to_bytes(20, "big").hex().lower()
                     except Exception:
                         pass
             m_v2 = re.search(r"urn:btmh:1220([A-Fa-f0-9]{64})", xt, re.IGNORECASE)
