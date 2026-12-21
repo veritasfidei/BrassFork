@@ -35,9 +35,27 @@ def _fast_preimport_ipc_handoff() -> bool:
         if not port or not token:
             return False
         sources = []
-        for raw in sys.argv[1:]:
+        argv_items = list(sys.argv[1:])
+        skip_next = False
+        for idx, raw in enumerate(argv_items):
+            if skip_next:
+                skip_next = False
+                continue
             arg = str(raw or "").strip().strip('"').strip("'")
-            if not arg or arg.startswith("-"):
+            if not arg:
+                continue
+            if arg == "--create-torrent" and idx + 1 < len(argv_items):
+                target = str(argv_items[idx + 1] or "").strip().strip('"').strip("'")
+                if target:
+                    sources.append("__CREATE_TORRENT__:" + os.path.normpath(target))
+                skip_next = True
+                continue
+            if arg.startswith("--create-torrent="):
+                target = arg.split("=", 1)[1].strip().strip('"').strip("'")
+                if target:
+                    sources.append("__CREATE_TORRENT__:" + os.path.normpath(target))
+                continue
+            if arg.startswith("-"):
                 continue
             low = arg.lower()
             if low.startswith("magnet:?") or low.endswith(".torrent") or low.startswith(("http://", "https://")):
@@ -152,7 +170,7 @@ if hasattr(threading, "excepthook"):
 
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QLineEdit, QPushButton, QTextEdit, QTreeWidget,
+    QLabel, QLineEdit, QPushButton, QTextEdit, QPlainTextEdit, QTreeWidget,
     QTreeWidgetItem, QHeaderView, QColorDialog, QFileDialog, QAbstractItemView,
     QCheckBox, QDialog, QFormLayout, QSpinBox, QDoubleSpinBox, QDialogButtonBox,
     QMessageBox, QInputDialog, QMenu, QStyledItemDelegate,
@@ -834,10 +852,14 @@ from torrent_engine import (
     list_network_interfaces,
     open_windows_default_apps_settings,
     parse_torrent_display_name,
+    get_windows_explorer_context_menu_status,
+    register_windows_explorer_context_menu,
     register_windows_torrent_associations,
     resolve_post_process_status,
     sanitize_torrent_settings,
+    unregister_windows_explorer_context_menu,
 )
+import torrent_creator
 import datetime as _dt
 import scheduler as offpeak
 from ui_style import button_style
@@ -849,7 +871,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.4"
-INTERNAL_BUILD_NUMBER = 70
+INTERNAL_BUILD_NUMBER = 71
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -895,11 +917,41 @@ def _normalize_ingest_source(raw: str) -> str:
     return text
 
 
+CREATE_TORRENT_IPC_PREFIX = "__CREATE_TORRENT__:"
+
+
+def _extract_cli_create_torrent_path(argv_list) -> str:
+    """Return the target file or folder passed after --create-torrent, or ''."""
+    args = list(argv_list or [])
+    for idx, arg in enumerate(args):
+        if not isinstance(arg, str):
+            continue
+        if arg == "--create-torrent" and idx + 1 < len(args):
+            target = str(args[idx + 1]).strip().strip('"')
+            if target:
+                return os.path.normpath(target)
+        elif arg.startswith("--create-torrent="):
+            target = arg.split("=", 1)[1].strip().strip('"')
+            if target:
+                return os.path.normpath(target)
+    return ""
+
+
 def _extract_cli_sources(argv_list) -> list:
     """Extract magnet URIs, .torrent file paths, or HTTP URLs from CLI arguments."""
     sources = []
-    for arg in argv_list or []:
+    args = list(argv_list or [])
+    skip_next = False
+    for arg in args:
+        if skip_next:
+            skip_next = False
+            continue
         if not isinstance(arg, str):
+            continue
+        if arg == "--create-torrent":
+            skip_next = True
+            continue
+        if arg.startswith("--create-torrent="):
             continue
         cleaned = _normalize_ingest_source(arg)
         if not cleaned or cleaned.startswith("-"):
@@ -2554,10 +2606,29 @@ class SettingsDialog(ThemedModalDialog):
         assoc_row.addWidget(self.bt_open_default_apps_btn)
         assoc_row.addStretch()
         addon_layout.addLayout(assoc_row)
+
+        self.bt_explorer_ctx_status_label = QLabel("")
+        self.bt_explorer_ctx_status_label.setWordWrap(True)
+        self.bt_explorer_ctx_status_label.setStyleSheet("background: transparent;")
+        addon_layout.addWidget(self.bt_explorer_ctx_status_label)
+
+        ctx_row = QHBoxLayout()
+        self.bt_explorer_ctx_btn = QPushButton("Add 'Create .torrent' to Explorer Right-Click Menu")
+        self.bt_explorer_ctx_btn.setToolTip(
+            "Adds 'Create .torrent with BrassFork' when you right-click any file or folder in "
+            "Windows Explorer (no admin rights needed; on Windows 11 look under Show more options)."
+        )
+        self.bt_explorer_ctx_btn.clicked.connect(self._toggle_explorer_context_menu)
+        ctx_row.addWidget(self.bt_explorer_ctx_btn)
+        ctx_row.addStretch()
+        addon_layout.addLayout(ctx_row)
+
         if sys.platform != "win32":
             self.bt_assoc_status_label.setVisible(False)
             self.bt_register_assoc_btn.setVisible(False)
             self.bt_open_default_apps_btn.setVisible(False)
+            self.bt_explorer_ctx_status_label.setVisible(False)
+            self.bt_explorer_ctx_btn.setVisible(False)
         bt_layout.addWidget(addon_group)
 
         # --- Privacy & Network ---
@@ -2954,6 +3025,7 @@ class SettingsDialog(ThemedModalDialog):
         if hasattr(self, "show_bt_columns_checkbox"):
             self.show_bt_columns_checkbox.setEnabled(bool(installed))
         self._refresh_bt_assoc_status()
+        self._refresh_explorer_ctx_status()
 
     def _refresh_bt_assoc_status(self):
         if sys.platform != "win32":
@@ -2991,6 +3063,35 @@ class SettingsDialog(ThemedModalDialog):
                 "Default Apps",
                 "Open Windows Settings -> Apps -> Default apps and search for BrassFork.",
             )
+
+    def _refresh_explorer_ctx_status(self):
+        if sys.platform != "win32" or not hasattr(self, "bt_explorer_ctx_status_label"):
+            return
+        st = get_windows_explorer_context_menu_status()
+        if st.get("registered"):
+            self.bt_explorer_ctx_status_label.setText(
+                "<b>Windows Explorer Menu:</b> 'Create .torrent with BrassFork' is enabled for files &amp; folders"
+            )
+            self.bt_explorer_ctx_btn.setText("Remove 'Create .torrent' from Explorer Menu")
+        else:
+            self.bt_explorer_ctx_status_label.setText(
+                "<b>Windows Explorer Menu:</b> Not added yet"
+            )
+            self.bt_explorer_ctx_btn.setText("Add 'Create .torrent' to Explorer Right-Click Menu")
+
+    def _toggle_explorer_context_menu(self):
+        st = get_windows_explorer_context_menu_status()
+        if st.get("registered"):
+            ok, msg = unregister_windows_explorer_context_menu()
+            title = "Explorer Menu Removed"
+        else:
+            ok, msg = register_windows_explorer_context_menu()
+            title = "Explorer Menu Added"
+        self._refresh_explorer_ctx_status()
+        if ok:
+            QMessageBox.information(self, title, msg)
+        else:
+            QMessageBox.warning(self, "Explorer Menu Error", msg)
 
     def _start_bt_install(self):
         if self._bt_worker is not None and self._bt_worker.isRunning():
@@ -3544,6 +3645,377 @@ class LayoutThumbnailWidget(QWidget):
                 block(5, 5, 58, 38, True)    # Queue Hero
                 block(66, 5, 21, 38)         # Tabbed Side
                 block(5, 46, 82, 7)          # Controls
+
+
+class _TorrentCreateWorker(QThread):
+    """Background worker that hashes files and writes a .torrent file without freezing the UI."""
+    progress = pyqtSignal(int, int)
+    finished_ok = pyqtSignal(dict)
+    failed = pyqtSignal(str)
+    cancelled = pyqtSignal()
+
+    def __init__(self, params: dict, parent=None):
+        super().__init__(parent)
+        self._params = dict(params)
+        self._cancel_requested = False
+
+    def request_cancel(self):
+        self._cancel_requested = True
+
+    def run(self):
+        try:
+            res = torrent_creator.create_torrent_file(
+                source_path=self._params["source_path"],
+                output_path=self._params["output_path"],
+                piece_length=self._params.get("piece_length", 0),
+                trackers=self._params.get("trackers"),
+                web_seeds=self._params.get("web_seeds"),
+                comment=self._params.get("comment", ""),
+                private=bool(self._params.get("private", False)),
+                created_by=f"BrassFork {CURRENT_VERSION}",
+                progress_cb=lambda done, total: self.progress.emit(done, total),
+                cancel_check=lambda: self._cancel_requested,
+            )
+            self.finished_ok.emit(res)
+        except torrent_creator.TorrentCreationCancelled:
+            self.cancelled.emit()
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class CreateTorrentDialog(ThemedModalDialog):
+    """Modal dialog for creating a standard .torrent file from a local file or folder."""
+
+    def __init__(self, main_window, source_path: str = "", parent=None):
+        base_dir = getattr(main_window, "base_dir", "")
+        icon_path = os.path.join(base_dir, "BrassFork.png") if base_dir else ""
+        if icon_path and not os.path.exists(icon_path):
+            icon_path = os.path.join(base_dir, "BrassFork.ico")
+        super().__init__(
+            title="Create .torrent File",
+            theme_spec=get_active_theme(),
+            icon_path=icon_path,
+            parent=parent or main_window,
+        )
+        self.main_window = main_window
+        self._worker = None
+        self._output_edited_manually = False
+        self._last_result = None
+
+        self.setMinimumSize(620, 560)
+        self.resize(660, 610)
+
+        outer = self.body_layout
+        outer.setContentsMargins(18, 14, 18, 16)
+        outer.setSpacing(10)
+
+        # Source picker
+        src_hdr = QLabel("SOURCE FILE OR FOLDER")
+        src_hdr.setObjectName("sectionTitle")
+        outer.addWidget(src_hdr)
+
+        src_row = QHBoxLayout()
+        src_row.setSpacing(6)
+        self.source_edit = QLineEdit()
+        self.source_edit.setPlaceholderText("Select a file or folder to package into a .torrent...")
+        self.source_edit.textChanged.connect(self._on_source_changed)
+        src_row.addWidget(self.source_edit, stretch=1)
+
+        self.browse_file_btn = QPushButton("Browse File...")
+        self.browse_file_btn.clicked.connect(self._browse_source_file)
+        src_row.addWidget(self.browse_file_btn)
+
+        self.browse_folder_btn = QPushButton("Browse Folder...")
+        self.browse_folder_btn.clicked.connect(self._browse_source_folder)
+        src_row.addWidget(self.browse_folder_btn)
+        outer.addLayout(src_row)
+
+        # Output .torrent path
+        out_hdr = QLabel("SAVE .TORRENT AS")
+        out_hdr.setObjectName("sectionTitle")
+        outer.addWidget(out_hdr)
+
+        out_row = QHBoxLayout()
+        out_row.setSpacing(6)
+        self.output_edit = QLineEdit()
+        self.output_edit.setPlaceholderText("Output .torrent file path...")
+        self.output_edit.textEdited.connect(self._on_output_edited)
+        out_row.addWidget(self.output_edit, stretch=1)
+
+        self.browse_out_btn = QPushButton("Browse...")
+        self.browse_out_btn.clicked.connect(self._browse_output_file)
+        out_row.addWidget(self.browse_out_btn)
+        outer.addLayout(out_row)
+
+        # Options row
+        opts_card = QFrame()
+        opts_card.setObjectName("bentoCard")
+        opts_l = QGridLayout(opts_card)
+        opts_l.setContentsMargins(12, 10, 12, 10)
+        opts_l.setSpacing(8)
+
+        opts_l.addWidget(QLabel("Piece Size:"), 0, 0)
+        self.piece_size_combo = QComboBox()
+        for label, val in torrent_creator.PIECE_SIZE_OPTIONS:
+            self.piece_size_combo.addItem(label, val)
+        self.piece_size_combo.setToolTip(
+            "Auto picks a standard power-of-2 piece size based on the total payload size."
+        )
+        opts_l.addWidget(self.piece_size_combo, 0, 1)
+
+        self.private_cb = QCheckBox("Private torrent (disable DHT && PEX)")
+        self.private_cb.setToolTip(
+            "Sets private=1 in the torrent metadata. Required by most private trackers."
+        )
+        opts_l.addWidget(self.private_cb, 0, 2)
+
+        self.start_seeding_cb = QCheckBox("Start seeding immediately in BrassFork")
+        self.start_seeding_cb.setChecked(is_libtorrent_installed())
+        self.start_seeding_cb.setToolTip(
+            "Adds the new .torrent to your queue pointed at the existing file/folder so it verifies and seeds right away."
+        )
+        opts_l.addWidget(self.start_seeding_cb, 1, 0, 1, 3)
+        outer.addWidget(opts_card)
+
+        # Trackers & Web Seeds
+        tr_lbl = QLabel("TRACKERS (ONE URL PER LINE; BLANK LINE SEPARATES TIERS)")
+        tr_lbl.setObjectName("sectionTitle")
+        outer.addWidget(tr_lbl)
+
+        self.trackers_edit = QPlainTextEdit()
+        self.trackers_edit.setPlaceholderText(
+            "udp://tracker.opentrackr.org:1337/announce\nhttps://tracker.example.com/announce"
+        )
+        self.trackers_edit.setFixedHeight(78)
+        outer.addWidget(self.trackers_edit)
+
+        ws_lbl = QLabel("WEB SEEDS / HTTP SOURCES (OPTIONAL, ONE URL PER LINE)")
+        ws_lbl.setObjectName("sectionTitle")
+        outer.addWidget(ws_lbl)
+
+        self.webseeds_edit = QPlainTextEdit()
+        self.webseeds_edit.setPlaceholderText("https://mirror.example.com/files/")
+        self.webseeds_edit.setFixedHeight(52)
+        outer.addWidget(self.webseeds_edit)
+
+        cmt_row = QHBoxLayout()
+        cmt_row.setSpacing(8)
+        cmt_row.addWidget(QLabel("Comment:"))
+        self.comment_edit = QLineEdit()
+        self.comment_edit.setPlaceholderText("Optional note embedded in the .torrent file")
+        cmt_row.addWidget(self.comment_edit, stretch=1)
+        outer.addLayout(cmt_row)
+
+        # Progress & result area
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(False)
+        outer.addWidget(self.progress_bar)
+
+        self.status_label = QLabel("")
+        self.status_label.setObjectName("statLabel")
+        self.status_label.setWordWrap(True)
+        outer.addWidget(self.status_label)
+
+        self.result_row = QHBoxLayout()
+        self.result_row.setSpacing(6)
+        self.copy_magnet_btn = QPushButton("Copy Magnet Link")
+        self.copy_magnet_btn.setVisible(False)
+        self.copy_magnet_btn.clicked.connect(self._copy_magnet_link)
+        self.result_row.addWidget(self.copy_magnet_btn)
+
+        self.open_folder_btn = QPushButton("Open Containing Folder")
+        self.open_folder_btn.setVisible(False)
+        self.open_folder_btn.clicked.connect(self._open_output_folder)
+        self.result_row.addWidget(self.open_folder_btn)
+        self.result_row.addStretch()
+        outer.addLayout(self.result_row)
+
+        # Footer buttons
+        footer = QHBoxLayout()
+        footer.setSpacing(8)
+        footer.addStretch()
+
+        self.cancel_btn = QPushButton("Close")
+        self.cancel_btn.clicked.connect(self._on_cancel_clicked)
+        footer.addWidget(self.cancel_btn)
+
+        self.create_btn = QPushButton("Create .torrent")
+        self.create_btn.setObjectName("primaryBtn")
+        self.create_btn.clicked.connect(self._start_creation)
+        footer.addWidget(self.create_btn)
+        outer.addLayout(footer)
+
+        if source_path:
+            self.source_edit.setText(os.path.normpath(source_path))
+
+    def _on_source_changed(self, text: str):
+        cleaned = text.strip().strip('"')
+        if not self._output_edited_manually and cleaned:
+            suggested = torrent_creator.default_output_torrent_path(cleaned)
+            if suggested:
+                self.output_edit.setText(suggested)
+
+    def _on_output_edited(self, _text: str):
+        self._output_edited_manually = True
+
+    def _browse_source_file(self):
+        start_dir = self.main_window.settings.get("default_save_dir", os.path.expanduser("~"))
+        path, _ = QFileDialog.getOpenFileName(self, "Select Source File", start_dir, "All Files (*)")
+        if path:
+            self._output_edited_manually = False
+            self.source_edit.setText(os.path.normpath(path))
+
+    def _browse_source_folder(self):
+        start_dir = self.main_window.settings.get("default_save_dir", os.path.expanduser("~"))
+        path = QFileDialog.getExistingDirectory(self, "Select Source Folder", start_dir)
+        if path:
+            self._output_edited_manually = False
+            self.source_edit.setText(os.path.normpath(path))
+
+    def _browse_output_file(self):
+        current = self.output_edit.text().strip() or self.main_window.settings.get(
+            "default_save_dir", os.path.expanduser("~")
+        )
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save .torrent File", current, "BitTorrent Files (*.torrent)"
+        )
+        if path:
+            if not path.lower().endswith(".torrent"):
+                path += ".torrent"
+            self._output_edited_manually = True
+            self.output_edit.setText(os.path.normpath(path))
+
+    def _set_inputs_enabled(self, enabled: bool):
+        for w in (
+            self.source_edit,
+            self.browse_file_btn,
+            self.browse_folder_btn,
+            self.output_edit,
+            self.browse_out_btn,
+            self.piece_size_combo,
+            self.private_cb,
+            self.start_seeding_cb,
+            self.trackers_edit,
+            self.webseeds_edit,
+            self.comment_edit,
+            self.create_btn,
+        ):
+            w.setEnabled(enabled)
+
+    def _start_creation(self):
+        src = self.source_edit.text().strip().strip('"')
+        out = self.output_edit.text().strip().strip('"')
+        if not src or not os.path.exists(src):
+            QMessageBox.warning(self, "Missing Source", "Select an existing file or folder first.")
+            return
+        if not out:
+            out = torrent_creator.default_output_torrent_path(src)
+            self.output_edit.setText(out)
+        if not out.lower().endswith(".torrent"):
+            out += ".torrent"
+            self.output_edit.setText(out)
+
+        self._last_result = None
+        self.copy_magnet_btn.setVisible(False)
+        self.open_folder_btn.setVisible(False)
+        self._set_inputs_enabled(False)
+        self.cancel_btn.setText("Cancel")
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(True)
+        self.status_label.setText("Hashing pieces...")
+
+        params = {
+            "source_path": src,
+            "output_path": out,
+            "piece_length": int(self.piece_size_combo.currentData() or 0),
+            "trackers": torrent_creator.parse_tracker_tiers(self.trackers_edit.toPlainText()),
+            "web_seeds": torrent_creator.parse_web_seeds(self.webseeds_edit.toPlainText()),
+            "comment": self.comment_edit.text().strip(),
+            "private": self.private_cb.isChecked(),
+        }
+        self._worker = _TorrentCreateWorker(params, parent=self)
+        self._worker.progress.connect(self._on_progress)
+        self._worker.finished_ok.connect(self._on_finished_ok)
+        self._worker.failed.connect(self._on_failed)
+        self._worker.cancelled.connect(self._on_cancelled)
+        self._worker.start()
+
+    def _on_progress(self, done: int, total: int):
+        if total > 0:
+            pct = int(min(100, round(done * 100 / total)))
+            self.progress_bar.setValue(pct)
+            self.status_label.setText(f"Hashing pieces: {done} / {total} ({pct}%)")
+
+    def _on_finished_ok(self, res: dict):
+        self._last_result = res
+        self._set_inputs_enabled(True)
+        self.cancel_btn.setText("Close")
+        self.progress_bar.setValue(100)
+        self.copy_magnet_btn.setVisible(True)
+        self.open_folder_btn.setVisible(True)
+
+        info_hash = res.get("info_hash", "")
+        piece_count = res.get("piece_count", 0)
+        out_path = res.get("output_path", "")
+        self.status_label.setText(
+            f"Created {os.path.basename(out_path)} ({piece_count} pieces) | Info Hash: {info_hash}"
+        )
+
+        if self.start_seeding_cb.isChecked():
+            save_dir = res.get("save_dir", "")
+            if out_path and save_dir:
+                self.main_window.add_created_torrent_for_seeding(out_path, save_dir)
+
+    def _on_failed(self, err_msg: str):
+        self._set_inputs_enabled(True)
+        self.cancel_btn.setText("Close")
+        self.progress_bar.setVisible(False)
+        self.status_label.setText(f"Error: {err_msg}")
+        QMessageBox.warning(self, "Could Not Create .torrent", err_msg)
+
+    def _on_cancelled(self):
+        self._set_inputs_enabled(True)
+        self.cancel_btn.setText("Close")
+        self.progress_bar.setVisible(False)
+        self.status_label.setText("Torrent creation cancelled.")
+
+    def _copy_magnet_link(self):
+        if not self._last_result:
+            return
+        uri = self._last_result.get("magnet_uri", "")
+        if uri and QApplication.clipboard() is not None:
+            QApplication.clipboard().setText(uri)
+            self.status_label.setText("Magnet link copied to clipboard.")
+
+    def _open_output_folder(self):
+        if not self._last_result:
+            return
+        out_path = self._last_result.get("output_path", "")
+        folder = os.path.dirname(out_path) if out_path else ""
+        if folder and os.path.isdir(folder):
+            if sys.platform == "win32":
+                try:
+                    os.startfile(folder)
+                except Exception:
+                    pass
+            else:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+
+    def _on_cancel_clicked(self):
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.request_cancel()
+            self.status_label.setText("Cancelling...")
+            return
+        self.reject()
+
+    def closeEvent(self, event):
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.request_cancel()
+            self._worker.wait(1500)
+        super().closeEvent(event)
 
 
 class AppearanceSetupDialog(ThemedModalDialog):
@@ -4370,6 +4842,11 @@ class MainWindow(QMainWindow):
         open_torrent_action.setShortcut(QKeySequence("Ctrl+O"))
         open_torrent_action.triggered.connect(self.open_torrent_file_dialog)
         file_menu.addAction(open_torrent_action)
+
+        create_torrent_action = QAction("&Create .torrent...", self)
+        create_torrent_action.setShortcut(QKeySequence("Ctrl+Shift+N"))
+        create_torrent_action.triggered.connect(lambda: self.open_create_torrent_dialog())
+        file_menu.addAction(create_torrent_action)
 
         import_action = QAction("&Import Links from File...", self)
         import_action.triggered.connect(self.import_links_from_file)
@@ -7608,10 +8085,23 @@ class MainWindow(QMainWindow):
             self._ipc_server = None
 
     def _handle_ipc_sources(self, raw_sources):
-        sources = [s for s in (raw_sources or []) if s and s != "__ACTIVATE__"]
+        create_targets = []
+        sources = []
+        for s in (raw_sources or []):
+            if not s or s == "__ACTIVATE__":
+                continue
+            if isinstance(s, str) and s.startswith(CREATE_TORRENT_IPC_PREFIX):
+                target = s[len(CREATE_TORRENT_IPC_PREFIX):].strip()
+                if target:
+                    create_targets.append(target)
+            else:
+                sources.append(s)
         self._restore_and_activate_window()
         if sources:
             self.ingest_sources(sources, from_external=True)
+        if create_targets:
+            target_path = create_targets[0]
+            QTimer.singleShot(60, lambda p=target_path: self.open_create_torrent_dialog(source_path=p))
 
     def _restore_and_activate_window(self):
         if self._tray_icon is not None and self._tray_icon.isVisible():
@@ -7707,6 +8197,28 @@ class MainWindow(QMainWindow):
         )
         if paths:
             self.ingest_sources(paths, from_external=True)
+
+    def open_create_torrent_dialog(self, source_path: str = ""):
+        dlg = CreateTorrentDialog(self, source_path=source_path, parent=self)
+        try:
+            dlg.exec()
+        finally:
+            dispose_dialog(dlg)
+
+    def add_created_torrent_for_seeding(self, torrent_path: str, save_dir: str) -> bool:
+        if not torrent_path or not os.path.isfile(torrent_path):
+            return False
+        if not self._ensure_bittorrent_ready_for_ingest():
+            return False
+        display_name = parse_torrent_display_name(torrent_path)
+        task = DownloadTask(torrent_path, save_dir, folder_name=display_name)
+        task.pause_flag = False
+        task.cancel_flag = False
+        task.status = "Pending"
+        self.add_task_to_ui(task)
+        save_history(self.tasks)
+        self.process_queue()
+        return True
 
     def _ensure_bittorrent_ready_for_ingest(self) -> bool:
         if is_libtorrent_installed():
@@ -9863,6 +10375,7 @@ if __name__ == "__main__":
 
     # Single-instance guard: prevent two copies from corrupting shared state
     _background_launch = "--background" in sys.argv
+    _cli_create_torrent = _extract_cli_create_torrent_path(sys.argv[1:])
     _cli_sources = _extract_cli_sources(sys.argv[1:])
     # Lives next to the settings/history files it protects, so it is per-user
     # (a shared /tmp would let one user's instance block another's).
@@ -9876,7 +10389,10 @@ if __name__ == "__main__":
     if not _lock.tryLock(0):
         if _lock.error() == QLockFile.LockError.LockFailedError:
             # Forward magnet/.torrent CLI arguments (or window activation) to the running instance.
-            if send_ipc_sources(_cli_sources or ["__ACTIVATE__"]):
+            _ipc_payload = list(_cli_sources)
+            if _cli_create_torrent:
+                _ipc_payload.append(f"{CREATE_TORRENT_IPC_PREFIX}{_cli_create_torrent}")
+            if send_ipc_sources(_ipc_payload or ["__ACTIVATE__"]):
                 sys.exit(0)
             if not _background_launch:
                 from PyQt6.QtWidgets import QMessageBox
@@ -9921,5 +10437,7 @@ if __name__ == "__main__":
         app.processEvents()
     if _cli_sources:
         QTimer.singleShot(80, lambda: window.ingest_sources(_cli_sources, from_external=True))
+    if _cli_create_torrent:
+        QTimer.singleShot(140, lambda: window.open_create_torrent_dialog(source_path=_cli_create_torrent))
     
     sys.exit(app.exec())

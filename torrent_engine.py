@@ -2322,6 +2322,126 @@ def register_windows_torrent_associations(
         return False, f"Failed to register Windows associations: {exc}"
 
 
+def _default_windows_create_torrent_command() -> Tuple[str, str]:
+    """Return (create_command, icon_path) for the Windows Explorer context menu."""
+    if getattr(sys, "frozen", False):
+        exe = os.path.abspath(sys.executable)
+        return f'"{exe}" --create-torrent "%1"', f'"{exe}",0'
+    py_exe = os.path.abspath(sys.executable)
+    script = os.path.abspath(os.path.join(os.path.dirname(__file__), "pyqt_downloader.py"))
+    ico_file = os.path.abspath(os.path.join(os.path.dirname(__file__), "BrassFork.ico"))
+    icon = f'"{ico_file}",0' if os.path.isfile(ico_file) else f'"{py_exe}",0'
+    return f'"{py_exe}" "{script}" --create-torrent "%1"', icon
+
+
+_EXPLORER_CTX_KEYS: Tuple[str, str] = (
+    r"Software\Classes\*\shell\BrassForkCreateTorrent",
+    r"Software\Classes\Directory\shell\BrassForkCreateTorrent",
+)
+
+
+def register_windows_explorer_context_menu(
+    create_command: Optional[str] = None,
+    icon_path: Optional[str] = None,
+    winreg_module: Optional[Any] = None,
+) -> Tuple[bool, str]:
+    """Add 'Create .torrent with BrassFork' to Windows Explorer file and folder menus (HKCU)."""
+    if winreg_module is None and sys.platform != "win32":
+        return False, "Explorer context menu registration is only supported on Windows."
+
+    try:
+        wr = winreg_module
+        if wr is None:
+            import winreg as wr
+        default_cmd, default_icon = _default_windows_create_torrent_command()
+        cmd = create_command or default_cmd
+        icon = icon_path or default_icon
+        root = wr.HKEY_CURRENT_USER
+
+        def _set_val(subkey: str, name: str, value: str) -> None:
+            with wr.CreateKey(root, subkey) as k:
+                wr.SetValueEx(k, name, 0, wr.REG_SZ, value)
+
+        for base_key in _EXPLORER_CTX_KEYS:
+            _set_val(base_key, "", "Create .torrent with BrassFork")
+            _set_val(base_key, "Icon", icon)
+            _set_val(base_key + r"\command", "", cmd)
+
+        if winreg_module is None and sys.platform == "win32":
+            try:
+                import ctypes
+                ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+            except Exception:
+                pass
+
+        return True, "Added 'Create .torrent with BrassFork' to the Windows Explorer right-click menu."
+    except Exception as exc:
+        return False, f"Failed to register Explorer context menu: {exc}"
+
+
+def unregister_windows_explorer_context_menu(
+    winreg_module: Optional[Any] = None,
+) -> Tuple[bool, str]:
+    """Remove 'Create .torrent with BrassFork' from Windows Explorer file and folder menus."""
+    if winreg_module is None and sys.platform != "win32":
+        return False, "Explorer context menu registration is only supported on Windows."
+
+    try:
+        wr = winreg_module
+        if wr is None:
+            import winreg as wr
+        root = wr.HKEY_CURRENT_USER
+
+        for base_key in _EXPLORER_CTX_KEYS:
+            for subkey in (base_key + r"\command", base_key):
+                try:
+                    wr.DeleteKey(root, subkey)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
+
+        if winreg_module is None and sys.platform == "win32":
+            try:
+                import ctypes
+                ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+            except Exception:
+                pass
+
+        return True, "Removed 'Create .torrent with BrassFork' from the Windows Explorer right-click menu."
+    except Exception as exc:
+        return False, f"Failed to remove Explorer context menu: {exc}"
+
+
+def get_windows_explorer_context_menu_status(
+    winreg_module: Optional[Any] = None,
+) -> Dict[str, bool]:
+    """Return {'registered': bool, 'files': bool, 'folders': bool} for the Explorer menu."""
+    status = {"registered": False, "files": False, "folders": False}
+    if winreg_module is None and sys.platform != "win32":
+        return status
+    try:
+        wr = winreg_module
+        if wr is None:
+            import winreg as wr
+        root = wr.HKEY_CURRENT_USER
+
+        def _has_cmd(subkey: str) -> bool:
+            try:
+                with wr.OpenKey(root, subkey + r"\command") as k:
+                    val, _ = wr.QueryValueEx(k, "")
+                    return bool(val)
+            except OSError:
+                return False
+
+        status["files"] = _has_cmd(_EXPLORER_CTX_KEYS[0])
+        status["folders"] = _has_cmd(_EXPLORER_CTX_KEYS[1])
+        status["registered"] = bool(status["files"] and status["folders"])
+    except Exception:
+        pass
+    return status
+
+
 def get_windows_association_status(winreg_module: Optional[Any] = None) -> Dict[str, bool]:
     """Return {'registered': bool, 'torrent': bool, 'magnet': bool} for HKCU registrations."""
     status = {"registered": False, "torrent": False, "magnet": False}
