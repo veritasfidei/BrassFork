@@ -879,6 +879,39 @@ class TorrentEngine:
     def _resume_file_path(self, uid: str) -> str:
         return os.path.join(self.state_dir, f"{_safe_uid_filename(uid)}.fastresume")
 
+    def _cached_torrent_path(self, uid: str) -> str:
+        return os.path.join(self.state_dir, f"{_safe_uid_filename(uid)}.torrent")
+
+    def _save_metadata_cache(self, uid: str, handle: Any) -> None:
+        """Persist a torrent's info metadata as a local .torrent file so it can re-seed offline."""
+        if not uid or handle is None or self._lt is None:
+            return
+        try:
+            if not handle.is_valid():
+                return
+            ti = handle.torrent_file() if hasattr(handle, "torrent_file") else None
+            if ti is None:
+                return
+            if hasattr(self._lt, "create_torrent") and hasattr(self._lt, "bencode"):
+                raw = self._lt.bencode(self._lt.create_torrent(ti).generate())
+                if raw:
+                    os.makedirs(self.state_dir, exist_ok=True)
+                    _atomic_write_bytes(self._cached_torrent_path(uid), raw)
+        except Exception:
+            pass
+
+    def has_local_metadata(self, task: Any) -> bool:
+        """Return True if a .torrent file or cached metadata exists locally for task."""
+        link = (getattr(task, "link", "") or "").strip()
+        if link and not link.lower().startswith("magnet:?") and os.path.isfile(link):
+            return True
+        uid = getattr(task, "uid", "")
+        if uid and os.path.isfile(self._cached_torrent_path(uid)):
+            return True
+        if uid and os.path.isfile(self._resume_file_path(uid)):
+            return True
+        return False
+
     def _handle_key(self, handle: Any) -> str:
         ih = _format_info_hash(handle)
         return ih if ih else str(id(handle))
@@ -972,15 +1005,37 @@ class TorrentEngine:
 
         if atp is None:
             link = (getattr(task, "link", "") or "").strip()
-            if link.lower().startswith("magnet:?"):
+            cached_tf = self._cached_torrent_path(task.uid)
+            if link and not link.lower().startswith("magnet:?") and os.path.isfile(link):
+                ti = lt.torrent_info(link)
+                validate_torrent_info_paths(ti, save_dir)
+                atp = lt.add_torrent_params()
+                atp.ti = ti
+            elif os.path.isfile(cached_tf):
+                ti = lt.torrent_info(cached_tf)
+                validate_torrent_info_paths(ti, save_dir)
+                atp = lt.add_torrent_params()
+                atp.ti = ti
+            elif link.lower().startswith("magnet:?"):
                 atp = lt.parse_magnet_uri(link)
             else:
                 ti = lt.torrent_info(link)
                 validate_torrent_info_paths(ti, save_dir)
                 atp = lt.add_torrent_params()
                 atp.ti = ti
-        elif getattr(atp, "ti", None) is not None:
-            validate_torrent_info_paths(atp.ti, save_dir)
+        else:
+            if getattr(atp, "ti", None) is None:
+                link = (getattr(task, "link", "") or "").strip()
+                cached_tf = self._cached_torrent_path(task.uid)
+                for cand in (link if (link and not link.lower().startswith("magnet:?")) else "", cached_tf):
+                    if cand and os.path.isfile(cand):
+                        try:
+                            atp.ti = lt.torrent_info(cand)
+                            break
+                        except Exception:
+                            pass
+            if getattr(atp, "ti", None) is not None:
+                validate_torrent_info_paths(atp.ti, save_dir)
 
         os.makedirs(save_dir, exist_ok=True)
         atp.save_path = save_dir
@@ -1193,6 +1248,7 @@ class TorrentEngine:
             if handle is not None:
                 self._uid_by_handle_key.pop(self._handle_key(handle), None)
                 if self._session is not None and handle.is_valid():
+                    self._save_metadata_cache(uid, handle)
                     try:
                         self._session.remove_torrent(handle)
                         removed_live = True

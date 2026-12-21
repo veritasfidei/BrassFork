@@ -871,7 +871,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.4"
-INTERNAL_BUILD_NUMBER = 75
+INTERNAL_BUILD_NUMBER = 76
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -9179,6 +9179,23 @@ class MainWindow(QMainWindow):
                 "Completed", "Completed ✓", "Extracted", "Extract Cancelled", "Verified"
             ):
                 continue
+            # If the task is a magnet link with no cached local metadata, let the user attach its
+            # .torrent file so libtorrent can seed immediately instead of hanging on Fetching Metadata.
+            has_local = (
+                eng.has_local_metadata(task)
+                if (eng is not None and hasattr(eng, "has_local_metadata"))
+                else (not (task.link or "").strip().lower().startswith("magnet:?") and os.path.isfile(task.link or ""))
+            )
+            if not has_local:
+                picked, _ = QFileDialog.getOpenFileName(
+                    self,
+                    f"Select .torrent File to Seed {task.filename}",
+                    getattr(task, "save_dir", "") or self.settings.get("default_save_dir", os.path.expanduser("~")),
+                    "BitTorrent Files (*.torrent);;All Files (*)",
+                )
+                if not picked or not os.path.isfile(picked):
+                    continue
+                task.link = os.path.normpath(picked)
             # If the torrent already reached its ratio limit, switch it to Unlimited so it
             # doesn't stop right back out on the very next poll tick.
             eff = (
