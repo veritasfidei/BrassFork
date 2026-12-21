@@ -849,7 +849,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.3"
-INTERNAL_BUILD_NUMBER = 65
+INTERNAL_BUILD_NUMBER = 66
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -978,6 +978,7 @@ def load_settings():
         "auto_start_on_boot": False,
         "auto_verify_archives": False,
         "auto_check_updates": True,
+        "start_folders_collapsed": True,
         "hide_bittorrent_prompt": False,
         "include_torrent_details_in_layouts": False,
         "show_bt_columns_by_default": False,
@@ -1056,6 +1057,7 @@ _LAST_APPLIED_BASE_TONE = None
 _LAST_APPLIED_QSS = None
 _APP_BASE_FONT_SET = False
 _FAST_QSS_CACHE = {}
+_FAST_QSS_CACHE_LOCK = threading.Lock()
 def _trim_process_memory(clear_pixmap_cache: bool = False):
     """Release unused Python/Qt objects and trim idle Windows working set pages safely."""
     try:
@@ -1200,7 +1202,8 @@ def _optimize_qss_for_runtime(raw_qss: str, cache_result: bool = True, spec: dic
     performs ONE CSS parse + repolish pass instead of two on every theme switch."""
     menu_qss = build_titlebar_menubar_qss(spec) if spec else ""
     cache_key = (raw_qss, menu_qss)
-    cached = _FAST_QSS_CACHE.get(cache_key)
+    with _FAST_QSS_CACHE_LOCK:
+        cached = _FAST_QSS_CACHE.get(cache_key)
     if cached is not None:
         return cached
     # Remove CSS comments
@@ -1217,9 +1220,10 @@ def _optimize_qss_for_runtime(raw_qss: str, cache_result: bool = True, spec: dic
     if menu_qss:
         s = f"{s}\n{menu_qss}" if s else menu_qss
     if cache_result:
-        if len(_FAST_QSS_CACHE) >= 32:
-            _FAST_QSS_CACHE.clear()
-        _FAST_QSS_CACHE[cache_key] = s
+        with _FAST_QSS_CACHE_LOCK:
+            if len(_FAST_QSS_CACHE) >= 32:
+                _FAST_QSS_CACHE.clear()
+            _FAST_QSS_CACHE[cache_key] = s
     return s
 
 
@@ -1794,7 +1798,7 @@ class WarningDialog(ThemedModalDialog):
         layout.addWidget(shortcuts_display)
         
         # Tips Section
-        tips_label = QLabel("<b>Tips & Troubleshooting:</b>")
+        tips_label = QLabel("<b>Tips &amp; Troubleshooting:</b>")
         layout.addWidget(tips_label)
         
         tips_box = QLabel(
@@ -1981,7 +1985,7 @@ class DeveloperOptionsDialog(ThemedModalDialog):
             ("BitTorrent Setup Wizard", self._open_bittorrent_setup),
             ("Torrent File Picker (Preview)", self._open_torrent_picker_preview),
             ("First-Boot Welcome Dialog", self._open_welcome_dialog),
-            ("Appearance & Layout Setup", self._open_appearance_setup),
+            ("Appearance && Layout Setup", self._open_appearance_setup),
             ("Full First-Boot Sequence", self._open_full_first_boot),
             ("Theme Studio Intro Dialog", self._open_theme_studio_intro),
             ("Theme Studio", self._open_theme_studio),
@@ -2320,7 +2324,9 @@ class SettingsDialog(ThemedModalDialog):
         dir_layout = QHBoxLayout()
         default_dir = self.current_settings.get("default_save_dir", os.path.join(os.path.expanduser("~"), "Downloads"))
         self.dir_input = QLineEdit(default_dir)
+        self.dir_input.setToolTip("Default folder where newly added downloads are saved.")
         browse_btn = QPushButton("Browse...")
+        browse_btn.setToolTip("Choose a default folder for downloaded files.")
         browse_btn.clicked.connect(self.browse_dir)
         dir_layout.addWidget(self.dir_input)
         dir_layout.addWidget(browse_btn)
@@ -2329,6 +2335,7 @@ class SettingsDialog(ThemedModalDialog):
         # Max Workers
         self.workers_spinbox = QSpinBox()
         self.workers_spinbox.setRange(1, 10)
+        self.workers_spinbox.setToolTip("Maximum number of files downloaded at the same time (1–10).")
         self.workers_spinbox.setValue(self.current_settings.get("max_workers", 3))
         layout.addRow("Max Concurrent Downloads:", self.workers_spinbox)
 
@@ -2343,7 +2350,8 @@ class SettingsDialog(ThemedModalDialog):
         
         # Bandwidth Limit
         self.bandwidth_spinbox = QSpinBox()
-        self.bandwidth_spinbox.setRange(0, 1000) # 0 means unlimited
+        self.bandwidth_spinbox.setRange(0, 1000)
+        self.bandwidth_spinbox.setToolTip("Limit total download speed across active downloads in MB/s. Set to 0 for unlimited.") # 0 means unlimited
         self.bandwidth_spinbox.setSuffix(" MB/s")
         self.bandwidth_spinbox.setSpecialValueText("Unlimited")
         self.bandwidth_spinbox.setValue(self.current_settings.get("bandwidth_limit", 0))
@@ -2352,6 +2360,7 @@ class SettingsDialog(ThemedModalDialog):
         # CAPTCHA Timeout
         self.captcha_spinbox = QSpinBox()
         self.captcha_spinbox.setRange(5, 120)
+        self.captcha_spinbox.setToolTip("How many seconds to wait for automatic Cloudflare/CAPTCHA checks before timing out.")
         self.captcha_spinbox.setSuffix(" seconds")
         self.captcha_spinbox.setValue(self.current_settings.get("captcha_timeout", 10))
         layout.addRow("CAPTCHA Solve Timeout:", self.captcha_spinbox)
@@ -2367,16 +2376,19 @@ class SettingsDialog(ThemedModalDialog):
         # Extract Option
         self.extract_checkbox = QCheckBox()
         self.extract_checkbox.setChecked(self.current_settings.get("extract_after_download", False))
+        self.extract_checkbox.setToolTip("Pre-check Auto-Extract so finished archives (.zip, .rar, .7z) unpack automatically.")
         layout.addRow("Extract after download by default:", self.extract_checkbox)
         
         # Auto-retry Errors Option
         self.auto_retry_checkbox = QCheckBox()
         self.auto_retry_checkbox.setChecked(self.current_settings.get("auto_retry_errors", False))
+        self.auto_retry_checkbox.setToolTip("Automatically retry failed downloads up to 3 times before marking them as failed.")
         layout.addRow("Automatically retry failed downloads (up to 3 times):", self.auto_retry_checkbox)
         
         # Skip Delete Confirmation Option
         self.skip_delete_checkbox = QCheckBox()
         self.skip_delete_checkbox.setChecked(self.current_settings.get("skip_delete_confirmation", False))
+        self.skip_delete_checkbox.setToolTip("Remove items from the download queue immediately without asking for confirmation.")
         layout.addRow("Skip delete confirmation:", self.skip_delete_checkbox)
 
         # Close to System Tray Option
@@ -2421,6 +2433,14 @@ class SettingsDialog(ThemedModalDialog):
             "Automatically verify archive integrity (size, RAR/ZIP/7z headers, and CRC) once a folder "
             "finishes downloading, without extracting. Corrupt files are flagged so you can re-download only those parts.")
         layout.addRow("Auto-verify archive integrity after download:", self.auto_verify_checkbox)
+
+        # Start Download Folders Collapsed on Startup (ON by default)
+        self.start_folders_collapsed_checkbox = QCheckBox()
+        self.start_folders_collapsed_checkbox.setChecked(self.current_settings.get("start_folders_collapsed", True))
+        self.start_folders_collapsed_checkbox.setToolTip(
+            "Keep download folders collapsed in the Download Queue when BrassFork starts up."
+        )
+        layout.addRow("Start download folders collapsed by default:", self.start_folders_collapsed_checkbox)
 
         # Auto-Check for Updates on Launch (ON by default)
         self.auto_check_updates_checkbox = QCheckBox()
@@ -2469,6 +2489,7 @@ class SettingsDialog(ThemedModalDialog):
 
         bt_btn_row = QHBoxLayout()
         self.bt_install_btn = QPushButton("Download && Install")
+        self.bt_install_btn.setToolTip("Download and install optional BitTorrent support (~5 MB) into your user folder.")
         self.bt_install_btn.setProperty("accent", True)
         self.bt_install_btn.clicked.connect(self._start_bt_install)
         bt_btn_row.addWidget(self.bt_install_btn)
@@ -2479,6 +2500,7 @@ class SettingsDialog(ThemedModalDialog):
         bt_btn_row.addWidget(self.bt_cancel_btn)
 
         self.bt_uninstall_btn = QPushButton("Uninstall")
+        self.bt_uninstall_btn.setToolTip("Remove the optional BitTorrent add-on from BrassFork.")
         self.bt_uninstall_btn.clicked.connect(self._uninstall_bt)
         bt_btn_row.addWidget(self.bt_uninstall_btn)
         bt_btn_row.addStretch()
@@ -2605,6 +2627,7 @@ class SettingsDialog(ThemedModalDialog):
         proxy_form.setSpacing(6)
 
         self.bt_proxy_type_combo = QComboBox()
+        self.bt_proxy_type_combo.setToolTip("Choose a proxy protocol for BitTorrent traffic, or None to connect directly.")
         self.bt_proxy_type_combo.addItem("None (Direct)", "none")
         self.bt_proxy_type_combo.addItem("SOCKS5", "socks5")
         self.bt_proxy_type_combo.addItem("SOCKS5 (with login)", "socks5_pw")
@@ -2615,8 +2638,10 @@ class SettingsDialog(ThemedModalDialog):
 
         proxy_addr_row = QHBoxLayout()
         self.bt_proxy_host_input = QLineEdit()
+        self.bt_proxy_host_input.setToolTip("Hostname or IP address of your SOCKS5 or HTTP proxy server.")
         self.bt_proxy_host_input.setPlaceholderText("e.g. 127.0.0.1 or proxy.example.com")
         self.bt_proxy_port_spin = QSpinBox()
+        self.bt_proxy_port_spin.setToolTip("Port number used by your proxy server (1–65535).")
         self.bt_proxy_port_spin.setRange(1, 65535)
         self.bt_proxy_port_spin.setPrefix("Port: ")
         proxy_addr_row.addWidget(self.bt_proxy_host_input, 1)
@@ -2625,8 +2650,10 @@ class SettingsDialog(ThemedModalDialog):
 
         proxy_auth_row = QHBoxLayout()
         self.bt_proxy_user_input = QLineEdit()
+        self.bt_proxy_user_input.setToolTip("Proxy login username (only used for proxy types with authentication).")
         self.bt_proxy_user_input.setPlaceholderText("Username")
         self.bt_proxy_pass_input = QLineEdit()
+        self.bt_proxy_pass_input.setToolTip("Proxy login password (only used for proxy types with authentication).")
         self.bt_proxy_pass_input.setPlaceholderText("Password")
         self.bt_proxy_pass_input.setEchoMode(QLineEdit.EchoMode.Password)
         proxy_auth_row.addWidget(self.bt_proxy_user_input, 1)
@@ -2712,6 +2739,7 @@ class SettingsDialog(ThemedModalDialog):
         # Buttons (shared below tabs)
         button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         self.reset_btn = button_box.addButton("Reset Defaults", QDialogButtonBox.ButtonRole.ResetRole)
+        self.reset_btn.setToolTip("Restore all settings, column layouts, and dismissed prompts to their defaults.")
         self.reset_btn.clicked.connect(self.reset_to_defaults)
         button_box.accepted.connect(self.accept)
         button_box.rejected.connect(self.reject)
@@ -2749,6 +2777,7 @@ class SettingsDialog(ThemedModalDialog):
             self.auto_start_add_checkbox.setChecked(True)
             self.auto_start_boot_checkbox.setChecked(False)
             self.auto_verify_checkbox.setChecked(False)
+            self.start_folders_collapsed_checkbox.setChecked(True)
             self.auto_check_updates_checkbox.setChecked(True)
             self.show_bt_prompt_checkbox.setChecked(True)
             self.include_td_in_layouts_checkbox.setChecked(False)
@@ -2788,6 +2817,7 @@ class SettingsDialog(ThemedModalDialog):
             "auto_start_on_add": self.auto_start_add_checkbox.isChecked(),
             "auto_start_on_boot": self.auto_start_boot_checkbox.isChecked(),
             "auto_verify_archives": self.auto_verify_checkbox.isChecked(),
+            "start_folders_collapsed": self.start_folders_collapsed_checkbox.isChecked(),
             "auto_check_updates": self.auto_check_updates_checkbox.isChecked(),
             "hide_bittorrent_prompt": not self.show_bt_prompt_checkbox.isChecked(),
             "include_torrent_details_in_layouts": self.include_td_in_layouts_checkbox.isChecked(),
@@ -4259,7 +4289,7 @@ class MainWindow(QMainWindow):
 
         t_fin = threading.Thread(target=_bg_finalize, name="BrassFork-Shutdown", daemon=True)
         t_fin.start()
-        t_fin.join(timeout=1.6)
+        t_fin.join(timeout=2.0)
         try:
             logging.shutdown()
         except Exception:
@@ -4490,6 +4520,7 @@ class MainWindow(QMainWindow):
         banner_lbl.setWordWrap(True)
         banner_layout.addWidget(banner_lbl, stretch=1)
         done_custom_btn = QPushButton("Done Customizing")
+        done_custom_btn.setToolTip("Exit layout customize mode and lock panel positions.")
         done_custom_btn.setObjectName("primaryBtn")
         done_custom_btn.clicked.connect(lambda: self.set_customize_mode(False))
         banner_layout.addWidget(done_custom_btn)
@@ -4508,6 +4539,7 @@ class MainWindow(QMainWindow):
         qt_layout.addWidget(queue_title)
 
         self.queue_search_input = QLineEdit()
+        self.queue_search_input.setToolTip("Filter the download queue by filename, folder name, or status.")
         self.queue_search_input.setPlaceholderText("Filter queue by filename or status...")
         self.queue_search_input.setClearButtonEnabled(True)
         self.queue_search_input.textChanged.connect(self._apply_queue_filter)
@@ -4596,6 +4628,7 @@ class MainWindow(QMainWindow):
         left_header.addWidget(open_tor_btn)
 
         paste_btn = QPushButton("Paste Clipboard")
+        paste_btn.setToolTip("Paste download URLs or magnet links from your clipboard into the box below.")
         paste_btn.clicked.connect(self.paste_from_clipboard)
         left_header.addWidget(paste_btn)
         left_layout.addLayout(left_header)
@@ -4624,6 +4657,7 @@ class MainWindow(QMainWindow):
         left_layout.addLayout(dir_row)
 
         add_btn = QPushButton("Add to Queue")
+        add_btn.setToolTip("Add the links or magnet URLs above to the download queue.")
         add_btn.setObjectName("primaryBtn")
         add_btn.clicked.connect(self.add_links)
         left_layout.addWidget(add_btn)
@@ -4712,39 +4746,57 @@ class MainWindow(QMainWindow):
         self.controls_box_layout.setSpacing(7)
 
         self.select_all_btn = QPushButton("Select All")
+        self.select_all_btn.setToolTip("Select or deselect all visible items in the download queue.")
         self.select_all_btn.clicked.connect(self.toggle_select_all)
         self.controls_box_layout.addWidget(self.select_all_btn)
 
+        self.collapse_btn = QPushButton("Collapse")
+        self.collapse_btn.setToolTip("Collapse the selected download folder(s). Use with Select All to collapse everything.")
+        self.collapse_btn.clicked.connect(self.collapse_selected)
+        self.controls_box_layout.addWidget(self.collapse_btn)
+
+        self.expand_btn = QPushButton("Expand")
+        self.expand_btn.setToolTip("Expand the selected download folder(s). Use with Select All to expand everything.")
+        self.expand_btn.clicked.connect(self.expand_selected)
+        self.controls_box_layout.addWidget(self.expand_btn)
+
         self.start_btn = QPushButton("Start / Resume")
         self.start_btn.setObjectName("successBtn")
+        self.start_btn.setToolTip("Start queued downloads or resume paused ones.")
         self.start_btn.clicked.connect(self.start_downloads)
         self.controls_box_layout.addWidget(self.start_btn)
 
         self.pause_btn = QPushButton("Pause")
         self.pause_btn.setObjectName("warningBtn")
+        self.pause_btn.setToolTip("Pause the selected active download(s).")
         self.pause_btn.clicked.connect(self.pause_selected)
         self.controls_box_layout.addWidget(self.pause_btn)
 
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setObjectName("dangerBtn")
+        self.cancel_btn.setToolTip("Cancel the selected active download(s) and stop their transfers.")
         self.cancel_btn.clicked.connect(self.cancel_selected)
         self.controls_box_layout.addWidget(self.cancel_btn)
 
         self.retry_btn = QPushButton("Retry")
         self.retry_btn.setObjectName("purpleBtn")
+        self.retry_btn.setToolTip("Retry the selected failed or canceled download(s).")
         self.retry_btn.clicked.connect(self.retry_selected)
         self.controls_box_layout.addWidget(self.retry_btn)
 
         self.force_redownload_btn = QPushButton("Force Redownload")
         self.force_redownload_btn.setObjectName("darkRedBtn")
+        self.force_redownload_btn.setToolTip("Re-download the selected item(s) from scratch, overwriting existing files.")
         self.force_redownload_btn.clicked.connect(self.force_redownload_selected)
         self.controls_box_layout.addWidget(self.force_redownload_btn)
 
         self.copy_log_btn = QPushButton("Copy Error Details")
+        self.copy_log_btn.setToolTip("Copy the error message and details for the selected item(s) to the clipboard.")
         self.copy_log_btn.clicked.connect(self.copy_selected_error_log)
         self.controls_box_layout.addWidget(self.copy_log_btn)
 
         self.delete_btn = QPushButton("Delete")
+        self.delete_btn.setToolTip("Remove the selected item(s) from the download queue.")
         self.delete_btn.clicked.connect(self.delete_selected)
         self.controls_box_layout.addWidget(self.delete_btn)
 
@@ -4752,9 +4804,11 @@ class MainWindow(QMainWindow):
 
         self.extract_checkbox = QCheckBox("Auto-Extract")
         self.extract_checkbox.setChecked(self.settings.get("extract_after_download", False))
+        self.extract_checkbox.setToolTip("Automatically extract supported archives (.zip, .rar, .7z) once finished.")
         self.controls_box_layout.addWidget(self.extract_checkbox)
 
         clear_btn = QPushButton("Clear Done")
+        clear_btn.setToolTip("Remove all completed items from the queue list (keeps downloaded files on disk).")
         clear_btn.clicked.connect(self.clear_finished)
         self.controls_box_layout.addWidget(clear_btn)
 
@@ -5026,9 +5080,6 @@ class MainWindow(QMainWindow):
             _LIVE_DRAG_ACTIVE = False
             dispose_dialog(dlg)
             self._bg_live_scratch = None
-            dlg.hide()
-            dlg.setParent(None)
-            dlg.deleteLater()
             # Only perform the heavy double-QSS reset after intense live-drag sessions
             purge_qt_style_caches(QApplication.instance(), reset_stylesheet=(_LIVE_QSS_APPLY_COUNT >= 12))
 
@@ -5135,10 +5186,13 @@ class MainWindow(QMainWindow):
                         self._bg_pixmap = None
                         self._bg_decode_pending_path = bg_path
                         def _decode_worker():
+                            img = QImage()
                             try:
                                 img = _decode_wallpaper_to_target(bg_path, phys_w, phys_h, fit)
-                                if not img.isNull():
-                                    self._bg_ready.emit(bg_path, img, (phys_w, phys_h, fit))
+                            except Exception:
+                                img = QImage()
+                            try:
+                                self._bg_ready.emit(bg_path, img, (phys_w, phys_h, fit))
                             except Exception:
                                 pass
                         threading.Thread(target=_decode_worker, name="BrassFork-BgDecode", daemon=True).start()
@@ -6195,8 +6249,84 @@ class MainWindow(QMainWindow):
         self._apply_queue_column_visibility()
         save_settings(self.settings)
 
+    def _get_all_batch_items(self):
+        batches = []
+        for i in range(self.tree.topLevelItemCount()):
+            it = self.tree.topLevelItem(i)
+            if it is not None and not self._is_separator_item(it):
+                batches.append(it)
+        return batches
+
+    def _get_selected_batch_items(self, fallback_item=None):
+        """Resolve all unique top-level folder/batch items targeted by checkboxes (Select All)
+        or row selection (mapping selected child files up to their parent folder)."""
+        seen = set()
+        batches = []
+
+        def _add_batch(node):
+            if node is None or self._is_separator_item(node):
+                return
+            parent = node.parent()
+            batch = parent if parent is not None else node
+            if batch is not None and not self._is_separator_item(batch):
+                bid = id(batch)
+                if bid not in seen:
+                    seen.add(bid)
+                    batches.append(batch)
+
+        for batch in self._get_all_batch_items():
+            if batch.checkState(1) == Qt.CheckState.Checked:
+                _add_batch(batch)
+                continue
+            for j in range(batch.childCount()):
+                ch = batch.child(j)
+                if ch is not None and ch.checkState(1) == Qt.CheckState.Checked:
+                    _add_batch(batch)
+                    break
+
+        for sel_it in self.tree.selectedItems():
+            _add_batch(sel_it)
+
+        if not batches and fallback_item is not None:
+            _add_batch(fallback_item)
+        return batches
+
+    def collapse_selected(self, checked=False, fallback_item=None):
+        for batch in self._get_selected_batch_items(fallback_item=fallback_item):
+            if batch.childCount() > 0:
+                batch.setExpanded(False)
+
+    def expand_selected(self, checked=False, fallback_item=None):
+        for batch in self._get_selected_batch_items(fallback_item=fallback_item):
+            if batch.childCount() > 0:
+                batch.setExpanded(True)
+
+    def collapse_all_folders(self):
+        for batch in self._get_all_batch_items():
+            if batch.childCount() > 0:
+                batch.setExpanded(False)
+
+    def expand_all_folders(self):
+        for batch in self._get_all_batch_items():
+            if batch.childCount() > 0:
+                batch.setExpanded(True)
+
     def _show_queue_header_menu(self, position):
         menu = QMenu(self)
+        hdr = self.tree.header()
+        logical_col = hdr.logicalIndexAt(position.x())
+        if logical_col == 0:
+            has_folders = any(b.childCount() > 0 for b in self._get_all_batch_items())
+            collapse_all_act = QAction("Collapse All", menu)
+            collapse_all_act.setEnabled(has_folders)
+            collapse_all_act.triggered.connect(self.collapse_all_folders)
+            menu.addAction(collapse_all_act)
+
+            expand_all_act = QAction("Expand All", menu)
+            expand_all_act.setEnabled(has_folders)
+            expand_all_act.triggered.connect(self.expand_all_folders)
+            menu.addAction(expand_all_act)
+            menu.addSeparator()
         for idx, (key, label, _w, _def_vis, _bt_vis) in enumerate(QUEUE_COLUMNS):
             if idx == 7:
                 menu.addSeparator()
@@ -6235,6 +6365,15 @@ class MainWindow(QMainWindow):
         menu.addAction("Extract Now", self.manual_extract_selected)
         menu.addAction("Verify Integrity", self.manual_verify_selected)
         menu.addAction("Open Folder", self.open_selected_folder)
+        target_batches = self._get_selected_batch_items(fallback_item=item)
+        if target_batches:
+            menu.addSeparator()
+            collapse_act = QAction("Collapse", menu)
+            collapse_act.triggered.connect(lambda checked=False, it=item: self.collapse_selected(fallback_item=it))
+            menu.addAction(collapse_act)
+            expand_act = QAction("Expand", menu)
+            expand_act.triggered.connect(lambda checked=False, it=item: self.expand_selected(fallback_item=it))
+            menu.addAction(expand_act)
         if any(t.is_update and t.status == "Completed" for t in self.get_selected_tasks()):
             menu.addAction("Install Update", self.install_selected_update)
         menu.addSeparator()
@@ -6254,7 +6393,7 @@ class MainWindow(QMainWindow):
         torrent_selected = [t for t in selected_for_menu if getattr(t, "backend_type", "http") == "torrent"]
         if torrent_selected:
             menu.addSeparator()
-            inspect_act = QAction("Torrent Inspector (Trackers / Peers / Files)", menu)
+            inspect_act = QAction("Open Torrent Details (Trackers / Peers / Content)", menu)
             inspect_act.triggered.connect(lambda: self._open_torrent_inspector_for(torrent_selected[0]))
             menu.addAction(inspect_act)
 
@@ -6553,7 +6692,7 @@ class MainWindow(QMainWindow):
             if folder_tasks and all(t.status in ("Completed", "Completed ✓", "Extracted", "Extract Cancelled", "Verified") for t in folder_tasks):
                 batch_item.setExpanded(False)
             else:
-                batch_item.setExpanded(True)
+                batch_item.setExpanded(not bool(self.settings.get("start_folders_collapsed", True)))
         self._reorganize_completed_section(force=True)
 
     def import_links_from_file(self):
@@ -6626,7 +6765,7 @@ class MainWindow(QMainWindow):
             "<li><b>All-in-One Download Manager &amp; BitTorrent Client Rebrand:</b> BrassFork has grown beyond a single-purpose host downloader into a unified download manager supporting BitTorrent, direct links, and specialized file hosts side by side.</li>"
             "<li><b>Native BitTorrent Engine (On-Demand libtorrent &gt;= 2.1.3):</b> Installed on demand from PyPI into your user folder so the installer stays slim. Supports <code>magnet:</code> links, <code>.torrent</code> files, per-file selection dialogs, Windows default-app registration, and single-instance loopback IPC handoff.</li>"
             "<li><b>BitTorrent Privacy &amp; Security Hardening:</b> VPN / network interface kill-switch binding with live status pill, forced MSE/PE encryption, SOCKS5/HTTP proxy with DNS-leak protection, anonymous mode, and strict path-traversal, symlink, and NTFS ADS guards.</li>"
-            "<li><b>Fair-Share Seeding &amp; Post-Processing Harmony:</b> Defaults to a <b>1.00 (1:1)</b> seeding ratio (customizable in Settings), displays inline swarm stats &amp; tooltips with zero extra columns, adds right-click <b>Stop Seeding</b>, <b>Copy Info Hash</b>, and safe <b>Remove &amp; Delete Files…</b>, and connects torrents to <b>Verify Integrity</b> and symlink-safe nested 7-Zip extraction.</li>"
+            "<li><b>Fair-Share Seeding &amp; Post-Processing Harmony:</b> Defaults to a <b>1.00 (1:1)</b> seeding ratio (customizable in Settings), displays inline peer stats &amp; tooltips with zero extra columns, adds right-click <b>Stop Seeding</b>, <b>Copy Info Hash</b>, and safe <b>Remove &amp; Delete Files…</b>, and connects torrents to <b>Verify Integrity</b> and symlink-safe nested 7-Zip extraction.</li>"
             "<li><b>Security &amp; Crash-Recovery Hardening:</b> HTTPS/GitHub host &amp; redirect allowlists and Zip-Slip/symlink guards on auto-updates and wheel installs, constant-time digest &amp; IPC token checks, resilient history/settings loading, and clean shutdown/crash recovery.</li>"
             "<li><b>Dialog &amp; Menu Memory Hygiene:</b> Automatic C++ widget and backing-store disposal on modal/menu close plus cached dialog icons to keep RAM flat across repeated opens.</li>"
             "<li><b>Developer Options Toolkit:</b> Right-click inside <b>About BrassFork</b> for on-demand dialog launchers, live runtime/RAM diagnostics, one-click <b>Copy Crash Log</b> / <b>Copy Full Support Bundle</b>, and internal build tracking.</li>"

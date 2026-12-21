@@ -315,7 +315,7 @@ MOOD_SEEDS = DARK_MOOD_SEEDS
 
 # Organized Advanced tab token groups
 ADVANCED_TOKEN_GROUPS: List[Tuple[str, List[Tuple[str, str]]]] = [
-    ("Window & Surfaces", [
+    ("Window &amp; Surfaces", [
         ("window_bg", "Window Base"),
         ("surface", "Card Surface"),
         ("surface_solid", "Dialog / Solid Surface"),
@@ -327,7 +327,7 @@ ADVANCED_TOKEN_GROUPS: List[Tuple[str, List[Tuple[str, str]]]] = [
         ("menubar_bg", "Menu Bar / Title Fill"),
         ("tooltip_bg", "Tooltip Fill"),
     ]),
-    ("Borders & Dividers", [
+    ("Borders &amp; Dividers", [
         ("border", "Card / Panel Border"),
         ("border_hover", "Hover / Focus Border"),
         ("menubar_border", "Menu Bar Divider"),
@@ -337,7 +337,7 @@ ADVANCED_TOKEN_GROUPS: List[Tuple[str, List[Tuple[str, str]]]] = [
         ("tooltip_border", "Tooltip Border"),
         ("indicator_border", "Checkbox Border"),
     ]),
-    ("Text & Readability", [
+    ("Text &amp; Readability", [
         ("text", "Primary Text"),
         ("text_secondary", "Secondary Text"),
         ("text_muted", "Muted / Caption Text"),
@@ -346,7 +346,7 @@ ADVANCED_TOKEN_GROUPS: List[Tuple[str, List[Tuple[str, str]]]] = [
         ("tooltip_text", "Tooltip Text"),
         ("speed", "Speed Readout"),
     ]),
-    ("Accents, Buttons & Selection", [
+    ("Accents, Buttons &amp; Selection", [
         ("accent", "Primary Accent"),
         ("accent_bg", "Primary Button Fill"),
         ("accent_hover", "Primary Button Hover"),
@@ -951,12 +951,14 @@ if _HAS_PYQT6:
 
             top_grid.addWidget(QLabel("Start from theme:"), 0, 0)
             self.base_combo = QComboBox()
+            self.base_combo.setToolTip("Choose an existing theme to use as your starting point.")
             self._populate_base_combo(select_name=self._orig_theme_name)
             self.base_combo.currentTextChanged.connect(self._on_base_combo_changed)
             top_grid.addWidget(self.base_combo, 0, 1)
 
             top_grid.addWidget(QLabel("Save as name:"), 0, 2)
             self.name_input = QLineEdit()
+            self.name_input.setToolTip("Name for your custom theme when saved.")
             self.name_input.setPlaceholderText("My Custom Theme")
             self.name_input.textEdited.connect(self._on_name_manually_edited)
             top_grid.addWidget(self.name_input, 0, 3)
@@ -1000,10 +1002,12 @@ if _HAS_PYQT6:
             footer.addStretch()
 
             cancel_btn = QPushButton("Cancel")
+            cancel_btn.setToolTip("Discard unsaved theme changes and close Theme Studio.")
             cancel_btn.clicked.connect(self.reject)
             footer.addWidget(cancel_btn)
 
             self.save_btn = QPushButton("Save && Apply")
+            self.save_btn.setToolTip("Save your theme and Manage Themes changes, and apply them immediately.")
             self.save_btn.setObjectName("primaryBtn")
             self.save_btn.clicked.connect(self._on_save_clicked)
             footer.addWidget(self.save_btn)
@@ -1078,7 +1082,7 @@ if _HAS_PYQT6:
 
             hint = QLabel(
                 "Pick a Dark or Light tone and a single Primary Accent to auto-build a cohesive theme "
-                "in real time, or pick a Quick Mood. Fine-tune individual tokens anytime in Advanced."
+                "in real time, or pick a Quick Mood. Fine-tune individual colors anytime in Advanced."
             )
             hint.setWordWrap(True)
             v.addWidget(hint)
@@ -1092,10 +1096,12 @@ if _HAS_PYQT6:
             tone_row = QHBoxLayout()
             tone_row.setSpacing(6)
             self.dark_tone_btn = QPushButton("Dark")
+            self.dark_tone_btn.setToolTip("Build a dark color palette around your selected accent color.")
             self.dark_tone_btn.setCheckable(True)
             self.dark_tone_btn.setMinimumHeight(28)
             self.dark_tone_btn.clicked.connect(lambda: self._on_tone_toggled(False))
             self.light_tone_btn = QPushButton("Light")
+            self.light_tone_btn.setToolTip("Build a light color palette around your selected accent color.")
             self.light_tone_btn.setCheckable(True)
             self.light_tone_btn.setMinimumHeight(28)
             self.light_tone_btn.clicked.connect(lambda: self._on_tone_toggled(True))
@@ -1161,7 +1167,7 @@ if _HAS_PYQT6:
             bg_grid.setHorizontalSpacing(10)
             bg_grid.setVerticalSpacing(8)
 
-            bg_grid.addWidget(QLabel("Background Tint / Scrim"), 0, 0)
+            bg_grid.addWidget(QLabel("Background Tint"), 0, 0)
             self.scrim_swatch = _ColorSwatchButton("#071118", allow_alpha=False)
             self.scrim_swatch.clicked.connect(self._on_scrim_color_picked)
             bg_grid.addWidget(self.scrim_swatch, 0, 1, 1, 2)
@@ -1194,6 +1200,7 @@ if _HAS_PYQT6:
             pick_wp_btn.clicked.connect(self._on_pick_wallpaper)
             wp_row.addWidget(pick_wp_btn)
             clear_wp_btn = QPushButton("Clear")
+            clear_wp_btn.setToolTip("Remove the background wallpaper image from this theme.")
             clear_wp_btn.clicked.connect(self._on_clear_wallpaper)
             wp_row.addWidget(clear_wp_btn)
             bg_grid.addLayout(wp_row, 4, 1, 1, 2)
@@ -1263,18 +1270,22 @@ if _HAS_PYQT6:
             btn_col.setSpacing(8)
 
             self.mgr_edit_btn = QPushButton("Edit in Studio")
+            self.mgr_edit_btn.setToolTip("Load the selected theme into Basic and Advanced for editing.")
             self.mgr_edit_btn.clicked.connect(self._on_manage_edit)
             btn_col.addWidget(self.mgr_edit_btn)
 
             self.mgr_dup_btn = QPushButton("Duplicate...")
+            self.mgr_dup_btn.setToolTip("Stage an editable copy of the selected theme(s) (saved when you click Save & Apply).")
             self.mgr_dup_btn.clicked.connect(self._on_manage_duplicate)
             btn_col.addWidget(self.mgr_dup_btn)
 
             self.mgr_rename_btn = QPushButton("Rename...")
+            self.mgr_rename_btn.setToolTip("Stage a new name for the selected custom theme (saved when you click Save & Apply).")
             self.mgr_rename_btn.clicked.connect(self._on_manage_rename)
             btn_col.addWidget(self.mgr_rename_btn)
 
             self.mgr_delete_btn = QPushButton("Delete Theme")
+            self.mgr_delete_btn.setToolTip("Stage deletion of the selected custom theme(s) (applied when you click Save & Apply).")
             self.mgr_delete_btn.setObjectName("dangerBtn")
             self.mgr_delete_btn.clicked.connect(self._on_manage_delete)
             btn_col.addWidget(self.mgr_delete_btn)
@@ -2011,10 +2022,12 @@ if _HAS_PYQT6:
             footer = QHBoxLayout()
             footer.addStretch()
             later_btn = QPushButton("Maybe Later")
+            later_btn.setToolTip("Close this intro without opening Theme Studio.")
             later_btn.clicked.connect(self.reject)
             footer.addWidget(later_btn)
 
             open_btn = QPushButton("Open Theme Studio")
+            open_btn.setToolTip("Open Theme Studio to customize colors, button styles, and wallpapers.")
             open_btn.setObjectName("primaryBtn")
             open_btn.clicked.connect(self._on_open_clicked)
             footer.addWidget(open_btn)

@@ -13,6 +13,7 @@ import copy
 import json
 import logging
 import os
+import threading
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1355,17 +1356,20 @@ def _merge_theme_dict(base_name: str, raw: Dict[str, Any], theme_dir: str) -> Di
 
 
 _THEME_SPEC_CACHE: Dict[Any, Dict[str, Any]] = {}
+_THEME_SPEC_CACHE_LOCK = threading.Lock()
 
 
 def invalidate_theme_cache() -> None:
     """Clear cached resolved theme specs (call when Reload Themes is triggered)."""
-    _THEME_SPEC_CACHE.clear()
+    with _THEME_SPEC_CACHE_LOCK:
+        _THEME_SPEC_CACHE.clear()
 
 
 def resolve_theme(theme_name: str, extra_dirs: Optional[List[str]] = None) -> Dict[str, Any]:
     """Load and resolve a theme by name with in-memory caching, falling back cleanly to Dark."""
     cache_key = (theme_name, tuple(os.path.abspath(d) for d in extra_dirs) if extra_dirs else None)
-    cached = _THEME_SPEC_CACHE.get(cache_key)
+    with _THEME_SPEC_CACHE_LOCK:
+        cached = _THEME_SPEC_CACHE.get(cache_key)
     if cached is not None:
         return cached
 
@@ -1375,7 +1379,8 @@ def resolve_theme(theme_name: str, extra_dirs: Optional[List[str]] = None) -> Di
         spec["is_builtin"] = True
         spec["background"]["resolved_image"] = ""
         spec["qss"] = DARK_THEME_QSS
-        _THEME_SPEC_CACHE[cache_key] = spec
+        with _THEME_SPEC_CACHE_LOCK:
+            _THEME_SPEC_CACHE[cache_key] = spec
         return spec
 
     if theme_name == "Light":
@@ -1384,7 +1389,8 @@ def resolve_theme(theme_name: str, extra_dirs: Optional[List[str]] = None) -> Di
         spec["is_builtin"] = True
         spec["background"]["resolved_image"] = ""
         spec["qss"] = LIGHT_THEME_QSS
-        _THEME_SPEC_CACHE[cache_key] = spec
+        with _THEME_SPEC_CACHE_LOCK:
+            _THEME_SPEC_CACHE[cache_key] = spec
         return spec
 
     discovered = discover_custom_themes(extra_dirs)
@@ -1396,7 +1402,8 @@ def resolve_theme(theme_name: str, extra_dirs: Optional[List[str]] = None) -> Di
             if isinstance(raw, dict):
                 raw.setdefault("name", theme_name)
                 spec = _merge_theme_dict(raw.get("base", "Dark"), raw, os.path.dirname(json_path))
-                _THEME_SPEC_CACHE[cache_key] = spec
+                with _THEME_SPEC_CACHE_LOCK:
+                    _THEME_SPEC_CACHE[cache_key] = spec
                 return spec
         except Exception as exc:
             logging.error("Failed to load custom theme %r from %s: %s", theme_name, json_path, exc)

@@ -459,17 +459,17 @@ if _HAS_PYQT6:
             hdr.addWidget(self.state_badge)
 
             self.btn_reannounce = QPushButton("Reannounce")
-            self.btn_reannounce.setToolTip("Force tracker & DHT reannounce now")
+            self.btn_reannounce.setToolTip("Ask all trackers and DHT for fresh peers right now.")
             self.btn_reannounce.clicked.connect(self._on_force_reannounce)
             hdr.addWidget(self.btn_reannounce)
 
             self.btn_recheck = QPushButton("Recheck")
-            self.btn_recheck.setToolTip("Force full libtorrent piece-hash recheck")
+            self.btn_recheck.setToolTip("Verify all downloaded files on disk to check for missing or damaged data.")
             self.btn_recheck.clicked.connect(self._on_force_recheck)
             hdr.addWidget(self.btn_recheck)
 
             self.btn_copy_magnet = QPushButton("Copy Magnet")
-            self.btn_copy_magnet.setToolTip("Copy magnet URI to clipboard")
+            self.btn_copy_magnet.setToolTip("Copy this torrent's magnet link to the clipboard.")
             self.btn_copy_magnet.clicked.connect(self._on_copy_magnet)
             hdr.addWidget(self.btn_copy_magnet)
 
@@ -584,6 +584,7 @@ if _HAS_PYQT6:
             ctrl_row.setSpacing(10)
 
             self.chk_sequential = QCheckBox("Sequential Download")
+            self.chk_sequential.setToolTip("Download pieces in order from start to finish so media files can be played while downloading.")
             self.chk_sequential.toggled.connect(self._on_toggle_sequential)
             ctrl_row.addWidget(self.chk_sequential)
 
@@ -595,6 +596,7 @@ if _HAS_PYQT6:
             ctrl_row.addWidget(self.chk_first_last)
 
             self.chk_super_seed = QCheckBox("Super-Seeding")
+            self.chk_super_seed.setToolTip("Initial-seeding mode that sends each piece once to different peers to distribute new torrents faster when you are the only seed.")
             self.chk_super_seed.toggled.connect(self._on_toggle_super_seeding)
             ctrl_row.addWidget(self.chk_super_seed)
 
@@ -605,6 +607,7 @@ if _HAS_PYQT6:
             self.spin_dl_limit.setRange(0, 1_000_000)
             self.spin_dl_limit.setSuffix(" KB/s")
             self.spin_dl_limit.setSpecialValueText("Unlimited")
+            self.spin_dl_limit.setToolTip("Limit download speed for this torrent in KB/s. Set to 0 for unlimited, then click Apply.")
             self.spin_dl_limit.setFixedWidth(105)
             ctrl_row.addWidget(self.spin_dl_limit)
 
@@ -613,14 +616,17 @@ if _HAS_PYQT6:
             self.spin_ul_limit.setRange(0, 1_000_000)
             self.spin_ul_limit.setSuffix(" KB/s")
             self.spin_ul_limit.setSpecialValueText("Unlimited")
+            self.spin_ul_limit.setToolTip("Limit upload speed for this torrent in KB/s. Set to 0 for unlimited, then click Apply.")
             self.spin_ul_limit.setFixedWidth(105)
             ctrl_row.addWidget(self.spin_ul_limit)
 
             self.btn_apply_limits = QPushButton("Apply")
+            self.btn_apply_limits.setToolTip("Apply the download and upload speed limits above to this torrent.")
             self.btn_apply_limits.clicked.connect(self._on_apply_limits)
             ctrl_row.addWidget(self.btn_apply_limits)
 
             self.btn_set_loc = QPushButton("Set Location…")
+            self.btn_set_loc.setToolTip("Move this torrent's files to a different folder on disk.")
             self.btn_set_loc.clicked.connect(self._on_set_location)
             ctrl_row.addWidget(self.btn_set_loc)
 
@@ -675,6 +681,7 @@ if _HAS_PYQT6:
                 top_row.addWidget(lbl)
             top_row.addStretch()
             btn_clear = QPushButton("Reset Graph")
+            btn_clear.setToolTip("Clear the speed and peer history graph for the currently selected torrent.")
             btn_clear.clicked.connect(self._on_clear_graph)
             top_row.addWidget(btn_clear)
             lay.addLayout(top_row)
@@ -698,14 +705,17 @@ if _HAS_PYQT6:
 
             bar = QHBoxLayout()
             btn_add = QPushButton("Add Trackers…")
+            btn_add.setToolTip("Add one or more tracker URLs to find additional peers for this torrent.")
             btn_add.clicked.connect(self._on_add_trackers)
             bar.addWidget(btn_add)
 
             btn_rem = QPushButton("Remove Selected")
+            btn_rem.setToolTip("Remove the selected tracker(s) from this torrent.")
             btn_rem.clicked.connect(self._on_remove_trackers)
             bar.addWidget(btn_rem)
 
             btn_reann = QPushButton("Force Reannounce")
+            btn_reann.setToolTip("Ask all trackers and DHT for fresh peers right now.")
             btn_reann.clicked.connect(self._on_force_reannounce)
             bar.addWidget(btn_reann)
             bar.addStretch(1)
@@ -736,14 +746,17 @@ if _HAS_PYQT6:
 
             bar = QHBoxLayout()
             btn_add = QPushButton("Add Peer…")
+            btn_add.setToolTip("Manually connect to a peer using its IP address and port (for example, 203.0.113.10:51413).")
             btn_add.clicked.connect(self._on_add_peer)
             bar.addWidget(btn_add)
 
             btn_ban = QPushButton("Ban Selected IP")
+            btn_ban.setToolTip("Block the selected peer IP address(es) for the rest of this session.")
             btn_ban.clicked.connect(self._on_ban_selected_peer)
             bar.addWidget(btn_ban)
 
             btn_copy = QPushButton("Copy IP:Port")
+            btn_copy.setToolTip("Copy the selected peer IP:Port address(es) to the clipboard.")
             btn_copy.clicked.connect(self._on_copy_selected_peer)
             bar.addWidget(btn_copy)
             bar.addStretch(1)
@@ -777,8 +790,16 @@ if _HAS_PYQT6:
 
             bar = QHBoxLayout()
             bar.addWidget(QLabel("Set Selected Priority:"))
+            _prio_tips = {
+                0: "Skip the selected file(s) and do not download them.",
+                1: "Download the selected file(s) at low priority.",
+                4: "Download the selected file(s) at normal priority.",
+                6: "Prioritize the selected file(s) ahead of normal files.",
+                7: "Download the selected file(s) before all other files.",
+            }
             for lbl, prio in (("Do Not Download", 0), ("Low", 1), ("Normal", 4), ("High", 6), ("Maximum", 7)):
                 b = QPushButton(lbl)
+                b.setToolTip(_prio_tips[prio])
                 b.clicked.connect(lambda checked=False, p=prio: self._on_set_selected_files_priority(p))
                 bar.addWidget(b)
             bar.addStretch(1)
@@ -807,10 +828,12 @@ if _HAS_PYQT6:
 
             bar = QHBoxLayout()
             btn_add = QPushButton("Add HTTP Source…")
+            btn_add.setToolTip("Add a direct HTTP/HTTPS web seed URL to supplement peer downloads.")
             btn_add.clicked.connect(self._on_add_webseed)
             bar.addWidget(btn_add)
 
             btn_rem = QPushButton("Remove Selected")
+            btn_rem.setToolTip("Remove the selected HTTP source URL(s) from this torrent.")
             btn_rem.clicked.connect(self._on_remove_webseed)
             bar.addWidget(btn_rem)
             bar.addStretch(1)
@@ -818,7 +841,7 @@ if _HAS_PYQT6:
 
             self.webseeds_tree = QTreeWidget()
             self.webseeds_tree.setColumnCount(1)
-            self.webseeds_tree.setHeaderLabels(["HTTP Source / Web Seed URL"])
+            self.webseeds_tree.setHeaderLabels(["HTTP Source URL"])
             self.webseeds_tree.setRootIsDecorated(False)
             self.webseeds_tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
             lay.addWidget(self.webseeds_tree, stretch=1)

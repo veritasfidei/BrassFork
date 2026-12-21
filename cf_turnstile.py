@@ -1182,7 +1182,9 @@ class TurnstileSolver:
         self._stop_requested = True
         if self._browser is not None and self._loop is not None:
             try:
-                self._submit(self._stop_browser_async())
+                fut = self._submit(self._stop_browser_async())
+                if fut is not None and hasattr(fut, "result"):
+                    fut.result(timeout=0.8)
             except Exception:
                 pass
         self._browser = None

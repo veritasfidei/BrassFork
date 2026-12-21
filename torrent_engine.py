@@ -1203,7 +1203,7 @@ class TorrentEngine:
                 return False
             try:
                 st = handle.status()
-                return bool(getattr(st, "is_seeding", False)) and not bool(getattr(st, "paused", False))
+                return bool(getattr(st, "is_seeding", False)) and not self._is_handle_paused(st)
             except Exception:
                 return False
 
