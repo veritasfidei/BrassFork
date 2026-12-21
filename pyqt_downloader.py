@@ -849,7 +849,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.3"
-INTERNAL_BUILD_NUMBER = 67
+INTERNAL_BUILD_NUMBER = 68
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -3580,8 +3580,8 @@ class AppearanceSetupDialog(ThemedModalDialog):
             main_window.settings.get("include_torrent_details_in_layouts", False)
         )
 
-        self.setMinimumSize(740, 580)
-        self.resize(790, 650)
+        self.setMinimumSize(740, 560)
+        self.resize(790, 620)
 
         outer = self.body_layout
         outer.setContentsMargins(18, 14, 18, 16)
@@ -3688,7 +3688,7 @@ class AppearanceSetupDialog(ThemedModalDialog):
         self._thumbs = []
 
         include_td = self.include_torrent_details_in_layouts
-        card_min_h = 114 if include_td else 96
+        card_min_h = 92 if include_td else 82
 
         for idx, pname in enumerate(layout_manager.list_preset_names()):
             btn = QPushButton()
@@ -3696,20 +3696,20 @@ class AppearanceSetupDialog(ThemedModalDialog):
             btn.setCheckable(True)
             btn.setChecked(pname == self.selected_layout)
             btn.setMinimumHeight(card_min_h)
-            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
             card_l = QHBoxLayout(btn)
-            card_l.setContentsMargins(12, 10, 12, 10)
+            card_l.setContentsMargins(12, 9, 12, 9)
             card_l.setSpacing(12)
 
             thumb = LayoutThumbnailWidget(pname, btn, include_torrent_details=include_td)
             self._thumbs.append(thumb)
-            card_l.addWidget(thumb, alignment=Qt.AlignmentFlag.AlignTop)
+            card_l.addWidget(thumb, alignment=Qt.AlignmentFlag.AlignVCenter)
 
             text_col = QVBoxLayout()
             text_col.setContentsMargins(0, 0, 0, 0)
-            text_col.setSpacing(4)
+            text_col.setSpacing(3)
             plbl = QLabel(pname)
             plbl.setStyleSheet("font-size: 13px; font-weight: 700; background: transparent;")
             plbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -3720,10 +3720,10 @@ class AppearanceSetupDialog(ThemedModalDialog):
             dlbl.setObjectName("statLabel")
             dlbl.setWordWrap(True)
             dlbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-            dlbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
+            dlbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
             dlbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             text_col.addWidget(plbl)
-            text_col.addWidget(dlbl, stretch=1)
+            text_col.addWidget(dlbl)
             card_l.addLayout(text_col, stretch=1)
 
             btn.clicked.connect(lambda checked=False, p=pname: self._preview_layout(p))
