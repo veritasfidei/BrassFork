@@ -328,20 +328,24 @@ def resolve_existing_torrent_save_dir(
             seen.add(key)
             candidates.append(norm)
 
-    if default_save_dir:
-        _add_cand(default_save_dir)
-    if base_save_dir:
-        _add_cand(base_save_dir)
+    ti_name = ""
+    try:
+        ti_name = str(torrent_info.name() or "").strip()
+    except Exception:
         ti_name = ""
-        try:
-            ti_name = str(torrent_info.name() or "").strip()
-        except Exception:
-            ti_name = ""
-        norm_base = os.path.normpath(base_save_dir)
-        parent = os.path.dirname(norm_base)
-        if ti_name and parent and parent != norm_base:
-            if os.path.basename(norm_base).lower() == ti_name.lower():
+
+    def _add_with_parent_if_named(path: str) -> None:
+        if not path:
+            return
+        _add_cand(path)
+        norm_p = os.path.normpath(path)
+        parent = os.path.dirname(norm_p)
+        if ti_name and parent and parent != norm_p:
+            if os.path.basename(norm_p).lower() == ti_name.lower():
                 _add_cand(parent)
+
+    _add_with_parent_if_named(default_save_dir)
+    _add_with_parent_if_named(base_save_dir)
 
     best_dir = fallback
     best_score = (0, 0, 0)
@@ -1122,6 +1126,71 @@ class TorrentEngine:
         if uid and os.path.isfile(self._resume_file_path(uid)):
             return True
         return False
+
+    def reconcile_existing_torrent_files(self, task: Any) -> Dict[str, Any]:
+        """Scan disk for complete or partial files matching task's local .torrent metadata.
+
+        Checks task.save_dir, task.base_save_dir, and parent folders if the user pointed
+        directly at the torrent root folder. Removes stale 0% .fastresume files when
+        existing files are discovered at a resolved location.
+        Returns dict with keys: found, all_exact, save_dir, matched_bytes, total_bytes.
+        """
+        result = {
+            "found": False,
+            "all_exact": False,
+            "save_dir": getattr(task, "save_dir", "") or "",
+            "matched_bytes": 0,
+            "total_bytes": int(getattr(task, "total_bytes", 0) or 0),
+        }
+        if getattr(task, "backend_type", "http") != "torrent":
+            return result
+        local_tf = self.get_cached_torrent_path_for_task(task)
+        if not local_tf or not os.path.isfile(local_tf):
+            return result
+        try:
+            lt = self._load_libtorrent()
+            ti = lt.torrent_info(local_tf)
+        except Exception:
+            return result
+
+        cur_save = getattr(task, "save_dir", "") or ""
+        base_save = getattr(task, "base_save_dir", "") or ""
+        resolved_dir, all_exact, matched_bytes, total_bytes = resolve_existing_torrent_save_dir(
+            ti, base_save, cur_save
+        )
+        if matched_bytes <= 0 and not all_exact:
+            return result
+
+        dir_changed = bool(resolved_dir and os.path.normcase(resolved_dir) != os.path.normcase(cur_save))
+        if dir_changed:
+            task.save_dir = resolved_dir
+            if getattr(task, "filename", ""):
+                task.filepath = os.path.normpath(os.path.join(resolved_dir, task.filename))
+        if total_bytes > 0:
+            task.total_bytes = total_bytes
+
+        # Delete stale .fastresume if save_dir changed or disk already has complete files while progress < 100%
+        uid = getattr(task, "uid", "")
+        if uid and (dir_changed or (all_exact and float(getattr(task, "progress", 0.0) or 0.0) < 100.0)):
+            resume_path = self._resume_file_path(uid)
+            try:
+                if os.path.exists(resume_path):
+                    os.remove(resume_path)
+            except Exception:
+                pass
+
+        ih = _format_info_hash(ti)
+        if ih:
+            if not getattr(task, "info_hash", ""):
+                task.info_hash = ih
+            self.cache_torrent_file(local_tf, info_hash=ih, uid=uid)
+
+        result["found"] = True
+        result["all_exact"] = bool(all_exact)
+        result["save_dir"] = resolved_dir
+        result["matched_bytes"] = int(matched_bytes)
+        result["total_bytes"] = int(total_bytes)
+        return result
 
     def _handle_key(self, handle: Any) -> str:
         ih = _format_info_hash(handle)
@@ -2207,13 +2276,67 @@ class TorrentEngine:
                 return False
 
     def force_recheck(self, task: Any) -> bool:
+        prev_save = getattr(task, "save_dir", "") or ""
+        rec = self.reconcile_existing_torrent_files(task)
+        new_save = getattr(task, "save_dir", "") or ""
+        dir_changed = bool(new_save and os.path.normcase(new_save) != os.path.normcase(prev_save))
+
         with self._lock:
             handle = self._get_live_handle(task)
-            if handle is None:
+            # If the files live in a different resolved folder than the live handle's save_path,
+            # detach the stale handle so re-adding points libtorrent at the real files on disk.
+            if handle is not None and dir_changed:
+                uid = getattr(task, "uid", "")
+                self._handles.pop(uid, None)
+                self._uid_by_handle_key.pop(self._handle_key(handle), None)
+                try:
+                    if self._session is not None and handle.is_valid():
+                        self._session.remove_torrent(handle)
+                except Exception:
+                    pass
+                handle = None
+
+        if handle is None:
+            # Start the torrent so libtorrent loads metadata and checks existing files on disk
+            uid = getattr(task, "uid", "")
+            if uid:
+                resume_path = self._resume_file_path(uid)
+                try:
+                    if os.path.exists(resume_path):
+                        os.remove(resume_path)
+                except Exception:
+                    pass
+            if rec.get("all_exact"):
+                task.seed_mode = True
+                task.progress = 100.0
+                if rec.get("total_bytes"):
+                    task.downloaded_bytes = int(rec["total_bytes"])
+                task.status = "Seeding"
+                return self.start_task(task)
+            task.seed_mode = False
+            task.status = "Checking Files..."
+            if not self.start_task(task):
                 return False
+            with self._lock:
+                handle = self._get_live_handle(task)
+                if handle is not None:
+                    try:
+                        handle.force_recheck()
+                    except Exception:
+                        pass
+            return True
+
+        with self._lock:
             try:
+                task.seed_mode = False
+                self._disable_auto_managed(handle)
                 handle.force_recheck()
-                task.status = "Verifying..."
+                if not getattr(task, "pause_flag", False):
+                    try:
+                        handle.resume()
+                    except Exception:
+                        pass
+                task.status = "Checking Files..."
                 return True
             except Exception as exc:
                 logging.warning("Force recheck failed: %s", exc)
@@ -2425,14 +2548,44 @@ class TorrentEngine:
             return False
         dest = os.path.abspath(new_dir)
         os.makedirs(dest, exist_ok=True)
+        task.save_dir = dest
+        task.base_save_dir = dest
+        if getattr(task, "filename", ""):
+            task.filepath = os.path.normpath(os.path.join(dest, task.filename))
+
+        # Check if complete or partial files already exist at dest (or its parent if dest IS the torrent folder)
+        rec = self.reconcile_existing_torrent_files(task)
+        if rec.get("found"):
+            resolved = rec["save_dir"]
+            with self._lock:
+                handle = self._get_live_handle(task)
+                if handle is not None:
+                    uid = getattr(task, "uid", "")
+                    self._handles.pop(uid, None)
+                    self._uid_by_handle_key.pop(self._handle_key(handle), None)
+                    try:
+                        if self._session is not None and handle.is_valid():
+                            self._session.remove_torrent(handle)
+                    except Exception:
+                        pass
+            if rec.get("all_exact"):
+                task.seed_mode = True
+                task.progress = 100.0
+                if rec.get("total_bytes"):
+                    task.downloaded_bytes = int(rec["total_bytes"])
+                task.pause_flag = False
+                task.status = "Seeding"
+                return self.start_task(task)
+            task.seed_mode = False
+            task.status = "Checking Files..."
+            return self.start_task(task)
+
         with self._lock:
             handle = self._get_live_handle(task)
             if handle is None or not hasattr(handle, "move_storage"):
-                return False
+                return True
             try:
                 handle.move_storage(dest)
-                task.save_dir = dest
-                task.base_save_dir = dest
                 self._request_resume_save(handle)
                 return True
             except Exception as exc:

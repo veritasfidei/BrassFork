@@ -544,6 +544,7 @@ _INDETERMINATE_PROGRESS_STATUSES = frozenset({
     "Waiting for you to solve CAPTCHA",
     "Resolving Container...",
     "Fetching Metadata...",
+    "Checking Files...",
 })
 
 
@@ -873,7 +874,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.4"
-INTERNAL_BUILD_NUMBER = 78
+INTERNAL_BUILD_NUMBER = 79
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -3575,8 +3576,15 @@ class DownloadTask:
                 task.seed_ratio_limit = -1.0 if rv < 0.0 else round(min(100000.0, rv), 2)
             except (TypeError, ValueError):
                 task.seed_ratio_limit = None
-        if task.status in ("Extracting...", "Verifying..."):
-            task.status = resolve_post_process_status(task, is_seeding=False)
+        if task.status in ("Checking Files...",):
+            task.status = "Paused"
+            task.pause_flag = True
+        elif task.status in ("Extracting...", "Verifying..."):
+            if float(getattr(task, "progress", 0.0) or 0.0) < 100.0 and getattr(task, "backend_type", "http") == "torrent":
+                task.status = "Paused"
+                task.pause_flag = True
+            else:
+                task.status = resolve_post_process_status(task, is_seeding=False)
         # A name taken from the server (links like bzzhr.to/<id> carry none).
         if data.get("filename") and data["filename"] != task.filename:
             task.filename = data["filename"]
@@ -4829,7 +4837,7 @@ class MainWindow(QMainWindow):
         for task in self.tasks:
             if (
                 task.status in (
-                    "Downloading", "Starting...", "Fetching Metadata...", "Seeding",
+                    "Downloading", "Starting...", "Fetching Metadata...", "Checking Files...", "Seeding",
                     "Queued", "Pending", "Solving CAPTCHA...",
                     "Waiting for you to solve CAPTCHA", "Resolving Container...",
                 )
@@ -6875,18 +6883,46 @@ class MainWindow(QMainWindow):
     def _run_boot_auto_start(self):
         if getattr(self, "_closing", False):
             return
-        # Resume torrents that were actively seeding when BrassFork last closed.
+        # Reconcile existing torrent files on disk at startup and resume active seeders.
         if is_libtorrent_installed():
+            eng = self._get_torrent_engine()
+            reconciled_any = False
             for t in self.tasks:
-                if (
-                    getattr(t, "backend_type", "http") == "torrent"
-                    and getattr(t, "status", "") == "Seeding"
-                    and not getattr(t, "pause_flag", False)
+                if getattr(t, "backend_type", "http") != "torrent":
+                    continue
+                st = getattr(t, "status", "")
+                prog = float(getattr(t, "progress", 0.0) or 0.0)
+                if eng is not None and hasattr(eng, "reconcile_existing_torrent_files") and (
+                    prog < 100.0 or st in ("Queued", "Paused", "Pending", "Error", "Checking Files...", "Verifying...")
                 ):
+                    try:
+                        rec = eng.reconcile_existing_torrent_files(t)
+                    except Exception:
+                        rec = {}
+                    if rec.get("all_exact"):
+                        t.seed_mode = True
+                        t.progress = 100.0
+                        if rec.get("total_bytes"):
+                            t.downloaded_bytes = int(rec["total_bytes"])
+                        t.pause_flag = False
+                        t.cancel_flag = False
+                        t.status = "Seeding"
+                        reconciled_any = True
+                    elif rec.get("found") and rec.get("total_bytes", 0) > 0:
+                        m_bytes = int(rec.get("matched_bytes", 0))
+                        tot_bytes = int(rec.get("total_bytes", 0))
+                        if m_bytes > int(getattr(t, "downloaded_bytes", 0) or 0):
+                            t.downloaded_bytes = m_bytes
+                            t.progress = round(min(99.99, (m_bytes * 100.0) / tot_bytes), 2)
+                            reconciled_any = True
+                if getattr(t, "status", "") == "Seeding" and not getattr(t, "pause_flag", False):
                     try:
                         self.backend_registry.start_task(t)
                     except Exception as exc:
                         logging.warning("Failed to resume seeding for %s: %s", getattr(t, "filename", ""), exc)
+            if reconciled_any:
+                self._reorganize_completed_section(force=True)
+                self.trigger_history_save()
         global_on = bool(self.settings.get("auto_start_on_boot", False))
         to_start = layout_manager.select_boot_autostart_tasks(self.tasks, global_autostart=global_on)
         if not to_start:
@@ -8214,7 +8250,7 @@ class MainWindow(QMainWindow):
                 continue
             if (
                 task.status in (
-                    "Downloading", "Pending", "Starting...", "Fetching Metadata...",
+                    "Downloading", "Pending", "Starting...", "Fetching Metadata...", "Checking Files...",
                     "Seeding", "Solving CAPTCHA...",
                     "Waiting for you to solve CAPTCHA", "Resolving Container...",
                 )
