@@ -4,11 +4,16 @@ All notable changes to **BrassFork** (and its upstream **SilverSpoon** foundatio
 
 ## [BrassFork v1.0.4.1] - 2026-12-21
 
+Small bug-fix and polish update for `v1.0.4`.
+
 ### Fixed
-* **HTTP Delete & Empty Folder Cleanup (`pyqt_downloader.py`, `torrent_engine.py`)**: Deleting active or queued HTTP downloads with **Also delete downloaded files from disk** checked now cleans up the file, `.segments` state file, and empty task folder reliably after active worker file handles close, instead of failing silently on Windows file locks. Also fixed BitTorrent subfolder cleanup on removal.
-* **Background Chromium Taskbar Visibility (`cf_turnstile.py`)**: Switched Win32 taskbar hiding to match BrassFork's tracked Chromium PIDs directly with short startup polling and post-navigation re-checks, preventing the off-screen solver window from lingering in the Windows taskbar.
-* **Concurrent CAPTCHA Solver Stability (`cf_turnstile.py`)**: Kept error teardown and profile-lock release inside the solver browser lock, terminated the browser job object cleanly on teardown, added brief pacing between back-to-back warm solves, and added an automatic one-shot retry on transient browser errors so queued parts do not fail in pairs.
-* **Windows Metadata & Defender False-Positive Hardening (`version_info.txt`, `BrassFork.iss`, `build_exe.bat`, `torrent_engine.py`, `cf_turnstile.py`)**: Added proper Windows executable/installer version metadata (`BrassFork`), disabled UPX/solid installer compression, and removed hidden PowerShell process-kill calls.
+* Deleting active HTTP or torrent downloads with **Also delete downloaded files from disk** checked now removes the files and empty download folder reliably.
+* Stopped the background solver Chromium window from lingering in the Windows taskbar and cleaned up concurrent CAPTCHA solving errors.
+* Flattened the Live Telemetry speed graph back to zero when downloads finish or stop.
+* Added proper Windows version metadata so Task Manager shows `BrassFork`, and adjusted build/installer settings to avoid false-positive Defender flags.
+
+### Changed
+* Condensed the queue/torrent right-click menu by grouping secondary actions into submenus (**Files & Verification**, **Retry & Queue**, and **Torrent Options**) so it fits better on smaller screens.
 
 ## [BrassFork v1.0.4] - 2026-12-20
 

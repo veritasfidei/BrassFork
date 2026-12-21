@@ -875,7 +875,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.4.1"
-INTERNAL_BUILD_NUMBER = 85
+INTERNAL_BUILD_NUMBER = 87
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -7122,104 +7122,114 @@ class MainWindow(QMainWindow):
             self.tree.setCurrentItem(item)
             item.setSelected(True)
 
+        selected_for_menu = self.get_selected_tasks()
+        target_batches = self._get_selected_batch_items(fallback_item=item)
+        torrent_selected = [t for t in selected_for_menu if getattr(t, "backend_type", "http") == "torrent"]
+
         menu = QMenu(self)
         menu.addAction("[S] Start / Resume", self.start_downloads)
         menu.addAction("[P] Pause", self.pause_selected)
         menu.addAction("[C] Cancel", self.cancel_selected)
+
         menu.addSeparator()
-        menu.addAction("Extract Now", self.manual_extract_selected)
-        menu.addAction("Verify Integrity", self.manual_verify_selected)
         menu.addAction("Open Folder", self.open_selected_folder)
-        target_batches = self._get_selected_batch_items(fallback_item=item)
-        if target_batches:
-            menu.addSeparator()
-            collapse_act = QAction("Collapse", menu)
-            collapse_act.triggered.connect(lambda checked=False, it=item: self.collapse_selected(fallback_item=it))
-            menu.addAction(collapse_act)
-            expand_act = QAction("Expand", menu)
-            expand_act.triggered.connect(lambda checked=False, it=item: self.expand_selected(fallback_item=it))
-            menu.addAction(expand_act)
-        if any(t.is_update and t.status == "Completed" for t in self.get_selected_tasks()):
+        if torrent_selected:
+            inspect_act = QAction("Open Torrent Details", menu)
+            inspect_act.triggered.connect(lambda: self._open_torrent_inspector_for(torrent_selected[0]))
+            menu.addAction(inspect_act)
+        if any(t.is_update and t.status == "Completed" for t in selected_for_menu):
             menu.addAction("Install Update", self.install_selected_update)
+
         menu.addSeparator()
-        menu.addAction("[R] Retry", self.retry_selected)
-        menu.addAction("[F] Force Redownload", self.force_redownload_selected)
-        menu.addAction("Copy Error Details", self.copy_selected_error_log)
-        menu.addSeparator()
-        selected_for_menu = self.get_selected_tasks()
+        files_menu = menu.addMenu("Files && Verification")
+        files_menu.addAction("Extract Now", self.manual_extract_selected)
+        files_menu.addAction("Verify Integrity", self.manual_verify_selected)
+        if target_batches:
+            files_menu.addSeparator()
+            collapse_act = QAction("Collapse", files_menu)
+            collapse_act.triggered.connect(lambda checked=False, it=item: self.collapse_selected(fallback_item=it))
+            files_menu.addAction(collapse_act)
+            expand_act = QAction("Expand", files_menu)
+            expand_act.triggered.connect(lambda checked=False, it=item: self.expand_selected(fallback_item=it))
+            files_menu.addAction(expand_act)
+        if torrent_selected:
+            files_menu.addSeparator()
+            recheck_act = QAction("Force Recheck", files_menu)
+            recheck_act.triggered.connect(self.force_recheck_selected_torrents)
+            files_menu.addAction(recheck_act)
+            set_loc_act = QAction("Set Location...", files_menu)
+            set_loc_act.triggered.connect(self.set_location_selected_torrents)
+            files_menu.addAction(set_loc_act)
+
+        queue_menu = menu.addMenu("Retry && Queue")
+        queue_menu.addAction("[R] Retry", self.retry_selected)
+        queue_menu.addAction("[F] Force Redownload", self.force_redownload_selected)
+        queue_menu.addAction("Copy Error Details", self.copy_selected_error_log)
+        queue_menu.addSeparator()
         if selected_for_menu:
-            autostart_act = QAction("Auto-Start on Launch", menu)
+            autostart_act = QAction("Auto-Start on Launch", queue_menu)
             autostart_act.setCheckable(True)
             autostart_act.setChecked(all(getattr(t, "auto_start", False) for t in selected_for_menu))
             autostart_act.triggered.connect(self.toggle_autostart_selected)
-            menu.addAction(autostart_act)
-        menu.addAction("Schedule download at specific interval", self.schedule_selected_downloads)
-        menu.addAction("Manage Queue Order...", self.open_queue_manager)
-        torrent_selected = [t for t in selected_for_menu if getattr(t, "backend_type", "http") == "torrent"]
+            queue_menu.addAction(autostart_act)
+        queue_menu.addAction("Schedule Download...", self.schedule_selected_downloads)
+        queue_menu.addAction("Manage Queue Order...", self.open_queue_manager)
+
         if torrent_selected:
-            menu.addSeparator()
-            inspect_act = QAction("Open Torrent Details (Trackers / Peers / Content)", menu)
-            inspect_act.triggered.connect(lambda: self._open_torrent_inspector_for(torrent_selected[0]))
-            menu.addAction(inspect_act)
-
-            recheck_act = QAction("Force Recheck", menu)
-            recheck_act.triggered.connect(self.force_recheck_selected_torrents)
-            menu.addAction(recheck_act)
-
-            reann_act = QAction("Force Reannounce", menu)
-            reann_act.triggered.connect(self.force_reannounce_selected_torrents)
-            menu.addAction(reann_act)
-
-            set_loc_act = QAction("Set Location...", menu)
-            set_loc_act.triggered.connect(self.set_location_selected_torrents)
-            menu.addAction(set_loc_act)
-
+            torrent_menu = menu.addMenu("Torrent Options")
             eng = self._get_torrent_engine()
             first_det = eng.get_torrent_details(torrent_selected[0]) if eng is not None else {}
-            seq_act = QAction("Sequential Download", menu)
+
+            seq_act = QAction("Sequential Download", torrent_menu)
             seq_act.setCheckable(True)
             seq_act.setChecked(bool(first_det.get("sequential", False)))
             seq_act.triggered.connect(self.toggle_sequential_selected_torrents)
-            menu.addAction(seq_act)
+            torrent_menu.addAction(seq_act)
 
-            fl_act = QAction("Prioritize Start and End (Media Preview)", menu)
+            fl_act = QAction("Prioritize Start and End (Media Preview)", torrent_menu)
             fl_act.setCheckable(True)
             fl_act.setChecked(bool(first_det.get("first_last_piece_prio", False)))
             fl_act.triggered.connect(self.toggle_first_last_selected_torrents)
-            menu.addAction(fl_act)
+            torrent_menu.addAction(fl_act)
 
-            menu.addSeparator()
-            start_seed_act = QAction("Start Seeding", menu)
+            reann_act = QAction("Force Reannounce", torrent_menu)
+            reann_act.triggered.connect(self.force_reannounce_selected_torrents)
+            torrent_menu.addAction(reann_act)
+
+            torrent_menu.addSeparator()
+            start_seed_act = QAction("Start Seeding", torrent_menu)
             start_seed_act.setEnabled(any(
                 t.status in ("Completed", "Completed ✓", "Extracted", "Extract Cancelled", "Verified", "Paused")
                 and float(getattr(t, "progress", 0.0) or 0.0) >= 100.0
                 for t in torrent_selected
             ))
             start_seed_act.triggered.connect(self.start_seeding_selected)
-            menu.addAction(start_seed_act)
+            torrent_menu.addAction(start_seed_act)
 
-            stop_seed_act = QAction("Stop Seeding", menu)
+            stop_seed_act = QAction("Stop Seeding", torrent_menu)
             stop_seed_act.setEnabled(any(t.status == "Seeding" for t in torrent_selected))
             stop_seed_act.triggered.connect(self.stop_seeding_selected)
-            menu.addAction(stop_seed_act)
+            torrent_menu.addAction(stop_seed_act)
 
-            ratio_limit_act = QAction("Set Seeding Ratio Limit...", menu)
+            ratio_limit_act = QAction("Set Seeding Ratio Limit...", torrent_menu)
             ratio_limit_act.triggered.connect(self.set_seed_ratio_limit_selected)
-            menu.addAction(ratio_limit_act)
+            torrent_menu.addAction(ratio_limit_act)
 
-            copy_mag_act = QAction("Copy Magnet Link", menu)
+            torrent_menu.addSeparator()
+            copy_mag_act = QAction("Copy Magnet Link", torrent_menu)
             copy_mag_act.triggered.connect(self.copy_magnet_selected)
-            menu.addAction(copy_mag_act)
+            torrent_menu.addAction(copy_mag_act)
 
-            copy_hash_act = QAction("Copy Info Hash", menu)
+            copy_hash_act = QAction("Copy Info Hash", torrent_menu)
             copy_hash_act.setEnabled(any(bool((getattr(t, "info_hash", "") or "").strip()) for t in torrent_selected))
             copy_hash_act.triggered.connect(self.copy_info_hash_selected)
-            menu.addAction(copy_hash_act)
+            torrent_menu.addAction(copy_hash_act)
 
+        menu.addSeparator()
+        if torrent_selected:
             remove_del_act = QAction("Remove && Delete Files...", menu)
             remove_del_act.triggered.connect(self.remove_and_delete_selected_torrents)
             menu.addAction(remove_del_act)
-        menu.addSeparator()
         menu.addAction("Delete", self.delete_selected)
         try:
             menu.exec(self.tree.viewport().mapToGlobal(position))
@@ -9697,8 +9707,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'speed_graph'):
             has_active_dl = any(t.status == "Downloading" for t in self.tasks) or global_speed > 0
             self.speed_graph.set_downloads_active(has_active_dl)
-            if has_active_dl:
-                self.speed_graph.add_sample(global_speed)
+            if has_active_dl or any(v > 0.0 for v in self.speed_graph.history):
+                self.speed_graph.add_sample(global_speed if has_active_dl else 0.0)
             
         # Update top-level batch folders
         for i in range(self.tree.topLevelItemCount()):
