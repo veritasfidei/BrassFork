@@ -4,7 +4,7 @@
   <p>A desktop BitTorrent client and download manager forked from <a href="https://github.com/billysams21/SilverSpoon">SilverSpoon</a>, with native support for <code>.torrent</code> files, <code>magnet:</code> links, direct HTTP/HTTPS downloads, and file hosts like FuckingFast, DataNodes, FileKeeper, and BZZHR.</p>
   <p>
     <a href="https://github.com/veritasfidei/BrassFork/releases">
-      <img src="https://img.shields.io/badge/release-v1.0.4-d4a24c?style=for-the-badge" alt="Release v1.0.4" />
+      <img src="https://img.shields.io/badge/release-v1.0.4.1-d4a24c?style=for-the-badge" alt="Release v1.0.4" />
     </a>
     <a href="LICENSE">
       <img src="https://img.shields.io/badge/license-GPL--3.0-22c55e?style=for-the-badge" alt="License GPL-3.0" />
