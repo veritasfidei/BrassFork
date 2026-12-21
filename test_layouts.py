@@ -145,5 +145,14 @@ class TestLayoutManager(unittest.TestCase):
             spec = tm.resolve_theme(theme_name)
             self.assertIn("QPushButton#dockPopoutBtn", spec["qss"], f"{theme_name} missing dockPopoutBtn")
 
+    def test_preset_descriptions_respect_torrent_details_flag(self):
+        for name in lm.list_preset_names():
+            desc_without = lm.get_preset_description(name, include_torrent_details=False)
+            desc_with = lm.get_preset_description(name, include_torrent_details=True)
+            self.assertTrue(desc_without, f"{name} missing base description")
+            self.assertNotIn("Torrent Details", desc_without, f"{name} base description should omit Torrent Details")
+            self.assertIn("Torrent Details", desc_with, f"{name} with-torrent-details description should mention Torrent Details")
+            self.assertNotEqual(desc_without, desc_with)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

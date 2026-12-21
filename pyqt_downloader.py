@@ -849,7 +849,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.3"
-INTERNAL_BUILD_NUMBER = 66
+INTERNAL_BUILD_NUMBER = 67
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -3469,9 +3469,10 @@ def save_history(tasks):
 class LayoutThumbnailWidget(QWidget):
     """Minimal theme-aware wireframe preview of a layout preset."""
 
-    def __init__(self, preset_name, parent=None):
+    def __init__(self, preset_name, parent=None, include_torrent_details=False):
         super().__init__(parent)
         self.preset_name = preset_name
+        self.include_torrent_details = bool(include_torrent_details)
         self.setFixedSize(92, 58)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
@@ -3490,33 +3491,59 @@ class LayoutThumbnailWidget(QWidget):
         painter.setBrush(QBrush(bg))
         painter.drawRoundedRect(1, 1, w - 2, h - 2, 5, 5)
 
-        def block(rx, ry, rw, rh, highlight=False):
-            fill = QColor(accent.red(), accent.green(), accent.blue(), 65) if highlight else panel
-            pen = QPen(accent if highlight else border, 1)
+        def block(rx, ry, rw, rh, highlight=False, subtle_accent=False):
+            if highlight:
+                fill = QColor(accent.red(), accent.green(), accent.blue(), 65)
+                pen = QPen(accent, 1)
+            elif subtle_accent:
+                fill = QColor(accent.red(), accent.green(), accent.blue(), 28)
+                pen = QPen(QColor(accent.red(), accent.green(), accent.blue(), 160), 1)
+            else:
+                fill = panel
+                pen = QPen(border, 1)
             painter.setPen(pen)
             painter.setBrush(QBrush(fill))
             painter.drawRoundedRect(int(rx), int(ry), int(rw), int(rh), 3, 3)
 
         p = self.preset_name
-        if p == "Modern Sidebar":
-            block(5, 5, 25, 22)              # Ingest
-            block(5, 30, 25, 13)             # Telemetry
-            block(33, 5, 54, 38, True)       # Queue Hero
-            block(5, 46, 82, 7)              # Controls
-        elif p == "Classic Bento":
-            block(5, 5, 52, 16)              # Ingest
-            block(60, 5, 27, 16)             # Telemetry
-            block(5, 24, 82, 19, True)       # Queue
-            block(5, 46, 82, 7)              # Controls
-        elif p == "Command Center":
-            block(5, 5, 21, 38)              # Ingest
-            block(29, 5, 34, 38, True)       # Queue
-            block(66, 5, 21, 38)             # Telemetry
-            block(5, 46, 82, 7)              # Controls
-        else:  # Compact Focus
-            block(5, 5, 58, 38, True)        # Queue Hero
-            block(66, 5, 21, 38)             # Tabbed Side
-            block(5, 46, 82, 7)              # Controls
+        if self.include_torrent_details:
+            if p == "Modern Sidebar":
+                block(5, 5, 25, 18)          # Ingest
+                block(5, 25, 25, 12)         # Telemetry
+                block(33, 5, 54, 32, True)   # Queue Hero
+            elif p == "Classic Bento":
+                block(5, 5, 52, 13)          # Ingest
+                block(60, 5, 27, 13)         # Telemetry
+                block(5, 20, 82, 17, True)   # Queue
+            elif p == "Command Center":
+                block(5, 5, 21, 32)          # Ingest
+                block(29, 5, 34, 32, True)   # Queue
+                block(66, 5, 21, 32)         # Telemetry
+            else:  # Compact Focus
+                block(5, 5, 58, 32, True)    # Queue Hero
+                block(66, 5, 21, 32)         # Tabbed Side
+            block(5, 39, 82, 6)              # Controls
+            block(5, 47, 82, 6, subtle_accent=True)  # Bottom Torrent Details
+        else:
+            if p == "Modern Sidebar":
+                block(5, 5, 25, 22)          # Ingest
+                block(5, 30, 25, 13)         # Telemetry
+                block(33, 5, 54, 38, True)   # Queue Hero
+                block(5, 46, 82, 7)          # Controls
+            elif p == "Classic Bento":
+                block(5, 5, 52, 16)          # Ingest
+                block(60, 5, 27, 16)         # Telemetry
+                block(5, 24, 82, 19, True)   # Queue
+                block(5, 46, 82, 7)          # Controls
+            elif p == "Command Center":
+                block(5, 5, 21, 38)          # Ingest
+                block(29, 5, 34, 38, True)   # Queue
+                block(66, 5, 21, 38)         # Telemetry
+                block(5, 46, 82, 7)          # Controls
+            else:  # Compact Focus
+                block(5, 5, 58, 38, True)    # Queue Hero
+                block(66, 5, 21, 38)         # Tabbed Side
+                block(5, 46, 82, 7)          # Controls
 
 
 class AppearanceSetupDialog(ThemedModalDialog):
@@ -3549,8 +3576,12 @@ class AppearanceSetupDialog(ThemedModalDialog):
             else layout_manager.DEFAULT_PRESET
         )
 
-        self.setMinimumSize(660, 540)
-        self.resize(700, 585)
+        self.include_torrent_details_in_layouts = bool(
+            main_window.settings.get("include_torrent_details_in_layouts", False)
+        )
+
+        self.setMinimumSize(740, 580)
+        self.resize(790, 650)
 
         outer = self.body_layout
         outer.setContentsMargins(18, 14, 18, 16)
@@ -3589,6 +3620,8 @@ class AppearanceSetupDialog(ThemedModalDialog):
 
         theme_grid = QGridLayout()
         theme_grid.setSpacing(8)
+        theme_grid.setColumnStretch(0, 1)
+        theme_grid.setColumnStretch(1, 1)
         self._theme_group = QButtonGroup(self)
         self._theme_group.setExclusive(True)
 
@@ -3647,40 +3680,50 @@ class AppearanceSetupDialog(ThemedModalDialog):
         body_l.addWidget(layout_hdr)
 
         layout_grid = QGridLayout()
-        layout_grid.setSpacing(8)
+        layout_grid.setSpacing(10)
+        layout_grid.setColumnStretch(0, 1)
+        layout_grid.setColumnStretch(1, 1)
         self._layout_group = QButtonGroup(self)
         self._layout_group.setExclusive(True)
         self._thumbs = []
 
+        include_td = self.include_torrent_details_in_layouts
+        card_min_h = 114 if include_td else 96
+
         for idx, pname in enumerate(layout_manager.list_preset_names()):
-            pspec = layout_manager.LAYOUT_PRESETS[pname]
             btn = QPushButton()
             btn.setObjectName("setupCard")
             btn.setCheckable(True)
             btn.setChecked(pname == self.selected_layout)
-            btn.setMinimumHeight(82)
+            btn.setMinimumHeight(card_min_h)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
             card_l = QHBoxLayout(btn)
-            card_l.setContentsMargins(10, 8, 10, 8)
-            card_l.setSpacing(10)
+            card_l.setContentsMargins(12, 10, 12, 10)
+            card_l.setSpacing(12)
 
-            thumb = LayoutThumbnailWidget(pname, btn)
+            thumb = LayoutThumbnailWidget(pname, btn, include_torrent_details=include_td)
             self._thumbs.append(thumb)
-            card_l.addWidget(thumb)
+            card_l.addWidget(thumb, alignment=Qt.AlignmentFlag.AlignTop)
 
             text_col = QVBoxLayout()
-            text_col.setSpacing(3)
+            text_col.setContentsMargins(0, 0, 0, 0)
+            text_col.setSpacing(4)
             plbl = QLabel(pname)
             plbl.setStyleSheet("font-size: 13px; font-weight: 700; background: transparent;")
             plbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            dlbl = QLabel(pspec.get("description", ""))
+            desc_text = layout_manager.get_preset_description(
+                pname, include_torrent_details=include_td
+            )
+            dlbl = QLabel(desc_text)
             dlbl.setObjectName("statLabel")
             dlbl.setWordWrap(True)
+            dlbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+            dlbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
             dlbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             text_col.addWidget(plbl)
-            text_col.addWidget(dlbl)
-            text_col.addStretch()
+            text_col.addWidget(dlbl, stretch=1)
             card_l.addLayout(text_col, stretch=1)
 
             btn.clicked.connect(lambda checked=False, p=pname: self._preview_layout(p))

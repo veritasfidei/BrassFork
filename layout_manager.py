@@ -87,7 +87,8 @@ DEFAULT_PRESET = "Modern Sidebar"
 # and initial panel visibility.
 LAYOUT_PRESETS: Dict[str, Dict] = {
     "Modern Sidebar": {
-        "description": "Sleek left sidebar with Ingest & Live Telemetry, full-height Queue hero, Action Controls, and bottom Torrent Details.",
+        "description": "Sleek left sidebar with Ingest & Live Telemetry, full-height Queue hero, and Action Controls.",
+        "description_with_torrent_details": "Sleek left sidebar with Ingest & Live Telemetry, full-height Queue hero, Action Controls, and bottom Torrent Details.",
         "areas": {
             "ingest": "left",
             "telemetry": "left",
@@ -127,7 +128,8 @@ LAYOUT_PRESETS: Dict[str, Dict] = {
         },
     },
     "Classic Bento": {
-        "description": "Original horizontal top Bento header (Ingest left, Telemetry right) over the Queue, Action Controls, and bottom Torrent Details.",
+        "description": "Original horizontal top Bento header (Ingest left, Telemetry right) over the Queue and Action Controls.",
+        "description_with_torrent_details": "Original horizontal top Bento header (Ingest left, Telemetry right) over the Queue, Action Controls, and bottom Torrent Details.",
         "areas": {
             "ingest": "top",
             "telemetry": "top",
@@ -167,7 +169,8 @@ LAYOUT_PRESETS: Dict[str, Dict] = {
         },
     },
     "Command Center": {
-        "description": "Widescreen 3-column workstation: Ingest left, Queue center, Live Telemetry right, Action Controls & Torrent Details bottom.",
+        "description": "Widescreen 3-column workstation: Ingest left, Queue center, Live Telemetry right, and Action Controls bottom.",
+        "description_with_torrent_details": "Widescreen 3-column workstation: Ingest left, Queue center, Live Telemetry right, Action Controls, and bottom Torrent Details.",
         "areas": {
             "ingest": "left",
             "telemetry": "right",
@@ -206,7 +209,8 @@ LAYOUT_PRESETS: Dict[str, Dict] = {
         },
     },
     "Compact Focus": {
-        "description": "Queue-first minimal layout: Ingest & Telemetry tabbed on the right, Action Controls & Torrent Details bottom.",
+        "description": "Queue-first minimal layout: Ingest & Telemetry tabbed on the right, with Action Controls on the bottom.",
+        "description_with_torrent_details": "Queue-first minimal layout: Ingest & Telemetry tabbed on the right, with Action Controls and bottom Torrent Details.",
         "areas": {
             "ingest": "right",
             "telemetry": "right",
@@ -454,3 +458,11 @@ def get_first_boot_dialog_sequence(settings: Dict) -> List[str]:
     if not settings.get("first_launch_setup_done", False):
         seq.append("appearance_setup")
     return seq
+
+
+def get_preset_description(preset_name: str, include_torrent_details: bool = False) -> str:
+    """Return the layout preset description matching whether Torrent Details is enabled in built-in layouts."""
+    spec = LAYOUT_PRESETS.get(preset_name) or LAYOUT_PRESETS[DEFAULT_PRESET]
+    if include_torrent_details:
+        return spec.get("description_with_torrent_details") or spec.get("description", "")
+    return spec.get("description", "")
