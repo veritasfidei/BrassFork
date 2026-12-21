@@ -368,6 +368,13 @@ class BackendRegistry:
     def torrent_backend(self) -> DownloadBackend:
         return self._backends[BackendType.TORRENT]
 
+    @property
+    def torrent_engine(self) -> Optional[Any]:
+        tb = self._backends.get(BackendType.TORRENT)
+        if tb is None:
+            return None
+        return getattr(tb, "_engine", None) or getattr(tb, "engine", None)
+
     def get(self, backend_type: str) -> DownloadBackend:
         return self._backends.get(backend_type, self._backends[BackendType.HTTP])
 

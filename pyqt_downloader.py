@@ -855,6 +855,8 @@ from torrent_engine import (
     get_windows_explorer_context_menu_status,
     register_windows_explorer_context_menu,
     register_windows_torrent_associations,
+    extract_magnet_info_hash,
+    resolve_existing_save_dir_from_info,
     resolve_post_process_status,
     sanitize_torrent_settings,
     unregister_windows_explorer_context_menu,
@@ -871,7 +873,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.4"
-INTERNAL_BUILD_NUMBER = 77
+INTERNAL_BUILD_NUMBER = 78
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -4157,6 +4159,7 @@ class CreateTorrentDialog(ThemedModalDialog):
                     out_path,
                     save_dir,
                     total_bytes=int(res.get("total_bytes") or 0),
+                    info_hash=info_hash,
                 )
 
     def _on_failed(self, err_msg: str):
@@ -8473,7 +8476,13 @@ class MainWindow(QMainWindow):
             self._active_create_torrent_dialog = None
             dispose_dialog(dlg)
 
-    def add_created_torrent_for_seeding(self, torrent_path: str, save_dir: str, total_bytes: int = 0) -> bool:
+    def add_created_torrent_for_seeding(
+        self,
+        torrent_path: str,
+        save_dir: str,
+        total_bytes: int = 0,
+        info_hash: str = "",
+    ) -> bool:
         if not torrent_path or not os.path.isfile(torrent_path):
             return False
         if not self._ensure_bittorrent_ready_for_ingest():
@@ -8484,11 +8493,16 @@ class MainWindow(QMainWindow):
         # subfolder, and mark seed_mode so libtorrent seeds the already-hashed files immediately.
         task.save_dir = os.path.normpath(save_dir)
         task.filepath = os.path.normpath(os.path.join(task.save_dir, task.filename))
+        if info_hash:
+            task.info_hash = info_hash.strip().lower()
         task.seed_mode = True
         if total_bytes > 0:
             task.total_bytes = int(total_bytes)
             task.downloaded_bytes = int(total_bytes)
             task.progress = 100.0
+        eng = self._get_torrent_engine()
+        if eng is not None and hasattr(eng, "cache_torrent_file"):
+            eng.cache_torrent_file(torrent_path, info_hash=task.info_hash, uid=task.uid)
         task.pause_flag = False
         task.cancel_flag = False
         task.status = "Seeding"
@@ -8520,9 +8534,38 @@ class MainWindow(QMainWindow):
     def _add_single_torrent_source(self, source: str, save_dir: str) -> bool:
         cleaned = _normalize_ingest_source(source)
         low = cleaned.lower()
+        eng = self._get_torrent_engine()
         if low.startswith("magnet:?"):
             display_name = parse_torrent_display_name(cleaned)
+            mag_ih = extract_magnet_info_hash(cleaned)
             task = DownloadTask(cleaned, save_dir, folder_name=display_name)
+            if mag_ih:
+                task.info_hash = mag_ih
+            # If BrassFork already cached metadata for this info hash, resolve existing files
+            # on disk immediately so partial or complete data recovers without fetching metadata.
+            cached_tf = (
+                eng.get_cached_torrent_path_for_task(cleaned)
+                if (eng is not None and hasattr(eng, "get_cached_torrent_path_for_task"))
+                else None
+            )
+            if cached_tf and os.path.isfile(cached_tf):
+                try:
+                    cached_info = inspect_torrent_file(cached_tf, save_dir=save_dir)
+                    if cached_info.get("name"):
+                        task.folder_name = cached_info["name"]
+                        task.filename = cached_info["name"]
+                    if cached_info.get("info_hash"):
+                        task.info_hash = cached_info["info_hash"]
+                    if cached_info.get("total_size"):
+                        task.total_bytes = int(cached_info["total_size"])
+                    resolved_dir, _all_exact, matched_bytes, _tbytes = resolve_existing_save_dir_from_info(
+                        cached_info, save_dir, task.save_dir
+                    )
+                    if matched_bytes > 0 or _all_exact:
+                        task.save_dir = resolved_dir
+                        task.filepath = os.path.normpath(os.path.join(task.save_dir, task.filename))
+                except Exception:
+                    pass
             if self.settings.get("auto_start_on_add", True):
                 task.pause_flag = False
                 task.cancel_flag = False
@@ -8568,6 +8611,16 @@ class MainWindow(QMainWindow):
         task.filename = folder_name
         task.info_hash = info.get("info_hash", "")
         task.selected_files = selected_indices
+        # Check whether complete or partial files already exist under save_dir (nested, direct, or parent)
+        # so re-adding a .torrent recovers existing progress instead of starting a fresh download.
+        resolved_dir, _all_exact, matched_bytes, _tbytes = resolve_existing_save_dir_from_info(
+            info, save_dir, task.save_dir
+        )
+        if matched_bytes > 0 or _all_exact:
+            task.save_dir = resolved_dir
+            task.filepath = os.path.normpath(os.path.join(task.save_dir, task.filename))
+        if eng is not None and hasattr(eng, "cache_torrent_file"):
+            eng.cache_torrent_file(cleaned, info_hash=task.info_hash, uid=task.uid)
         if selected_indices is not None:
             sel_set = set(selected_indices)
             task.total_bytes = sum(
