@@ -302,6 +302,23 @@ def build_libtorrent_settings_pack(
         "connections_limit": max_conns,
         "download_rate_limit": dl_rate,
         "upload_rate_limit": ul_rate,
+        "active_downloads": -1,
+        "active_seeds": -1,
+        "active_limit": -1,
+        "stop_tracker_timeout": 1,
+        # Cap libtorrent 2.x disk/mmap RAM usage on Windows so multi-GB torrents
+        # do not balloon BrassFork's process working set.
+        "disk_io_read_mode": 0,   # disable_os_cache (no mmap read bloat)
+        "disk_io_write_mode": 0,  # disable_os_cache (normal writes, no mmap write bloat)
+        "max_queued_disk_bytes": 8 * 1024 * 1024,
+        "checking_mem_usage": 128,
+        "send_buffer_watermark": 512 * 1024,
+        "send_buffer_low_watermark": 10 * 1024,
+        "send_buffer_watermark_factor": 50,
+        "max_out_request_queue": 500,
+        "file_pool_size": 40,
+        "aio_threads": 4,
+        "hashing_threads": 2,
     }
 
     # Proxy configuration (DNS leak prevention enabled by default)
@@ -637,6 +654,95 @@ def safe_delete_torrent_payload(task: Any) -> int:
     return deleted_files
 
 
+def _flag_is_set(flags_val: Any, mask_val: Any) -> bool:
+    """Safely test a bitflag across both Python int and libtorrent 2.x torrent_flags_t."""
+    if not mask_val:
+        return False
+    try:
+        return bool(flags_val & mask_val)
+    except Exception:
+        pass
+    try:
+        return bool(int(flags_val) & int(mask_val))
+    except Exception:
+        return False
+
+
+def _clear_flag(flags_val: Any, mask_val: Any) -> Any:
+    """Safely clear a bitflag across both Python int and libtorrent 2.x torrent_flags_t."""
+    if not mask_val:
+        return flags_val
+    try:
+        return flags_val & (~mask_val)
+    except Exception:
+        pass
+    try:
+        return int(flags_val) & (~int(mask_val))
+    except Exception:
+        return flags_val
+
+
+def _set_flag(flags_val: Any, mask_val: Any) -> Any:
+    """Safely set a bitflag across both Python int and libtorrent 2.x torrent_flags_t."""
+    if not mask_val:
+        return flags_val
+    try:
+        return flags_val | mask_val
+    except Exception:
+        pass
+    try:
+        return int(flags_val) | int(mask_val)
+    except Exception:
+        return flags_val
+
+
+def cleanup_empty_task_folder(save_dir: str, base_save_dir: str) -> bool:
+    """Remove empty subdirectories inside save_dir and save_dir itself if strictly inside base_save_dir.
+
+    Never deletes base_save_dir itself, filesystem roots, home directories, or symlinks/junctions.
+    Returns True if save_dir itself was removed.
+    """
+    raw_save = (save_dir or "").strip()
+    raw_base = (base_save_dir or "").strip()
+    if not raw_save or not raw_base or "\x00" in raw_save or "\x00" in raw_base:
+        return False
+    if not os.path.isdir(raw_save) or not os.path.isdir(raw_base):
+        return False
+    if _is_reparse_or_symlink(raw_save) or _is_reparse_or_symlink(raw_base):
+        return False
+
+    resolved_base = os.path.realpath(raw_base)
+    resolved_save = os.path.realpath(raw_save)
+    home_dir = os.path.realpath(os.path.expanduser("~"))
+    if resolved_save == home_dir or os.path.dirname(resolved_save) == resolved_save:
+        return False
+    if not _is_strictly_inside(resolved_base, resolved_save):
+        return False
+
+    # Remove any nested empty directories bottom-up first
+    for dirpath, _dirnames, _filenames in os.walk(resolved_save, topdown=False, followlinks=False):
+        if _is_reparse_or_symlink(dirpath):
+            continue
+        if dirpath == resolved_save:
+            continue
+        if not _is_strictly_inside(resolved_base, dirpath):
+            continue
+        try:
+            if not os.listdir(dirpath):
+                os.rmdir(dirpath)
+        except OSError:
+            pass
+
+    # Remove save_dir itself if now completely empty
+    try:
+        if not os.listdir(resolved_save):
+            os.rmdir(resolved_save)
+            return True
+    except OSError:
+        pass
+    return False
+
+
 def _truncate_iface(name: str, max_len: int = 12) -> str:
     clean = (name or "").strip()
     if len(clean) <= max_len:
@@ -753,6 +859,7 @@ class TorrentEngine:
         self._last_periodic_resume = time.monotonic()
         self._banned_ips: set = set()
         self._first_last_uids: set = set()
+        self._paused_uids: set = set()
 
     def _load_libtorrent(self) -> Any:
         if self._lt is not None:
@@ -784,7 +891,17 @@ class TorrentEngine:
                 lt_module=lt,
                 download_limit_mb_s=self._bandwidth_limit_mb_s,
             )
-            self._session = lt.session(pack)
+            # Prefer standard POSIX/file disk I/O over mmap_disk_io on libtorrent 2.x
+            # when exposed by the Python binding so multi-GB torrents stay low-RAM.
+            _sess = None
+            if hasattr(lt, "session_params") and hasattr(lt, "posix_disk_io_constructor"):
+                try:
+                    _sp = lt.session_params(pack)
+                    _sp.disk_io_constructor = lt.posix_disk_io_constructor
+                    _sess = lt.session(_sp)
+                except Exception:
+                    _sess = None
+            self._session = _sess if _sess is not None else lt.session(pack)
             self._stop_event.clear()
             self._worker_thread = threading.Thread(
                 target=self._session_loop,
@@ -872,12 +989,12 @@ class TorrentEngine:
         if hasattr(atp, "flags"):
             try:
                 if auto_managed_flag:
-                    atp.flags &= ~auto_managed_flag
+                    atp.flags = _clear_flag(atp.flags, auto_managed_flag)
                 if paused_flag:
-                    if getattr(task, "pause_flag", False):
-                        atp.flags |= paused_flag
+                    if getattr(task, "pause_flag", False) or getattr(task, "uid", "") in self._paused_uids:
+                        atp.flags = _set_flag(atp.flags, paused_flag)
                     else:
-                        atp.flags &= ~paused_flag
+                        atp.flags = _clear_flag(atp.flags, paused_flag)
             except Exception:
                 pass
 
@@ -918,17 +1035,40 @@ class TorrentEngine:
             if existing is not None and existing.is_valid():
                 try:
                     task.pause_flag = False
-                    self._disable_auto_managed(existing)
-                    tflags = getattr(self._lt, "torrent_flags", None)
-                    paused_flag = getattr(tflags, "paused", 0)
-                    if paused_flag and hasattr(existing, "unset_flags"):
+                    self._paused_uids.discard(uid)
+                    if hasattr(existing, "clear_error"):
                         try:
-                            existing.unset_flags(paused_flag)
+                            existing.clear_error()
                         except Exception:
                             pass
+                    self._disable_auto_managed(existing)
+                    tflags = getattr(self._lt, "torrent_flags", None)
+                    for flag_name in ("paused", "stop_when_ready", "upload_mode"):
+                        fl = getattr(tflags, flag_name, 0)
+                        if fl and hasattr(existing, "unset_flags"):
+                            try:
+                                existing.unset_flags(fl)
+                            except Exception:
+                                pass
                     existing.resume()
+                    # Wake trackers & DHT immediately after long pauses so peers reconnect right away
+                    if hasattr(existing, "force_reannounce"):
+                        try:
+                            existing.force_reannounce()
+                        except Exception:
+                            pass
+                    if hasattr(existing, "force_dht_announce"):
+                        try:
+                            existing.force_dht_announce()
+                        except Exception:
+                            pass
                     self._request_resume_save(existing)
-                    task.status = "Downloading"
+                    try:
+                        st_now = existing.status()
+                        has_meta = bool(getattr(st_now, "has_metadata", True))
+                    except Exception:
+                        has_meta = True
+                    task.status = "Downloading" if has_meta else "Fetching Metadata..."
                     return True
                 except Exception as exc:
                     task.status = "Error"
@@ -937,6 +1077,7 @@ class TorrentEngine:
 
             try:
                 task.pause_flag = False
+                self._paused_uids.discard(uid)
                 atp = self._build_add_params(self._lt, task)
                 handle = self._session.add_torrent(atp)
                 self._disable_auto_managed(handle)
@@ -978,7 +1119,12 @@ class TorrentEngine:
                 handle.set_flags(paused_flag)
             except Exception:
                 pass
-        handle.pause()
+        try:
+            handle.pause()
+        except Exception:
+            pass
+        # Strip auto_managed a second time after pause() in case libtorrent re-asserted it
+        self._disable_auto_managed(handle)
 
     def _is_handle_paused(self, st: Any) -> bool:
         """Check paused state across both libtorrent 1.x (.paused) and 2.x (.flags & paused)."""
@@ -988,27 +1134,27 @@ class TorrentEngine:
         paused_flag = getattr(tflags, "paused", 0)
         if paused_flag:
             st_flags = getattr(st, "flags", 0)
-            try:
-                if int(st_flags) & int(paused_flag):
-                    return True
-            except Exception:
-                pass
+            if _flag_is_set(st_flags, paused_flag):
+                return True
         return False
 
     def pause_task(self, task: Any) -> None:
+        uid = getattr(task, "uid", "")
         task.pause_flag = True
         task.speed = 0.0
         task.upload_speed = 0.0
-        if getattr(task, "status", "") not in ("Cancelled", "Completed", "Extracted"):
+        if getattr(task, "status", "") not in ("Cancelled", "Completed", "Completed ✓", "Extracted"):
             task.status = "Paused"
         with self._lock:
-            handle = self._handles.get(getattr(task, "uid", ""))
+            if uid:
+                self._paused_uids.add(uid)
+            handle = self._handles.get(uid)
             if handle is not None and handle.is_valid():
                 try:
                     self._enforce_pause_handle(handle)
                     self._request_resume_save(handle)
                 except Exception as exc:
-                    logging.warning("Error pausing torrent %s: %s", task.uid, exc)
+                    logging.warning("Error pausing torrent %s: %s", uid, exc)
 
     def cancel_task(self, task: Any) -> None:
         self.remove_task(task, delete_files=False)
@@ -1057,7 +1203,7 @@ class TorrentEngine:
                 return False
             try:
                 st = handle.status()
-                return bool(getattr(st, "is_seeding", False)) and not bool(getattr(st, "paused", False))
+                return bool(getattr(st, "is_seeding", False)) and not self._is_handle_paused(st)
             except Exception:
                 return False
 
@@ -1065,6 +1211,8 @@ class TorrentEngine:
         uid = getattr(task, "uid", "")
         removed_live = False
         with self._lock:
+            self._paused_uids.discard(uid)
+            self._first_last_uids.discard(uid)
             handle = self._handles.pop(uid, None)
             self._tasks_by_uid.pop(uid, None)
             if handle is not None:
@@ -1079,8 +1227,28 @@ class TorrentEngine:
                     except Exception as exc:
                         logging.warning("Error removing torrent %s: %s", uid, exc)
 
-        if delete_files and not removed_live:
-            safe_delete_torrent_payload(task)
+        if delete_files:
+            save_dir = getattr(task, "save_dir", "") or ""
+            base_save_dir = getattr(task, "base_save_dir", "") or ""
+            if not removed_live:
+                safe_delete_torrent_payload(task)
+                cleanup_empty_task_folder(save_dir, base_save_dir)
+            else:
+                # libtorrent removes files asynchronously on its disk thread; clean up leftover
+                # torrent subfolder and empty task folder once disk unlinks finish.
+                def _deferred_folder_cleanup():
+                    for delay in (0.35, 1.0, 2.5):
+                        time.sleep(delay)
+                        try:
+                            safe_delete_torrent_payload(task)
+                        except Exception:
+                            pass
+                        try:
+                            if cleanup_empty_task_folder(save_dir, base_save_dir):
+                                return
+                        except Exception:
+                            pass
+                threading.Thread(target=_deferred_folder_cleanup, daemon=True).start()
 
         resume_path = self._resume_file_path(uid)
         try:
@@ -1252,9 +1420,22 @@ class TorrentEngine:
                         task.total_bytes = total_wanted
                     task.peers = int(getattr(st, "num_peers", 0))
                     task.seeds = int(getattr(st, "num_seeds", 0))
+                    num_comp = int(getattr(st, "num_complete", -1))
+                    num_incomp = int(getattr(st, "num_incomplete", -1))
+                    task.total_seeds = num_comp if num_comp >= 0 else 0
+                    task.total_peers = num_incomp if num_incomp >= 0 else 0
                     all_dl = max(1, int(getattr(st, "all_time_download", task.downloaded_bytes) or 0))
                     all_ul = int(getattr(st, "all_time_upload", 0) or 0)
+                    task.uploaded_bytes = all_ul
                     task.ratio = round(all_ul / all_dl, 3) if task.downloaded_bytes > 0 else 0.0
+                    task.availability = float(getattr(st, "distributed_copies", 0.0) or 0.0)
+                    task.current_tracker = str(getattr(st, "current_tracker", "") or "")
+                    added_t = getattr(st, "added_time", 0)
+                    if added_t and not getattr(task, "added_on", 0.0):
+                        task.added_on = float(added_t)
+                    comp_t = getattr(st, "completed_time", 0)
+                    if comp_t:
+                        task.completed_on = float(comp_t)
 
                     ih = _format_info_hash(st)
                     if ih:
@@ -1264,14 +1445,26 @@ class TorrentEngine:
                     if name and (not task.filename or task.filename.startswith("magnet:")):
                         task.filename = name
 
+                    # Respect explicit resume/start intent: when the UI or scheduler queues a
+                    # paused torrent back to "Pending" with pause_flag=False, never clobber
+                    # "Pending" back to "Paused" before download_manager dispatches start_task().
+                    if task.status == "Pending" and not getattr(task, "pause_flag", False):
+                        self._paused_uids.discard(uid)
+                        continue
+
+                    tflags = getattr(self._lt, "torrent_flags", None)
+                    auto_managed_flag = getattr(tflags, "auto_managed", 0)
+                    st_flags = getattr(st, "flags", 0)
                     is_paused = self._is_handle_paused(st)
-                    if getattr(task, "pause_flag", False) and not is_paused:
-                        # Defensive guard against legacy fastresume files or external auto-manage ticks
-                        try:
-                            self._enforce_pause_handle(handle)
-                            is_paused = True
-                        except Exception:
-                            pass
+                    want_paused = bool(getattr(task, "pause_flag", False)) or (uid in self._paused_uids)
+                    if want_paused:
+                        # Never allow a user-paused torrent to auto-resume under any circumstance
+                        if (not is_paused) or _flag_is_set(st_flags, auto_managed_flag) or dl_bps > 0 or ul_bps > 0:
+                            try:
+                                self._enforce_pause_handle(handle)
+                            except Exception:
+                                pass
+                        is_paused = True
                     if is_paused:
                         task.speed = 0.0
                         task.upload_speed = 0.0
@@ -1395,11 +1588,11 @@ class TorrentEngine:
                     except Exception:
                         pass
 
-                st_flags = int(getattr(st, "flags", 0) or 0)
-                seq_flag = int(getattr(tflags, "sequential_download", 0) or 0)
-                super_flag = int(getattr(tflags, "super_seeding", 0) or 0)
-                details["sequential"] = bool(st_flags & seq_flag) if seq_flag else bool(getattr(st, "sequential_download", False))
-                details["super_seeding"] = bool(st_flags & super_flag) if super_flag else bool(getattr(st, "super_seeding", False))
+                st_flags = getattr(st, "flags", 0)
+                seq_flag = getattr(tflags, "sequential_download", 0)
+                super_flag = getattr(tflags, "super_seeding", 0)
+                details["sequential"] = _flag_is_set(st_flags, seq_flag) if seq_flag else bool(getattr(st, "sequential_download", False))
+                details["super_seeding"] = _flag_is_set(st_flags, super_flag) if super_flag else bool(getattr(st, "super_seeding", False))
 
                 if self._is_handle_paused(st):
                     details["state_str"] = "Paused"

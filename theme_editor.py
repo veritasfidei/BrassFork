@@ -315,7 +315,7 @@ MOOD_SEEDS = DARK_MOOD_SEEDS
 
 # Organized Advanced tab token groups
 ADVANCED_TOKEN_GROUPS: List[Tuple[str, List[Tuple[str, str]]]] = [
-    ("Window & Surfaces", [
+    ("Window &amp; Surfaces", [
         ("window_bg", "Window Base"),
         ("surface", "Card Surface"),
         ("surface_solid", "Dialog / Solid Surface"),
@@ -327,7 +327,7 @@ ADVANCED_TOKEN_GROUPS: List[Tuple[str, List[Tuple[str, str]]]] = [
         ("menubar_bg", "Menu Bar / Title Fill"),
         ("tooltip_bg", "Tooltip Fill"),
     ]),
-    ("Borders & Dividers", [
+    ("Borders &amp; Dividers", [
         ("border", "Card / Panel Border"),
         ("border_hover", "Hover / Focus Border"),
         ("menubar_border", "Menu Bar Divider"),
@@ -337,7 +337,7 @@ ADVANCED_TOKEN_GROUPS: List[Tuple[str, List[Tuple[str, str]]]] = [
         ("tooltip_border", "Tooltip Border"),
         ("indicator_border", "Checkbox Border"),
     ]),
-    ("Text & Readability", [
+    ("Text &amp; Readability", [
         ("text", "Primary Text"),
         ("text_secondary", "Secondary Text"),
         ("text_muted", "Muted / Caption Text"),
@@ -346,7 +346,7 @@ ADVANCED_TOKEN_GROUPS: List[Tuple[str, List[Tuple[str, str]]]] = [
         ("tooltip_text", "Tooltip Text"),
         ("speed", "Speed Readout"),
     ]),
-    ("Accents, Buttons & Selection", [
+    ("Accents, Buttons &amp; Selection", [
         ("accent", "Primary Accent"),
         ("accent_bg", "Primary Button Fill"),
         ("accent_hover", "Primary Button Hover"),
@@ -581,6 +581,156 @@ def delete_custom_theme(
 
 
 # ---------------------------------------------------------------------------
+# Staged Manage-Themes & Design Change Helpers (Headless / Unit-Testable)
+# ---------------------------------------------------------------------------
+
+def theme_spec_fingerprint(spec: Dict[str, Any]) -> str:
+    """Return a canonical JSON fingerprint of the user-editable design fields of a theme spec."""
+    if not isinstance(spec, dict):
+        return "{}"
+    bg = spec.get("background") or {}
+    payload = {
+        "base": str(spec.get("base", "Dark")),
+        "button_style": str(spec.get("button_style") or detect_button_style(spec)),
+        "colors": {str(k): str(v) for k, v in sorted((spec.get("colors") or {}).items())},
+        "background": {
+            "image": str(bg.get("image", "")),
+            "resolved_image": str(bg.get("resolved_image", "")),
+            "fit": str(bg.get("fit", "cover")),
+            "opacity": round(float(bg.get("opacity", 0.50)), 4),
+            "scrim_color": str(bg.get("scrim_color", "")),
+            "scrim_opacity": round(float(bg.get("scrim_opacity", 0.45)), 4),
+        },
+        "qss_extra": str(spec.get("qss_extra", "")),
+        "qss_file": str(spec.get("qss_file", "")),
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+def apply_staged_manage_ops_to_catalog(
+    catalog: List[Dict[str, Any]],
+    ops: List[Tuple[str, ...]],
+) -> List[Dict[str, Any]]:
+    """Replay staged Manage Themes operations in memory without mutating disk.
+
+    Supported ops:
+      - ("duplicate", src_name, dst_name)
+      - ("rename", old_name, new_name)
+      - ("delete", target_name)
+    """
+    entries: List[Dict[str, Any]] = [copy.deepcopy(e) for e in catalog]
+    for op in ops:
+        if not op:
+            continue
+        kind = op[0]
+        if kind == "duplicate" and len(op) >= 3:
+            src_name, dst_name = op[1], op[2]
+            src_entry = next((e for e in entries if e["name"] == src_name), None)
+            if src_entry is None or any(e["name"] == dst_name for e in entries):
+                continue
+            dup = copy.deepcopy(src_entry)
+            dup["name"] = dst_name
+            dup["is_protected"] = False
+            dup["kind"] = "user"
+            dup["staged"] = "duplicated"
+            entries.append(dup)
+        elif kind == "rename" and len(op) >= 3:
+            old_name, new_name = op[1], op[2]
+            if any(e["name"] == new_name for e in entries):
+                continue
+            for e in entries:
+                if e["name"] == old_name and not e.get("is_protected", False):
+                    e["name"] = new_name
+                    e["staged"] = "renamed"
+                    break
+        elif kind == "delete" and len(op) >= 2:
+            target_name = op[1]
+            entries = [
+                e for e in entries
+                if not (e["name"] == target_name and not e.get("is_protected", False))
+            ]
+
+    protected = [e for e in entries if e.get("is_protected", False)]
+    custom = sorted(
+        [e for e in entries if not e.get("is_protected", False)],
+        key=lambda e: e["name"].lower(),
+    )
+    return protected + custom
+
+
+def resolve_staged_theme_name(
+    name: str,
+    ops: List[Tuple[str, ...]],
+) -> Optional[str]:
+    """Return what `name` becomes after replaying `ops` (or None if deleted)."""
+    current: Optional[str] = name
+    for op in ops:
+        if not op or current is None:
+            continue
+        kind = op[0]
+        if kind == "rename" and len(op) >= 3 and op[1] == current:
+            current = op[2]
+        elif kind == "delete" and len(op) >= 2 and op[1] == current:
+            current = None
+    return current
+
+
+def resolve_source_theme_on_disk(
+    name: str,
+    ops: List[Tuple[str, ...]],
+) -> str:
+    """Trace a staged theme name backwards through `ops` to find its backing on-disk theme."""
+    current = name
+    for op in reversed(ops):
+        if not op:
+            continue
+        kind = op[0]
+        if kind == "rename" and len(op) >= 3 and op[2] == current:
+            current = op[1]
+        elif kind == "duplicate" and len(op) >= 3 and op[2] == current:
+            current = op[1]
+    return current
+
+
+def commit_staged_manage_ops(
+    ops: List[Tuple[str, ...]],
+    active_theme_name: str,
+    user_dir: Optional[str] = None,
+) -> Tuple[Optional[str], List[str]]:
+    """Commit staged Manage Themes operations to disk in order.
+
+    Returns `(active_override, errors)` where `active_override` is the new theme name
+    if the active theme was renamed or deleted (falling back to "Dark"), or None if unchanged.
+    """
+    current_active = active_theme_name
+    active_changed = False
+    errors: List[str] = []
+
+    for op in ops:
+        if not op:
+            continue
+        kind = op[0]
+        try:
+            if kind == "duplicate" and len(op) >= 3:
+                duplicate_theme(op[1], op[2], user_dir=user_dir)
+            elif kind == "rename" and len(op) >= 3:
+                rename_custom_theme(op[1], op[2], user_dir=user_dir)
+                if current_active == op[1]:
+                    current_active = op[2]
+                    active_changed = True
+            elif kind == "delete" and len(op) >= 2:
+                if delete_custom_theme(op[1], user_dir=user_dir):
+                    if current_active == op[1]:
+                        current_active = "Dark"
+                        active_changed = True
+        except Exception as exc:
+            label = op[1] if len(op) >= 2 else kind
+            errors.append(f"{label}: {exc}")
+
+    return (current_active if active_changed else None), errors
+
+
+# ---------------------------------------------------------------------------
 # PyQt6 Interactive Theme Studio Dialog
 # ---------------------------------------------------------------------------
 
@@ -775,6 +925,11 @@ if _HAS_PYQT6:
             self._advanced_dirty = False
             self._last_preview_ms = 25.0
             self._mood_buttons: List[QPushButton] = []
+            self._staged_manage_ops: List[Tuple[str, ...]] = []
+            self._loaded_base_name: str = ""
+            self._loaded_base_fingerprint: str = ""
+            self._design_dirty: bool = False
+            self._name_manually_edited: bool = False
 
             self._preview_timer = QTimer(self)
             self._preview_timer.setSingleShot(True)
@@ -796,13 +951,16 @@ if _HAS_PYQT6:
 
             top_grid.addWidget(QLabel("Start from theme:"), 0, 0)
             self.base_combo = QComboBox()
+            self.base_combo.setToolTip("Choose an existing theme to use as your starting point.")
             self._populate_base_combo(select_name=self._orig_theme_name)
             self.base_combo.currentTextChanged.connect(self._on_base_combo_changed)
             top_grid.addWidget(self.base_combo, 0, 1)
 
             top_grid.addWidget(QLabel("Save as name:"), 0, 2)
             self.name_input = QLineEdit()
+            self.name_input.setToolTip("Name for your custom theme when saved.")
             self.name_input.setPlaceholderText("My Custom Theme")
+            self.name_input.textEdited.connect(self._on_name_manually_edited)
             top_grid.addWidget(self.name_input, 0, 3)
             layout.addLayout(top_grid)
 
@@ -844,14 +1002,48 @@ if _HAS_PYQT6:
             footer.addStretch()
 
             cancel_btn = QPushButton("Cancel")
+            cancel_btn.setToolTip("Discard unsaved theme changes and close Theme Studio.")
             cancel_btn.clicked.connect(self.reject)
             footer.addWidget(cancel_btn)
 
             self.save_btn = QPushButton("Save && Apply")
+            self.save_btn.setToolTip("Save your theme and Manage Themes changes, and apply them immediately.")
             self.save_btn.setObjectName("primaryBtn")
             self.save_btn.clicked.connect(self._on_save_clicked)
             footer.addWidget(self.save_btn)
             layout.addLayout(footer)
+
+        def _on_name_manually_edited(self, _text: str):
+            if not self._syncing:
+                self._name_manually_edited = True
+
+        def _effective_catalog(self) -> List[Dict[str, Any]]:
+            return apply_staged_manage_ops_to_catalog(get_theme_catalog(), self._staged_manage_ops)
+
+        def _effective_theme_names(self) -> List[str]:
+            return [entry["name"] for entry in self._effective_catalog()]
+
+        def _has_design_changes(self) -> bool:
+            if self._design_dirty or self._name_manually_edited:
+                return True
+            if not self._loaded_base_fingerprint:
+                return False
+            return theme_spec_fingerprint(self._working_spec) != self._loaded_base_fingerprint
+
+        def _update_manage_pending_banner(self):
+            lbl = getattr(self, "manage_pending_lbl", None)
+            if lbl is None:
+                return
+            count = len(self._staged_manage_ops)
+            if count > 0:
+                noun = "change" if count == 1 else "changes"
+                lbl.setText(
+                    f"{count} pending {noun} — click Save && Apply to commit, or Cancel to discard."
+                )
+                lbl.setVisible(True)
+            else:
+                lbl.setText("")
+                lbl.setVisible(False)
 
         def _populate_base_combo(self, select_name: Optional[str] = None):
             was_syncing = self._syncing
@@ -859,7 +1051,7 @@ if _HAS_PYQT6:
             try:
                 current = select_name or self.base_combo.currentText()
                 self.base_combo.clear()
-                for name in list_theme_names():
+                for name in self._effective_theme_names():
                     self.base_combo.addItem(name)
                 idx = self.base_combo.findText(current)
                 if idx >= 0:
@@ -890,7 +1082,7 @@ if _HAS_PYQT6:
 
             hint = QLabel(
                 "Pick a Dark or Light tone and a single Primary Accent to auto-build a cohesive theme "
-                "in real time, or pick a Quick Mood. Fine-tune individual tokens anytime in Advanced."
+                "in real time, or pick a Quick Mood. Fine-tune individual colors anytime in Advanced."
             )
             hint.setWordWrap(True)
             v.addWidget(hint)
@@ -904,10 +1096,12 @@ if _HAS_PYQT6:
             tone_row = QHBoxLayout()
             tone_row.setSpacing(6)
             self.dark_tone_btn = QPushButton("Dark")
+            self.dark_tone_btn.setToolTip("Build a dark color palette around your selected accent color.")
             self.dark_tone_btn.setCheckable(True)
             self.dark_tone_btn.setMinimumHeight(28)
             self.dark_tone_btn.clicked.connect(lambda: self._on_tone_toggled(False))
             self.light_tone_btn = QPushButton("Light")
+            self.light_tone_btn.setToolTip("Build a light color palette around your selected accent color.")
             self.light_tone_btn.setCheckable(True)
             self.light_tone_btn.setMinimumHeight(28)
             self.light_tone_btn.clicked.connect(lambda: self._on_tone_toggled(True))
@@ -921,7 +1115,7 @@ if _HAS_PYQT6:
             self.accent_swatch.clicked.connect(self._on_accent_picked)
             core_grid.addWidget(self.accent_swatch, 1, 1)
 
-            self.smart_match_cb = QCheckBox("Auto-match background & surfaces")
+            self.smart_match_cb = QCheckBox("Auto-match background && surfaces")
             self.smart_match_cb.setChecked(True)
             self.smart_match_cb.setToolTip(
                 "Automatically harmonizes window background, cards, and tint from your Primary Accent"
@@ -973,7 +1167,7 @@ if _HAS_PYQT6:
             bg_grid.setHorizontalSpacing(10)
             bg_grid.setVerticalSpacing(8)
 
-            bg_grid.addWidget(QLabel("Background Tint / Scrim"), 0, 0)
+            bg_grid.addWidget(QLabel("Background Tint"), 0, 0)
             self.scrim_swatch = _ColorSwatchButton("#071118", allow_alpha=False)
             self.scrim_swatch.clicked.connect(self._on_scrim_color_picked)
             bg_grid.addWidget(self.scrim_swatch, 0, 1, 1, 2)
@@ -1006,6 +1200,7 @@ if _HAS_PYQT6:
             pick_wp_btn.clicked.connect(self._on_pick_wallpaper)
             wp_row.addWidget(pick_wp_btn)
             clear_wp_btn = QPushButton("Clear")
+            clear_wp_btn.setToolTip("Remove the background wallpaper image from this theme.")
             clear_wp_btn.clicked.connect(self._on_clear_wallpaper)
             wp_row.addWidget(clear_wp_btn)
             bg_grid.addLayout(wp_row, 4, 1, 1, 2)
@@ -1075,18 +1270,22 @@ if _HAS_PYQT6:
             btn_col.setSpacing(8)
 
             self.mgr_edit_btn = QPushButton("Edit in Studio")
+            self.mgr_edit_btn.setToolTip("Load the selected theme into Basic and Advanced for editing.")
             self.mgr_edit_btn.clicked.connect(self._on_manage_edit)
             btn_col.addWidget(self.mgr_edit_btn)
 
             self.mgr_dup_btn = QPushButton("Duplicate...")
+            self.mgr_dup_btn.setToolTip("Stage an editable copy of the selected theme(s) (saved when you click Save & Apply).")
             self.mgr_dup_btn.clicked.connect(self._on_manage_duplicate)
             btn_col.addWidget(self.mgr_dup_btn)
 
             self.mgr_rename_btn = QPushButton("Rename...")
+            self.mgr_rename_btn.setToolTip("Stage a new name for the selected custom theme (saved when you click Save & Apply).")
             self.mgr_rename_btn.clicked.connect(self._on_manage_rename)
             btn_col.addWidget(self.mgr_rename_btn)
 
             self.mgr_delete_btn = QPushButton("Delete Theme")
+            self.mgr_delete_btn.setToolTip("Stage deletion of the selected custom theme(s) (applied when you click Save & Apply).")
             self.mgr_delete_btn.setObjectName("dangerBtn")
             self.mgr_delete_btn.clicked.connect(self._on_manage_delete)
             btn_col.addWidget(self.mgr_delete_btn)
@@ -1100,6 +1299,12 @@ if _HAS_PYQT6:
             btn_col.addStretch()
             body.addLayout(btn_col)
             v.addLayout(body, stretch=1)
+
+            self.manage_pending_lbl = QLabel("")
+            self.manage_pending_lbl.setWordWrap(True)
+            self.manage_pending_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #f59e0b;")
+            self.manage_pending_lbl.setVisible(False)
+            v.addWidget(self.manage_pending_lbl)
 
             self.manage_detail_lbl = QLabel("")
             self.manage_detail_lbl.setWordWrap(True)
@@ -1124,7 +1329,9 @@ if _HAS_PYQT6:
         def _load_base_theme(self, theme_name: str, preview: bool = True):
             self._syncing = True
             try:
-                spec = copy.deepcopy(resolve_theme(theme_name))
+                disk_name = resolve_source_theme_on_disk(theme_name, self._staged_manage_ops)
+                spec = copy.deepcopy(resolve_theme(disk_name))
+                spec["name"] = theme_name
                 spec["button_style"] = detect_button_style(spec)
                 self._working_spec = spec
                 protected = get_protected_theme_names()
@@ -1133,10 +1340,14 @@ if _HAS_PYQT6:
                 else:
                     self.name_input.setText(theme_name)
                 self._sync_controls_from_spec()
+                self._loaded_base_name = theme_name
+                self._loaded_base_fingerprint = theme_spec_fingerprint(self._working_spec)
+                self._design_dirty = False
+                self._name_manually_edited = False
             finally:
                 self._syncing = False
             if preview:
-                self._schedule_live_preview()
+                self._schedule_live_preview(mark_dirty=False)
 
         def _update_preview_strip(self):
             c = self._working_spec.get("colors", {})
@@ -1409,12 +1620,13 @@ if _HAS_PYQT6:
         # --- Manage Themes Tab Actions ---
 
         def _refresh_manage_list(self, select_name: Optional[str] = None):
-            catalog = get_theme_catalog()
-            active_name = (
+            catalog = self._effective_catalog()
+            base_active = (
                 self.main_window.settings.get("theme", "Dark")
                 if self.main_window is not None and hasattr(self.main_window, "settings")
                 else self._orig_theme_name
             )
+            active_name = resolve_staged_theme_name(base_active, self._staged_manage_ops) or "Dark"
             prev_items = self.manage_list.selectedItems()
             prev_name = select_name or (
                 prev_items[0].data(Qt.ItemDataRole.UserRole)["name"] if prev_items else None
@@ -1428,7 +1640,8 @@ if _HAS_PYQT6:
                     badge = "Built-in" if entry.get("is_protected") else "Custom"
                     active_tag = "  •  Active" if entry["name"] == active_name else ""
                     wp_tag = "  •  Wallpaper" if entry["has_wallpaper"] else ""
-                    item = QListWidgetItem(f"{entry['name']}   [{badge}]{wp_tag}{active_tag}")
+                    staged_tag = "  •  Pending" if entry.get("staged") else ""
+                    item = QListWidgetItem(f"{entry['name']}   [{badge}]{wp_tag}{active_tag}{staged_tag}")
                     item.setData(Qt.ItemDataRole.UserRole, entry)
                     self.manage_list.addItem(item)
                     if prev_name and entry["name"] == prev_name:
@@ -1438,6 +1651,7 @@ if _HAS_PYQT6:
                     self.manage_list.setCurrentRow(selected_row)
             finally:
                 self.manage_list.blockSignals(False)
+            self._update_manage_pending_banner()
             self._on_manage_selection_changed()
 
         def _selected_manage_entries(self) -> List[Dict[str, Any]]:
@@ -1520,49 +1734,49 @@ if _HAS_PYQT6:
             entries = self._selected_manage_entries()
             if not entries:
                 return
+            existing = set(self._effective_theme_names())
+            protected = get_protected_theme_names()
             if len(entries) == 1:
                 src_name = entries[0]["name"]
-                default_name = self._next_unique_copy_name(src_name, set(list_theme_names()))
+                default_name = self._next_unique_copy_name(src_name, existing)
                 new_name, ok = QInputDialog.getText(
                     self,
                     "Duplicate Theme",
-                    f"Create an editable copy of '{src_name}' named:",
+                    f"Create an editable copy of '{src_name}' named (applied on Save && Apply):",
                     text=default_name,
                 )
                 if not ok or not new_name.strip():
                     return
-                try:
-                    duplicate_theme(src_name, new_name.strip())
-                except Exception as exc:
-                    QMessageBox.warning(self, "Could Not Duplicate Theme", str(exc))
+                clean_new = new_name.strip()
+                if clean_new in protected:
+                    QMessageBox.warning(
+                        self,
+                        "Reserved Theme Name",
+                        f"'{clean_new}' is a built-in theme name. Please choose a different name.",
+                    )
                     return
-                last_created = new_name.strip()
+                if clean_new in existing:
+                    QMessageBox.warning(
+                        self,
+                        "Theme Already Exists",
+                        f"A theme named '{clean_new}' already exists.",
+                    )
+                    return
+                self._staged_manage_ops.append(("duplicate", src_name, clean_new))
+                last_created = clean_new
             else:
-                existing = set(list_theme_names())
                 created: List[str] = []
-                errors: List[str] = []
                 for entry in entries:
                     src_name = entry["name"]
                     target = self._next_unique_copy_name(src_name, existing)
-                    try:
-                        duplicate_theme(src_name, target)
-                        existing.add(target)
-                        created.append(target)
-                    except Exception as exc:
-                        errors.append(f"{src_name}: {exc}")
-                if errors:
-                    QMessageBox.warning(
-                        self,
-                        "Some Themes Could Not Be Duplicated",
-                        "\n".join(errors),
-                    )
+                    self._staged_manage_ops.append(("duplicate", src_name, target))
+                    existing.add(target)
+                    created.append(target)
                 if not created:
                     return
                 last_created = created[-1]
 
-            if self._on_themes_changed_fn:
-                self._on_themes_changed_fn(None)
-            self._populate_base_combo(select_name=last_created)
+            self._populate_base_combo(select_name=self.base_combo.currentText())
             self._refresh_manage_list(select_name=last_created)
 
         def _on_manage_rename(self):
@@ -1573,25 +1787,37 @@ if _HAS_PYQT6:
             new_name, ok = QInputDialog.getText(
                 self,
                 "Rename Custom Theme",
-                f"Enter a new name for '{old_name}':",
+                f"Enter a new name for '{old_name}' (applied on Save && Apply):",
                 text=old_name,
             )
             if not ok or not new_name.strip() or new_name.strip() == old_name:
                 return
             clean_new = new_name.strip()
-            try:
-                rename_custom_theme(old_name, clean_new)
-            except Exception as exc:
-                QMessageBox.warning(self, "Could Not Rename Theme", str(exc))
+            if clean_new in get_protected_theme_names():
+                QMessageBox.warning(
+                    self,
+                    "Reserved Theme Name",
+                    f"'{clean_new}' is a built-in theme name. Please choose a different name.",
+                )
+                return
+            if clean_new in set(self._effective_theme_names()):
+                QMessageBox.warning(
+                    self,
+                    "Theme Already Exists",
+                    f"A theme named '{clean_new}' already exists.",
+                )
                 return
 
-            active_override = None
-            if self._orig_theme_name == old_name:
-                self._orig_theme_name = clean_new
-                active_override = clean_new
-            if self._on_themes_changed_fn:
-                self._on_themes_changed_fn(active_override)
-            self._populate_base_combo(select_name=clean_new)
+            self._staged_manage_ops.append(("rename", old_name, clean_new))
+            if self._loaded_base_name == old_name:
+                self._loaded_base_name = clean_new
+                if not self._name_manually_edited:
+                    self._syncing = True
+                    try:
+                        self.name_input.setText(clean_new)
+                    finally:
+                        self._syncing = False
+            self._populate_base_combo(select_name=self._loaded_base_name)
             self._refresh_manage_list(select_name=clean_new)
 
         def _on_manage_delete(self):
@@ -1602,12 +1828,18 @@ if _HAS_PYQT6:
 
             protected_skipped = len(entries) - len(deletable)
             if len(deletable) == 1:
-                prompt = f"Permanently delete custom theme '{deletable[0]['name']}' from your user themes folder?"
+                prompt = (
+                    f"Mark custom theme '{deletable[0]['name']}' for deletion?\n\n"
+                    "It will be permanently removed when you click Save & Apply (or kept if you Cancel)."
+                )
             else:
                 names_preview = ", ".join(e["name"] for e in deletable[:6])
                 if len(deletable) > 6:
                     names_preview += f", and {len(deletable) - 6} more"
-                prompt = f"Permanently delete {len(deletable)} custom themes ({names_preview}) from your user themes folder?"
+                prompt = (
+                    f"Mark {len(deletable)} custom themes ({names_preview}) for deletion?\n\n"
+                    "They will be permanently removed when you click Save & Apply (or kept if you Cancel)."
+                )
             if protected_skipped > 0:
                 prompt += f"\n\n({protected_skipped} selected built-in theme(s) are protected and will not be removed.)"
 
@@ -1622,28 +1854,14 @@ if _HAS_PYQT6:
                 return
 
             deleted_names: set = set()
-            errors: List[str] = []
             for entry in deletable:
                 tname = entry["name"]
-                try:
-                    if delete_custom_theme(tname):
-                        deleted_names.add(tname)
-                except Exception as exc:
-                    errors.append(f"{tname}: {exc}")
+                self._staged_manage_ops.append(("delete", tname))
+                deleted_names.add(tname)
 
-            if errors:
-                QMessageBox.warning(self, "Could Not Delete Some Themes", "\n".join(errors))
-
-            active_override = None
-            if self._orig_theme_name in deleted_names:
-                self._orig_theme_name = "Dark"
-                active_override = "Dark"
-            if self._on_themes_changed_fn:
-                self._on_themes_changed_fn(active_override)
-            if active_override and self.main_window is not None:
-                self.main_window.switch_theme("Dark", force=True)
+            if self._loaded_base_name in deleted_names and not self._has_design_changes():
                 self._load_base_theme("Dark", preview=False)
-            self._populate_base_combo()
+            self._populate_base_combo(select_name=self._loaded_base_name)
             self._refresh_manage_list()
 
         def _on_open_user_folder(self):
@@ -1656,8 +1874,10 @@ if _HAS_PYQT6:
 
         # --- Live Preview, Save & Cancel ---
 
-        def _schedule_live_preview(self, background_only: bool = False, live_drag: bool = False):
+        def _schedule_live_preview(self, background_only: bool = False, live_drag: bool = False, mark_dirty: bool = True):
             self._has_unsaved_preview = True
+            if mark_dirty:
+                self._design_dirty = True
             # If any queued update needs full QSS, don't downgrade it to background_only
             if not background_only:
                 self._pending_bg_only = False
@@ -1692,29 +1912,69 @@ if _HAS_PYQT6:
                 self._last_preview_ms = (self._last_preview_ms * 0.5) + (elapsed_ms * 0.5)
 
         def _on_save_clicked(self):
-            name = self.name_input.text().strip()
-            if not name:
-                QMessageBox.warning(self, "Theme Name Required", "Please enter a name for your theme.")
-                return
-            if name in get_protected_theme_names():
-                QMessageBox.warning(
-                    self,
-                    "Reserved Theme Name",
-                    f"'{name}' is a built-in theme. Please choose a different name "
-                    "so built-in themes stay intact.",
+            self._preview_timer.stop()
+            has_design_changes = self._has_design_changes()
+            has_manage_ops = bool(self._staged_manage_ops)
+
+            # Validate custom theme name BEFORE committing staged ops if we will save a design
+            save_name = self.name_input.text().strip()
+            if has_design_changes:
+                if not save_name:
+                    QMessageBox.warning(self, "Theme Name Required", "Please enter a name for your theme.")
+                    return
+                if save_name in get_protected_theme_names():
+                    QMessageBox.warning(
+                        self,
+                        "Reserved Theme Name",
+                        f"'{save_name}' is a built-in theme. Please choose a different name "
+                        "so built-in themes stay intact.",
+                    )
+                    return
+
+            # 1. Commit any staged Manage Themes operations (duplicate / rename / delete)
+            active_override = None
+            if has_manage_ops:
+                active_override, errors = commit_staged_manage_ops(
+                    self._staged_manage_ops,
+                    active_theme_name=self._orig_theme_name,
                 )
+                self._staged_manage_ops.clear()
+                if errors:
+                    QMessageBox.warning(
+                        self,
+                        "Some Theme Changes Could Not Be Applied",
+                        "\n".join(errors),
+                    )
+                if active_override:
+                    self._orig_theme_name = active_override
+                if self._on_themes_changed_fn:
+                    self._on_themes_changed_fn(active_override)
+
+            # 2. Save custom theme ONLY when the user actually edited the design (or typed a new name)
+            if has_design_changes:
+                try:
+                    save_custom_theme_spec(save_name, self._working_spec)
+                except Exception as exc:
+                    QMessageBox.warning(self, "Could Not Save Theme", str(exc))
+                    return
+                self._saved_theme_name = save_name
+                self._on_saved_fn(save_name)
+                self.accept()
                 return
-            try:
-                save_custom_theme_spec(name, self._working_spec)
-            except Exception as exc:
-                QMessageBox.warning(self, "Could Not Save Theme", str(exc))
-                return
-            self._saved_theme_name = name
-            self._on_saved_fn(name)
+
+            # 3. No design changes: apply the selected/updated theme without creating a duplicate copy
+            available = set(list_theme_names())
+            target_theme = self._loaded_base_name or self._orig_theme_name
+            if target_theme not in available:
+                target_theme = active_override if (active_override in available) else "Dark"
+            self._saved_theme_name = target_theme
+            if target_theme != self._orig_theme_name or self._has_unsaved_preview or active_override:
+                self._on_saved_fn(target_theme)
             self.accept()
 
         def reject(self):
             self._preview_timer.stop()
+            self._staged_manage_ops.clear()
             if self._saved_theme_name is None and self._has_unsaved_preview and self.main_window is not None:
                 self.main_window.switch_theme(self._orig_theme_name, force=True)
             super().reject()
@@ -1762,10 +2022,12 @@ if _HAS_PYQT6:
             footer = QHBoxLayout()
             footer.addStretch()
             later_btn = QPushButton("Maybe Later")
+            later_btn.setToolTip("Close this intro without opening Theme Studio.")
             later_btn.clicked.connect(self.reject)
             footer.addWidget(later_btn)
 
             open_btn = QPushButton("Open Theme Studio")
+            open_btn.setToolTip("Open Theme Studio to customize colors, button styles, and wallpapers.")
             open_btn.setObjectName("primaryBtn")
             open_btn.clicked.connect(self._on_open_clicked)
             footer.addWidget(open_btn)

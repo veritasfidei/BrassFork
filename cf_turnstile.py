@@ -204,6 +204,187 @@ def _set_taskbar_hidden_win32(hidden=True):
         pass
 
 
+class _Win32BrowserJob:
+    """Win32 Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so BrassFork's
+    Chromium process tree vanishes instantaneously on exit or crash without ever
+    touching the user's personal Chrome/Edge browsers."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._handle = None
+        if sys.platform == "win32":
+            self._handle = self._create_job()
+
+    @staticmethod
+    def _create_job():
+        if sys.platform != "win32":
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.windll.kernel32
+            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+            k32.CreateJobObjectW.restype = wintypes.HANDLE
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                return None
+
+            class _IO_COUNTERS(ctypes.Structure):
+                _fields_ = [(n, ctypes.c_uint64) for n in (
+                    "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                    "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+                )]
+
+            class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                    ("IoInfo", _IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+            JobObjectExtendedLimitInformation = 9
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            k32.SetInformationJobObject.argtypes = [
+                wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+            ]
+            k32.SetInformationJobObject.restype = wintypes.BOOL
+            k32.SetInformationJobObject(
+                job, JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info)
+            )
+            return job
+        except Exception:
+            return None
+
+    def assign_pid(self, pid: int) -> bool:
+        if sys.platform != "win32" or not pid:
+            return False
+        with self._lock:
+            if not self._handle:
+                self._handle = self._create_job()
+            job = self._handle
+        if not job:
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.windll.kernel32
+            PROCESS_SET_QUOTA = 0x0100
+            PROCESS_TERMINATE = 0x0001
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            k32.AssignProcessToJobObject.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            proc = k32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, False, int(pid))
+            if not proc:
+                return False
+            try:
+                return bool(k32.AssignProcessToJobObject(job, proc))
+            finally:
+                k32.CloseHandle(proc)
+        except Exception:
+            return False
+
+    def terminate_all(self) -> None:
+        if sys.platform != "win32":
+            return
+        with self._lock:
+            job = self._handle
+            self._handle = None
+        if not job:
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.windll.kernel32
+            k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            k32.TerminateJobObject.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            k32.TerminateJobObject(job, 0)
+            k32.CloseHandle(job)
+        except Exception:
+            pass
+
+
+def _terminate_pid_tree_fast(pid: int, wait: bool = False) -> None:
+    """Terminate a Chromium PID and its child processes immediately without PowerShell."""
+    if not pid:
+        return
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.windll.kernel32
+            PROCESS_TERMINATE = 0x0001
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            k32.TerminateProcess.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            proc = k32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+            if proc:
+                try:
+                    k32.TerminateProcess(proc, 1)
+                finally:
+                    k32.CloseHandle(proc)
+        except Exception:
+            pass
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            cmd = ["taskkill", "/F", "/T", "/PID", str(int(pid))]
+            if wait:
+                subprocess.run(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    creationflags=creationflags,
+                )
+            else:
+                subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creationflags,
+                )
+        except Exception:
+            pass
+    else:
+        try:
+            os.kill(int(pid), 9)
+        except Exception:
+            pass
+
+
+class SolverAborted(Exception):
+    """Raised when a single task is paused or cancelled during CAPTCHA resolution."""
+
+
 class TurnstileSolver:
     MAX_ATTEMPTS = 2
     # Extra time the user gets once the window is shown for a check that
@@ -230,6 +411,9 @@ class TurnstileSolver:
         self._cookies = None
         self._stop_requested = False
         self._init_lock = threading.Lock()
+        self._pid_lock = threading.Lock()
+        self._active_pids = set()
+        self._win32_job = _Win32BrowserJob()
         self._idle_close_task = None
 
     def _ensure_loop(self):
@@ -255,6 +439,29 @@ class TurnstileSolver:
         self._ensure_loop()
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         return future.result()
+
+    def _is_aborted(self, should_stop=None) -> bool:
+        if self._stop_requested:
+            return True
+        if should_stop is not None:
+            try:
+                return bool(should_stop())
+            except Exception:
+                return False
+        return False
+
+    def _check_aborted(self, should_stop=None) -> None:
+        if self._is_aborted(should_stop):
+            raise SolverAborted("Task paused or cancelled during CAPTCHA resolution.")
+
+    async def _sleep_interruptible(self, seconds: float, should_stop=None, step: float = 0.25) -> None:
+        remaining = float(seconds)
+        while remaining > 0:
+            self._check_aborted(should_stop)
+            chunk = min(step, remaining)
+            await asyncio.sleep(chunk)
+            remaining -= chunk
+        self._check_aborted(should_stop)
 
     def _extract_browser_pid(self, browser):
         """Extract the Chromium OS process ID across nodriver versions."""
@@ -356,6 +563,11 @@ class TurnstileSolver:
                         "--disable-background-timer-throttling",
                     ],
                 )
+                _bpid = self._extract_browser_pid(self._browser)
+                if _bpid:
+                    with self._pid_lock:
+                        self._active_pids.add(_bpid)
+                    self._win32_job.assign_pid(_bpid)
                 self._tab = await self._browser.get("about:blank")
                 await self._tab.send(cdp.page.add_script_to_evaluate_on_new_document(
                     """(() => {
@@ -516,7 +728,8 @@ class TurnstileSolver:
         if self._notify:
             self._notify(False)
 
-    async def _resolve_fuckingfast_async(self, link, tab):
+    async def _resolve_fuckingfast_async(self, link, tab, should_stop=None):
+        self._check_aborted(should_stop)
         file_id = link.split("/")[-1].split("#")[0]
         challenge_state = await tab.evaluate(
             "JSON.stringify({token:window.turnstileToken||"
@@ -542,8 +755,7 @@ class TurnstileSolver:
                 # time for the user to click an interactive check.
                 wait = self.TOKEN_TIMEOUT + (self.USER_SOLVE_TIME if last else 0)
                 for i in range(wait):
-                    if self._stop_requested:
-                        raise RuntimeError("Solver stopped while waiting for token.")
+                    self._check_aborted(should_stop)
                     try:
                         raw = await asyncio.wait_for(tab.evaluate(
                             "JSON.stringify(window.turnstileToken || "
@@ -563,17 +775,19 @@ class TurnstileSolver:
                             break
                     if i % 5 == 0:
                         logger.info("TurnstileSolver (FuckingFast): waiting for token; attempt=%s elapsed=%ss", attempt + 1, i)
-                    await asyncio.sleep(1)
+                    await self._sleep_interruptible(1.0, should_stop)
                     
                 if isinstance(token, str) and len(token) > 20:
                     break
                     
                 if not last:
+                    self._check_aborted(should_stop)
                     logger.warning("TurnstileSolver (FuckingFast): no token yet; reloading with the window shown")
                     self._tab = None
                     tab = await self._navigate(link)
+                    self._check_aborted(should_stop)
                     await self._ask_user(tab)
-                    await asyncio.sleep(3)
+                    await self._sleep_interruptible(3.0, should_stop)
 
             if not isinstance(token, str) or len(token) <= 20:
                 waited = self.TOKEN_TIMEOUT * self.MAX_ATTEMPTS + self.USER_SOLVE_TIME
@@ -595,7 +809,9 @@ class TurnstileSolver:
             "bodyLen:t.length,bodyHead:t.substring(0,200)});})()"
         )
 
+        self._check_aborted(should_stop)
         raw = await tab.evaluate(fetch_js, await_promise=True, return_by_value=True)
+        self._check_aborted(should_stop)
 
         if isinstance(raw, dict):
             result = raw
@@ -672,7 +888,8 @@ class TurnstileSolver:
         })())
     """
 
-    async def _resolve_datanodes_async(self, link, tab):
+    async def _resolve_datanodes_async(self, link, tab, should_stop=None):
+        self._check_aborted(should_stop)
         direct_url = None
 
         def on_network_response(event: cdp.network.ResponseReceived):
@@ -696,12 +913,11 @@ class TurnstileSolver:
         captcha_since = None
         state = {}
         while not direct_url:
-            if self._stop_requested:
-                raise RuntimeError("Solver stopped while waiting for DataNodes download link.")
+            self._check_aborted(should_stop)
             now = asyncio.get_running_loop().time()
             if now > deadline:
                 break
-            await asyncio.sleep(1)
+            await self._sleep_interruptible(1.0, should_stop)
             try:
                 state = json.loads(await tab.evaluate(self._DATANODES_STEP_JS)) or {}
             except Exception:
@@ -754,7 +970,8 @@ class TurnstileSolver:
         })())
     """
 
-    async def _resolve_bzzhr_async(self, link, tab):
+    async def _resolve_bzzhr_async(self, link, tab, should_stop=None):
+        self._check_aborted(should_stop)
         # Cloudflare gets reveal_after seconds to clear on its own, then the
         # window is shown and the user gets USER_SOLVE_TIME more.
         reveal_after = max(10, self.TOKEN_TIMEOUT)
@@ -767,9 +984,8 @@ class TurnstileSolver:
         parsed = urllib.parse.urlparse(link)
         link_origin = f"{parsed.scheme}://{parsed.netloc}"
         while href is None:
-            if self._stop_requested:
-                raise RuntimeError("Solver stopped while waiting for the bzzhr.to page.")
-            await asyncio.sleep(1)
+            self._check_aborted(should_stop)
+            await self._sleep_interruptible(1.0, should_stop)
             now = loop.time()
             try:
                 state = json.loads(await tab.evaluate(self._BZZHR_STATE_JS)) or {}
@@ -804,6 +1020,7 @@ class TurnstileSolver:
                     "The bzzhr.to page has no download button. The file may have been removed, "
                     "or the page layout changed.")
         await self._user_done(tab)
+        self._check_aborted(should_stop)
         logger.info("TurnstileSolver (bzzhr): page ready; requesting download link")
 
         raw = await tab.evaluate(
@@ -819,35 +1036,53 @@ class TurnstileSolver:
                 "The link may have expired or the file is unavailable.")
         return urllib.parse.urljoin(link, result["hx"])
 
-    async def _resolve_direct_link_async(self, link, notify=None):
+    async def _resolve_direct_link_async(self, link, notify=None, should_stop=None):
+        # Bail out immediately before waiting for the browser lock if paused/cancelled.
+        self._check_aborted(should_stop)
         async with self._browser_lock:
+            self._check_aborted(should_stop)
             self._cancel_idle_close()
             self._notify, self._revealed = notify, False
             await self._ensure_browser()
+            self._check_aborted(should_stop)
             try:
                 logger.info("TurnstileSolver: resolving %s", link)
                 tab = await self._navigate(link)
+            except SolverAborted:
+                raise
             except Exception as e:
+                self._check_aborted(should_stop)
                 logger.error("TurnstileSolver: initial navigation failed: %s", e)
                 await self._close_browser()
                 await self._ensure_browser()
+                self._check_aborted(should_stop)
                 tab = await self._navigate(link)
 
-            await asyncio.sleep(2)
-
             try:
+                await self._sleep_interruptible(2.0, should_stop)
                 if "datanodes.to" in link.lower():
-                    direct_url = await self._resolve_datanodes_async(link, tab)
+                    direct_url = await self._resolve_datanodes_async(link, tab, should_stop=should_stop)
                 elif "bzzhr.to" in link.lower():
-                    direct_url = await self._resolve_bzzhr_async(link, tab)
+                    direct_url = await self._resolve_bzzhr_async(link, tab, should_stop=should_stop)
                 else:
-                    direct_url = await self._resolve_fuckingfast_async(link, tab)
+                    direct_url = await self._resolve_fuckingfast_async(link, tab, should_stop=should_stop)
+            except SolverAborted:
+                logger.info("TurnstileSolver: aborted resolution for paused/cancelled task: %s", link)
+                await self._close_extra_targets()
+                if self._tab is not None:
+                    try:
+                        await self._tab.get("about:blank")
+                    except Exception:
+                        pass
+                self._schedule_idle_close(15.0)
+                raise
             finally:
                 # Never leave the window on screen (a failure closes the browser).
                 if self._revealed and self._tab is not None:
                     await self._user_done(self._tab)
                 self._notify, self._revealed = None, False
 
+            self._check_aborted(should_stop)
             ua_raw = await tab.evaluate("JSON.stringify(navigator.userAgent)", return_by_value=True)
             user_agent = json.loads(ua_raw) if isinstance(ua_raw, str) else str(ua_raw)
 
@@ -867,16 +1102,22 @@ class TurnstileSolver:
             except Exception as e:
                 logger.warning("TurnstileSolver: could not clear tab after solve: %s", e)
             self._schedule_idle_close(15.0)
+            self._check_aborted(should_stop)
             return {"direct_url": direct_url, "cookies": cookies, "user_agent": user_agent}
 
-    def get_direct_link(self, link, notify=None):
+    def get_direct_link(self, link, notify=None, should_stop=None):
         """notify(True) is called when the window is shown because the user
         must complete the check, notify(False) once it's hidden again."""
-        return self._submit(self._resolve_with_cleanup(link, notify))
+        if self._is_aborted(should_stop):
+            raise SolverAborted("Task paused or cancelled before CAPTCHA resolution.")
+        return self._submit(self._resolve_with_cleanup(link, notify, should_stop=should_stop))
 
-    async def _resolve_with_cleanup(self, link, notify=None):
+    async def _resolve_with_cleanup(self, link, notify=None, should_stop=None):
         try:
-            return await self._resolve_direct_link_async(link, notify)
+            return await self._resolve_direct_link_async(link, notify, should_stop=should_stop)
+        except SolverAborted:
+            # Clean user pause/cancel: keep the healthy shared browser warm for other tasks.
+            raise
         except Exception:
             # Any failed resolution tears the browser down so a broken instance
             # is never reused — reuse was causing repeated browser re-spawns that
@@ -893,11 +1134,57 @@ class TurnstileSolver:
     def cookies(self):
         return self._cookies or {}
 
-    def stop(self):
+    def stop_immediate(self):
+        """Instantaneously terminate BrassFork's Chromium process tree (<5 ms) for app exit.
+        Skips graceful DevTools close and PowerShell WMI scans so Chromium windows vanish
+        simultaneously with BrassFork."""
+        self._stop_requested = True
+        browser = self._browser
+        self._browser = None
+        self._tab = None
+        pids = set()
+        bpid = self._extract_browser_pid(browser)
+        if bpid:
+            pids.add(bpid)
+        with self._pid_lock:
+            pids.update(self._active_pids)
+            self._active_pids.clear()
+        # 1. Instant Win32 Job termination kills main + renderer + GPU + crashpad children
+        try:
+            self._win32_job.terminate_all()
+        except Exception:
+            pass
+        # 2. Defense-in-depth direct process + tree kill (non-blocking)
+        for proc in (
+            getattr(browser, "_process", None),
+            getattr(getattr(browser, "config", None), "browser_process", None),
+        ):
+            if proc is not None:
+                try:
+                    if getattr(proc, "returncode", None) is None:
+                        proc.kill()
+                except Exception:
+                    pass
+        for pid in pids:
+            _terminate_pid_tree_fast(pid, wait=False)
+        loop = self._loop
+        self._loop = None
+        if loop is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except Exception:
+                pass
+
+    def stop(self, immediate: bool = False):
+        if immediate:
+            self.stop_immediate()
+            return
         self._stop_requested = True
         if self._browser is not None and self._loop is not None:
             try:
-                self._submit(self._stop_browser_async())
+                fut = self._submit(self._stop_browser_async())
+                if fut is not None and hasattr(fut, "result"):
+                    fut.result(timeout=0.8)
             except Exception:
                 pass
         self._browser = None

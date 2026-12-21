@@ -2,6 +2,7 @@ import sys
 import os
 import gc
 import time
+from collections import OrderedDict
 import threading
 import re
 import subprocess
@@ -160,20 +161,20 @@ from PyQt6.QtWidgets import (
     QDockWidget, QTabWidget, QBoxLayout, QSystemTrayIcon, QScrollArea, QSplitter
 )
 from PyQt6.QtGui import (
-    QAction, QActionGroup, QDesktopServices, QIcon, QImage, QPixmap, QPixmapCache, QColor, QBrush, 
+    QAction, QActionGroup, QDesktopServices, QIcon, QImage, QImageReader, QPixmap, QPixmapCache, QColor, QBrush, 
     QKeySequence, QPalette, QPainter, QLinearGradient, QPen, QFont,
     QPainterPath
 )
 from PyQt6.QtCore import (
-    Qt, QTimer, QUrl, QEvent, QRectF, QSize, QPoint, QPointF, QDate,
-    QByteArray, pyqtSignal, pyqtProperty, QLockFile, QPropertyAnimation, QEasingCurve
+    Qt, QTimer, QUrl, QEvent, QEventLoop, QRect, QRectF, QSize, QPoint, QPointF, QDate,
+    QBuffer, QByteArray, QIODevice, QThread, pyqtSignal, pyqtProperty, QLockFile, QPropertyAnimation, QEasingCurve
 )
 from theme_styles import DARK_THEME_QSS, LIGHT_THEME_QSS
 import layout_manager
 import queue_manager
 from title_bar import (
     CustomTitleBar, FramelessResizeHelper, ThemedModalDialog, ThemedInfoDialog,
-    dispose_dialog,
+    dispose_dialog, build_titlebar_menubar_qss,
     TopMenuBackdropCoordinator, WindowAnimator, install_menu_fade,
 )
 from theme_manager import (
@@ -519,9 +520,42 @@ class ScheduleDot(QWidget):
             painter.drawEllipse(QRectF(cx - 0.6, cy - 0.8, 1.0, 1.0))
 
 
+_INDETERMINATE_PROGRESS_STATUSES = frozenset({
+    "Starting...",
+    "Solving CAPTCHA...",
+    "Waiting for you to solve CAPTCHA",
+    "Resolving Container...",
+    "Fetching Metadata...",
+})
+
+
+def clamp_progress(value) -> float:
+    """Clamp any percentage value strictly into [0.0, 100.0]."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if v != v:  # NaN guard
+        return 0.0
+    return min(100.0, max(0.0, v))
+
+
+def is_indeterminate_progress_status(status, progress: float = 0.0) -> bool:
+    """Return True when the progress cell should display an animated sweeping bar."""
+    if not isinstance(status, str):
+        return False
+    if status in _INDETERMINATE_PROGRESS_STATUSES or status.startswith("Waiting ("):
+        return True
+    if status in ("Extracting...", "Verifying...") and clamp_progress(progress) <= 0.0:
+        return True
+    return False
+
+
 class ModernTaskDelegate(QStyledItemDelegate):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._status_color_cache = {}
+        self._status_cache_theme_id = None
 
     def paint(self, painter: QPainter, option, index):
         painter.save()
@@ -556,43 +590,62 @@ class ModernTaskDelegate(QStyledItemDelegate):
                 is_dark = window_bg.lightness() < 128
 
                 w_tokens = get_active_theme().get("widgets", {})
-                if is_dark:
-                    if is_error:
-                        key, bg_a, bd_a, fb, fb_t = "status_error", 32, 145, "#ef4444", "#fca5a5"
-                    elif is_done:
-                        key, bg_a, bd_a, fb, fb_t = "status_done", 28, 145, "#22c55e", "#86efac"
-                    elif is_active:
-                        key, bg_a, bd_a, fb, fb_t = "status_active", 28, 145, "#0ea5e9", "#7dd3fc"
-                    elif is_paused:
-                        key, bg_a, bd_a, fb, fb_t = "status_paused", 24, 130, "#eab308", "#fde047"
-                    else:
-                        key, bg_a, bd_a, fb, fb_t = "status_idle", 24, 90, "#64748b", "#cbd5e1"
-                    base_hex = w_tokens.get(key, fb)
-                    bg_color = _qcolor(base_hex, fb, alpha_override=bg_a)
-                    border_color = _qcolor(base_hex, fb, alpha_override=bd_a)
-                    text_color = _qcolor(w_tokens.get(f"{key}_text", fb_t), fb_t)
+                theme_id = id(w_tokens)
+                if self._status_cache_theme_id != theme_id:
+                    self._status_color_cache.clear()
+                    self._status_cache_theme_id = theme_id
+                if is_error:
+                    status_kind = "error"
+                elif is_done:
+                    status_kind = "done"
+                elif is_active:
+                    status_kind = "active"
+                elif is_paused:
+                    status_kind = "paused"
                 else:
-                    # Light mode high-contrast text and solid legible backgrounds
-                    if is_error:
-                        bg_color = QColor(254, 242, 242)
-                        border_color = _qcolor(w_tokens.get("status_error"), "#f87171")
-                        text_color = _qcolor(w_tokens.get("status_error_text"), "#991b1b")
-                    elif is_done:
-                        bg_color = QColor(240, 253, 244)
-                        border_color = _qcolor(w_tokens.get("status_done"), "#4ade80")
-                        text_color = _qcolor(w_tokens.get("status_done_text"), "#166534")
-                    elif is_active:
-                        bg_color = QColor(240, 249, 255)
-                        border_color = _qcolor(w_tokens.get("status_active"), "#38bdf8")
-                        text_color = _qcolor(w_tokens.get("status_active_text"), "#075985")
-                    elif is_paused:
-                        bg_color = QColor(254, 252, 232)
-                        border_color = _qcolor(w_tokens.get("status_paused"), "#facc15")
-                        text_color = _qcolor(w_tokens.get("status_paused_text"), "#854d0e")
+                    status_kind = "idle"
+                ckey = (status_kind, is_dark)
+                cached_colors = self._status_color_cache.get(ckey)
+                if cached_colors is not None:
+                    bg_color, border_color, text_color = cached_colors
+                else:
+                    if is_dark:
+                        if status_kind == "error":
+                            key, bg_a, bd_a, fb, fb_t = "status_error", 32, 145, "#ef4444", "#fca5a5"
+                        elif status_kind == "done":
+                            key, bg_a, bd_a, fb, fb_t = "status_done", 28, 145, "#22c55e", "#86efac"
+                        elif status_kind == "active":
+                            key, bg_a, bd_a, fb, fb_t = "status_active", 28, 145, "#0ea5e9", "#7dd3fc"
+                        elif status_kind == "paused":
+                            key, bg_a, bd_a, fb, fb_t = "status_paused", 24, 130, "#eab308", "#fde047"
+                        else:
+                            key, bg_a, bd_a, fb, fb_t = "status_idle", 24, 90, "#64748b", "#cbd5e1"
+                        base_hex = w_tokens.get(key, fb)
+                        bg_color = _qcolor(base_hex, fb, alpha_override=bg_a)
+                        border_color = _qcolor(base_hex, fb, alpha_override=bd_a)
+                        text_color = _qcolor(w_tokens.get(f"{key}_text", fb_t), fb_t)
                     else:
-                        bg_color = QColor(248, 250, 252)
-                        border_color = _qcolor(w_tokens.get("status_idle"), "#cbd5e1")
-                        text_color = _qcolor(w_tokens.get("status_idle_text"), "#334155")
+                        if status_kind == "error":
+                            bg_color = QColor(254, 242, 242)
+                            border_color = _qcolor(w_tokens.get("status_error"), "#f87171")
+                            text_color = _qcolor(w_tokens.get("status_error_text"), "#991b1b")
+                        elif status_kind == "done":
+                            bg_color = QColor(240, 253, 244)
+                            border_color = _qcolor(w_tokens.get("status_done"), "#4ade80")
+                            text_color = _qcolor(w_tokens.get("status_done_text"), "#166534")
+                        elif status_kind == "active":
+                            bg_color = QColor(240, 249, 255)
+                            border_color = _qcolor(w_tokens.get("status_active"), "#38bdf8")
+                            text_color = _qcolor(w_tokens.get("status_active_text"), "#075985")
+                        elif status_kind == "paused":
+                            bg_color = QColor(254, 252, 232)
+                            border_color = _qcolor(w_tokens.get("status_paused"), "#facc15")
+                            text_color = _qcolor(w_tokens.get("status_paused_text"), "#854d0e")
+                        else:
+                            bg_color = QColor(248, 250, 252)
+                            border_color = _qcolor(w_tokens.get("status_idle"), "#cbd5e1")
+                            text_color = _qcolor(w_tokens.get("status_idle_text"), "#334155")
+                    self._status_color_cache[ckey] = (bg_color, border_color, text_color)
 
                 tag_height = 18
                 tag_y = rect.y() + (rect.height() - tag_height) / 2
@@ -649,8 +702,11 @@ class ModernTaskDelegate(QStyledItemDelegate):
                 painter.setBrush(QBrush(trough_color))
                 painter.drawRoundedRect(bar_rect, 2, 2)
 
+                clamped_progress = clamp_progress(progress)
+                indeterminate = is_indeterminate_progress_status(status, clamped_progress)
+
                 # Active progress fill
-                fill_w = max(0, bar_w * (min(100.0, max(0.0, float(progress))) / 100.0))
+                fill_w = max(0.0, bar_w * (clamped_progress / 100.0))
                 if fill_w > 0:
                     fill_rect = QRectF(rect.x() + 4, bar_y, fill_w, bar_h)
                     
@@ -681,12 +737,47 @@ class ModernTaskDelegate(QStyledItemDelegate):
                     painter.setBrush(QBrush(p_grad))
                     painter.drawRoundedRect(fill_rect, 2, 2)
 
-                # Progress text
+                # Animated sweeping loading bar for Turnstile/CAPTCHA/startup/metadata states
+                if indeterminate and bar_w > 8:
+                    painter.save()
+                    painter.setClipRect(bar_rect)
+                    sweep_w = max(24.0, bar_w * 0.34)
+                    phase = (time.monotonic() * 0.95) % 1.0
+                    sweep_x = bar_rect.x() - sweep_w + phase * (bar_w + sweep_w)
+                    sweep_rect = QRectF(sweep_x, bar_y, sweep_w, bar_h)
+                    if status in ("Extracting...", "Verifying..."):
+                        s_mid = _qcolor(w_tokens.get("progress_extract_start"), "#a78bfa" if is_dark else "#7c3aed")
+                    else:
+                        s_mid = _qcolor(w_tokens.get("progress_download_start"), "#38bdf8" if is_dark else "#0284c7")
+                    s_edge = QColor(s_mid.red(), s_mid.green(), s_mid.blue(), 0)
+                    s_core = QColor(s_mid.red(), s_mid.green(), s_mid.blue(), 210 if fill_w <= 0 else 155)
+                    s_grad = QLinearGradient(sweep_rect.left(), bar_y, sweep_rect.right(), bar_y)
+                    s_grad.setColorAt(0.0, s_edge)
+                    s_grad.setColorAt(0.35, s_core)
+                    s_grad.setColorAt(0.65, s_core)
+                    s_grad.setColorAt(1.0, s_edge)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QBrush(s_grad))
+                    painter.drawRoundedRect(sweep_rect, 2, 2)
+                    painter.restore()
+
+                # Progress text (always clamped to [0.0, 100.0])
                 if status == "Extracting...":
                     # 0 until the extractor reports (WinRAR never does).
-                    prog_str = f"{progress:.1f}%" if progress > 0 else "Extracting..."
+                    prog_str = f"{clamped_progress:.1f}%" if clamped_progress > 0 else "Extracting..."
+                elif indeterminate and clamped_progress <= 0:
+                    if status == "Fetching Metadata...":
+                        prog_str = "Metadata..."
+                    elif status in ("Solving CAPTCHA...", "Waiting for you to solve CAPTCHA"):
+                        prog_str = "Resolving..."
+                    elif status == "Resolving Container...":
+                        prog_str = "Resolving..."
+                    elif status == "Verifying...":
+                        prog_str = "Verifying..."
+                    else:
+                        prog_str = "Starting..."
                 else:
-                    prog_str = f"{progress:.1f}%" if status not in ("Extracted", "Extract Error") else "--"
+                    prog_str = f"{clamped_progress:.1f}%" if status not in ("Extracted", "Extract Error") else "--"
                 font = painter.font()
                 font.setPointSize(8)
                 font.setBold(True)
@@ -716,7 +807,7 @@ from libtorrent_installer import (
     is_libtorrent_installed,
     uninstall_libtorrent,
 )
-from torrent_inspector import TorrentInspectorPanel
+from torrent_inspector import TorrentInspectorPanel, StandalonePieceMapPanel
 from download_backends import (
     ACTIVE_TRANSFER_STATUSES,
     BackendRegistry,
@@ -757,8 +848,31 @@ from providers import (
 )
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
-CURRENT_VERSION = "v1.0.3"
-INTERNAL_BUILD_NUMBER = 49
+CURRENT_VERSION = "v1.0.4"
+INTERNAL_BUILD_NUMBER = 70
+
+# Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
+QUEUE_COLUMNS = (
+    ("filename", "Filename / Folder", 320, True, False),
+    ("sel", "Sel", 38, True, False),
+    ("status", "Status", 110, True, False),
+    ("progress", "Progress", 110, True, False),
+    ("speed", "Speed", 90, True, False),
+    ("eta", "ETA", 80, True, False),
+    ("size", "Size", 120, True, False),
+    ("seeds", "Seeds", 85, False, True),
+    ("peers", "Peers", 85, False, True),
+    ("up_speed", "Up Speed", 95, False, True),
+    ("ratio", "Ratio", 65, False, True),
+    ("uploaded", "Uploaded", 95, False, False),
+    ("availability", "Availability", 85, False, False),
+    ("tracker", "Tracker", 180, False, False),
+    ("save_path", "Save Path", 210, False, False),
+    ("added_on", "Added On", 135, False, False),
+    ("completed_on", "Completed On", 135, False, False),
+    ("info_hash", "Info Hash", 145, False, False),
+)
+COMMON_BT_COLUMN_KEYS = tuple(c[0] for c in QUEUE_COLUMNS if c[4])
 
 
 def format_build_label(version: str = CURRENT_VERSION, build_number: int = INTERNAL_BUILD_NUMBER) -> str:
@@ -846,12 +960,13 @@ def load_settings():
         "captcha_timeout": 10,
         "show_solver_browser": False,
         "column_widths": {},
+        "visible_columns": {},
         "skip_delete_confirmation": False,
         "show_warning_dialog": True,
         "last_update_check": 0.0,
         "layout_preset": layout_manager.DEFAULT_PRESET,
         "qt_window_state": "",
-        "panel_visibility": {"ingest": True, "telemetry": True, "controls": True, "search_bar": True},
+        "panel_visibility": {"ingest": True, "telemetry": True, "controls": True, "torrent_details": False, "search_bar": True},
         "suppress_error_popups": False,
         "close_to_tray": False,
         "start_minimized_on_login": False,
@@ -859,10 +974,14 @@ def load_settings():
         "first_launch_setup_done": False,
         "theme_studio_intro_seen": False,
         "separate_completed_downloads": True,
+        "auto_start_on_add": True,
         "auto_start_on_boot": False,
         "auto_verify_archives": False,
         "auto_check_updates": True,
+        "start_folders_collapsed": True,
         "hide_bittorrent_prompt": False,
+        "include_torrent_details_in_layouts": False,
+        "show_bt_columns_by_default": False,
         "torrent_settings": default_torrent_settings(),
         "floating_panel_geometries": {},
         "queue_sort_mode": "auto:smart_default"
@@ -895,11 +1014,40 @@ def load_settings():
     
     return default_settings
 
+def _atomic_write_json(target_path: str, payload) -> None:
+    """Atomically write JSON via same-directory temp file + fsync + os.replace with Windows retry."""
+    target_dir = os.path.dirname(os.path.abspath(target_path)) or "."
+    os.makedirs(target_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=".bf_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=4)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, target_path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def save_settings(settings):
     settings_path = get_settings_path()
     try:
-        with open(settings_path, 'w', encoding='utf-8') as f:
-            json.dump(settings, f, indent=4)
+        _atomic_write_json(settings_path, settings)
     except Exception as e:
         logging.error("Failed to save settings: %s", e)
 
@@ -909,6 +1057,7 @@ _LAST_APPLIED_BASE_TONE = None
 _LAST_APPLIED_QSS = None
 _APP_BASE_FONT_SET = False
 _FAST_QSS_CACHE = {}
+_FAST_QSS_CACHE_LOCK = threading.Lock()
 def _trim_process_memory(clear_pixmap_cache: bool = False):
     """Release unused Python/Qt objects and trim idle Windows working set pages safely."""
     try:
@@ -937,8 +1086,89 @@ def _trim_process_memory(clear_pixmap_cache: bool = False):
 
 _PREWARMED_BG_IMAGES = {}
 _PREWARMED_SCALED_BG = {}
+_BG_BYTES_CACHE = OrderedDict()
+_BG_BYTES_CACHE_BYTES = 0
+_BG_BYTES_CACHE_MAX_BYTES = 3 * 1024 * 1024  # 3 MiB cap for raw compressed wallpaper bytes
+_BG_BYTES_CACHE_LOCK = threading.Lock()
+_BG_COMPOSITED_MAX_BYTES = 12 * 1024 * 1024  # 12 MiB cap for opaque RGB32 composited backdrops
 _LIVE_QSS_APPLY_COUNT = 0
 _LIVE_DRAG_ACTIVE = False
+
+
+def _read_bg_file_bytes(bg_path: str) -> bytes:
+    """Tier-1 wallpaper cache: keep compressed JPEG/PNG bytes in a 3 MiB LRU so theme
+    toggles never hit disk while using minimal RAM."""
+    global _BG_BYTES_CACHE_BYTES
+    if not bg_path:
+        return b""
+    with _BG_BYTES_CACHE_LOCK:
+        cached = _BG_BYTES_CACHE.get(bg_path)
+        if cached is not None:
+            _BG_BYTES_CACHE.move_to_end(bg_path)
+            return cached
+    if not os.path.isfile(bg_path):
+        return b""
+    try:
+        with open(bg_path, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return b""
+    size = len(raw)
+    if size <= _BG_BYTES_CACHE_MAX_BYTES:
+        with _BG_BYTES_CACHE_LOCK:
+            old = _BG_BYTES_CACHE.pop(bg_path, None)
+            if old is not None:
+                _BG_BYTES_CACHE_BYTES -= len(old)
+            while _BG_BYTES_CACHE and (_BG_BYTES_CACHE_BYTES + size) > _BG_BYTES_CACHE_MAX_BYTES:
+                _, evicted = _BG_BYTES_CACHE.popitem(last=False)
+                _BG_BYTES_CACHE_BYTES -= len(evicted)
+            _BG_BYTES_CACHE[bg_path] = raw
+            _BG_BYTES_CACHE_BYTES += size
+    return raw
+
+
+def _decode_wallpaper_to_target(bg_path: str, target_w_px: int, target_h_px: int, fit: str = "cover") -> QImage:
+    """Fast direct-to-target wallpaper decode using QImageReader + libjpeg-turbo IDCT scaling.
+    Avoids allocating full 4K decoded bitmaps in RAM and outputs opaque Format_RGB32."""
+    raw = _read_bg_file_bytes(bg_path)
+    if not raw:
+        return QImage()
+    tw = max(1, int(target_w_px))
+    th = max(1, int(target_h_px))
+    buf = QBuffer()
+    buf.setData(raw)
+    if not buf.open(QIODevice.OpenModeFlag.ReadOnly):
+        return QImage()
+    try:
+        reader = QImageReader(buf)
+        reader.setAutoTransform(True)
+        src_size = reader.size()
+        if src_size.isValid() and src_size.width() > 0 and src_size.height() > 0:
+            sw, sh = src_size.width(), src_size.height()
+            if fit == "stretch":
+                reader.setScaledSize(QSize(tw, th))
+            elif fit == "contain":
+                scale = min(tw / float(sw), th / float(sh))
+                nw = max(1, int(round(sw * scale)))
+                nh = max(1, int(round(sh * scale)))
+                reader.setScaledSize(QSize(nw, nh))
+            else:
+                # "cover": scale to fill and clip directly inside reader
+                scale = max(tw / float(sw), th / float(sh))
+                nw = max(tw, int(round(sw * scale)))
+                nh = max(th, int(round(sh * scale)))
+                reader.setScaledSize(QSize(nw, nh))
+                cx = max(0, (nw - tw) // 2)
+                cy = max(0, (nh - th) // 2)
+                reader.setScaledClipRect(QRect(cx, cy, tw, th))
+        img = reader.read()
+    finally:
+        buf.close()
+    if img.isNull():
+        return QImage()
+    if img.format() != QImage.Format.Format_RGB32:
+        img = img.convertToFormat(QImage.Format.Format_RGB32)
+    return img
 
 
 def purge_qt_style_caches(app, reset_stylesheet: bool = False):
@@ -966,10 +1196,14 @@ def purge_qt_style_caches(app, reset_stylesheet: bool = False):
         gc.collect()
 
 
-def _optimize_qss_for_runtime(raw_qss: str, cache_result: bool = True) -> str:
-    """Minify QSS and strip global QWidget font-family/font-size rules (set once on QApplication)
-    so Qt6 skips expensive global QEvent.FontChange + layout sizeHint recalculations on theme switch."""
-    cached = _FAST_QSS_CACHE.get(raw_qss)
+def _optimize_qss_for_runtime(raw_qss: str, cache_result: bool = True, spec: dict = None) -> str:
+    """Minify QSS, strip global QWidget font-family/font-size rules (set once on QApplication),
+    and fold QMenuBar#integratedMenuBar rules into the single app-level stylesheet so Qt6
+    performs ONE CSS parse + repolish pass instead of two on every theme switch."""
+    menu_qss = build_titlebar_menubar_qss(spec) if spec else ""
+    cache_key = (raw_qss, menu_qss)
+    with _FAST_QSS_CACHE_LOCK:
+        cached = _FAST_QSS_CACHE.get(cache_key)
     if cached is not None:
         return cached
     # Remove CSS comments
@@ -983,10 +1217,13 @@ def _optimize_qss_for_runtime(raw_qss: str, cache_result: bool = True) -> str:
     s = re.sub(r"(?<![A-Za-z0-9_#:.])QWidget\s*\{([^}]*)\}", _strip_qwidget_font, s)
     # Collapse excess whitespace/blank lines for faster Qt CSS lexing
     s = "\n".join(line.strip() for line in s.splitlines() if line.strip())
+    if menu_qss:
+        s = f"{s}\n{menu_qss}" if s else menu_qss
     if cache_result:
-        if len(_FAST_QSS_CACHE) >= 32:
-            _FAST_QSS_CACHE.clear()
-        _FAST_QSS_CACHE[raw_qss] = s
+        with _FAST_QSS_CACHE_LOCK:
+            if len(_FAST_QSS_CACHE) >= 32:
+                _FAST_QSS_CACHE.clear()
+            _FAST_QSS_CACHE[cache_key] = s
     return s
 
 
@@ -1032,6 +1269,7 @@ class _ThemeTransitionOverlay(QWidget):
         self._cleanup()
 
     def _cleanup(self):
+        self._pixmap = None
         self.hide()
         self.setParent(None)
         self.deleteLater()
@@ -1087,10 +1325,13 @@ def apply_theme(app, theme_name, force: bool = False):
     set_active_theme(spec)
     c = spec["colors"]
     base_tone = "Light" if spec.get("base") == "Light" or applied_name == "Light" else "Dark"
-    fast_qss = _optimize_qss_for_runtime(spec["qss"])
+    fast_qss = _optimize_qss_for_runtime(spec["qss"], spec=spec)
 
-    # Freeze repaints across top-level windows so palette + QSS paint in ONE pass
-    frozen_widgets = [w for w in app.topLevelWidgets() if w.isVisible() and w.updatesEnabled()]
+    # Freeze repaints across visible, non-minimized top-level windows so palette + QSS paint in ONE pass
+    frozen_widgets = [
+        w for w in app.topLevelWidgets()
+        if w.isVisible() and not w.isMinimized() and w.updatesEnabled()
+    ]
     for w in frozen_widgets:
         w.setUpdatesEnabled(False)
     try:
@@ -1101,13 +1342,13 @@ def apply_theme(app, theme_name, force: bool = False):
             app.setPalette(_build_qpalette_from_colors(c))
             _LAST_APPLIED_BASE_TONE = base_tone
 
-        if force or fast_qss != _LAST_APPLIED_QSS:
+        if fast_qss != _LAST_APPLIED_QSS:
             app.setStyleSheet(fast_qss)
             _LAST_APPLIED_QSS = fast_qss
 
         for widget in app.topLevelWidgets():
             if hasattr(widget, "reload_theme_background"):
-                widget.reload_theme_background()
+                widget.reload_theme_background(async_load=True)
     finally:
         for w in frozen_widgets:
             w.setUpdatesEnabled(True)
@@ -1129,7 +1370,7 @@ def apply_live_theme_spec(app, spec, background_only: bool = False, live_drag: b
 
     _LIVE_DRAG_ACTIVE = bool(live_drag)
     set_active_theme(spec)
-    fast_qss = _optimize_qss_for_runtime(spec.get("qss", ""), cache_result=not live_drag)
+    fast_qss = _optimize_qss_for_runtime(spec.get("qss", ""), cache_result=not live_drag, spec=spec)
 
     # Ultra-fast path: background/scrim/opacity changes when QSS didn't change
     if background_only and fast_qss == _LAST_APPLIED_QSS:
@@ -1342,6 +1583,19 @@ class ChromiumSetupDialog(ThemedModalDialog):
 _ACTIVE_INSTALL_WORKERS = set()
 
 
+class _LibtorrentUninstallWorker(QThread):
+    """Runs uninstall_libtorrent() off the UI thread so the Settings loading bar animates smoothly."""
+
+    uninstall_finished = pyqtSignal(bool, str)
+
+    def run(self):
+        try:
+            uninstall_libtorrent()
+            self.uninstall_finished.emit(True, "")
+        except Exception as exc:
+            self.uninstall_finished.emit(False, str(exc))
+
+
 class BitTorrentSetupDialog(ThemedModalDialog):
     """Optional setup prompt offering on-demand BitTorrent support."""
 
@@ -1391,6 +1645,24 @@ class BitTorrentSetupDialog(ThemedModalDialog):
         self.dont_show_checkbox.setChecked(False)
         layout.addWidget(self.dont_show_checkbox)
 
+        self.include_td_checkbox = QCheckBox("Include Torrent Details panel in built-in layouts by default")
+        self.include_td_checkbox.setChecked(True)
+        self.include_td_checkbox.setVisible(False)
+        self.include_td_checkbox.setToolTip(
+            "Automatically show the Torrent Details panel in built-in layouts. "
+            "You can change this anytime in File -> Settings -> BitTorrent."
+        )
+        layout.addWidget(self.include_td_checkbox)
+
+        self.show_bt_cols_checkbox = QCheckBox("Show common BitTorrent columns in download queue by default")
+        self.show_bt_cols_checkbox.setChecked(True)
+        self.show_bt_cols_checkbox.setVisible(False)
+        self.show_bt_cols_checkbox.setToolTip(
+            "Automatically display Seeds, Peers, Up Speed, and Ratio columns in the download queue. "
+            "You can also toggle any column by right-clicking the queue header bar."
+        )
+        layout.addWidget(self.show_bt_cols_checkbox)
+
         btn_row = QHBoxLayout()
         btn_row.addStretch()
 
@@ -1409,6 +1681,17 @@ class BitTorrentSetupDialog(ThemedModalDialog):
     @property
     def dont_show_again(self) -> bool:
         return self.dont_show_checkbox.isChecked()
+
+    def dont_show_again_checked(self) -> bool:
+        return self.dont_show_checkbox.isChecked()
+
+    @property
+    def include_torrent_details_in_layouts(self) -> bool:
+        return self.include_td_checkbox.isChecked()
+
+    @property
+    def show_bt_columns_by_default(self) -> bool:
+        return self.show_bt_cols_checkbox.isChecked()
 
     def _start_install(self):
         if self._worker is not None and self._worker.isRunning():
@@ -1443,6 +1726,8 @@ class BitTorrentSetupDialog(ThemedModalDialog):
         self.progress_bar.setValue(100)
         self.status_label.setText(f"BitTorrent support (v{version}) is installed and ready.")
         self.dont_show_checkbox.setVisible(False)
+        self.include_td_checkbox.setVisible(True)
+        self.show_bt_cols_checkbox.setVisible(True)
         self.later_btn.setVisible(False)
         self.install_btn.setText("Continue")
         self.install_btn.setEnabled(True)
@@ -1513,7 +1798,7 @@ class WarningDialog(ThemedModalDialog):
         layout.addWidget(shortcuts_display)
         
         # Tips Section
-        tips_label = QLabel("<b>Tips & Troubleshooting:</b>")
+        tips_label = QLabel("<b>Tips &amp; Troubleshooting:</b>")
         layout.addWidget(tips_label)
         
         tips_box = QLabel(
@@ -1700,7 +1985,7 @@ class DeveloperOptionsDialog(ThemedModalDialog):
             ("BitTorrent Setup Wizard", self._open_bittorrent_setup),
             ("Torrent File Picker (Preview)", self._open_torrent_picker_preview),
             ("First-Boot Welcome Dialog", self._open_welcome_dialog),
-            ("Appearance & Layout Setup", self._open_appearance_setup),
+            ("Appearance && Layout Setup", self._open_appearance_setup),
             ("Full First-Boot Sequence", self._open_full_first_boot),
             ("Theme Studio Intro Dialog", self._open_theme_studio_intro),
             ("Theme Studio", self._open_theme_studio),
@@ -1714,7 +1999,7 @@ class DeveloperOptionsDialog(ThemedModalDialog):
             grid.addWidget(btn, idx // 2, idx % 2)
         dl_layout.addLayout(grid)
         dl_layout.addStretch()
-        tabs.addTab(dialogs_tab, "Hidden & Triggered Dialogs")
+        tabs.addTab(dialogs_tab, "Hidden && Triggered Dialogs")
 
         # --- Tab 2: Build & Runtime Toolkit ---
         tools_tab = QWidget()
@@ -1750,7 +2035,7 @@ class DeveloperOptionsDialog(ThemedModalDialog):
             btn.clicked.connect(handler)
             actions_grid.addWidget(btn, idx // 2, idx % 2)
         tl_layout.addLayout(actions_grid)
-        tabs.addTab(tools_tab, "Build & Runtime Toolkit")
+        tabs.addTab(tools_tab, "Build && Runtime Toolkit")
 
         # Footer feedback + Close button
         footer = QHBoxLayout()
@@ -2039,7 +2324,9 @@ class SettingsDialog(ThemedModalDialog):
         dir_layout = QHBoxLayout()
         default_dir = self.current_settings.get("default_save_dir", os.path.join(os.path.expanduser("~"), "Downloads"))
         self.dir_input = QLineEdit(default_dir)
+        self.dir_input.setToolTip("Default folder where newly added downloads are saved.")
         browse_btn = QPushButton("Browse...")
+        browse_btn.setToolTip("Choose a default folder for downloaded files.")
         browse_btn.clicked.connect(self.browse_dir)
         dir_layout.addWidget(self.dir_input)
         dir_layout.addWidget(browse_btn)
@@ -2048,6 +2335,7 @@ class SettingsDialog(ThemedModalDialog):
         # Max Workers
         self.workers_spinbox = QSpinBox()
         self.workers_spinbox.setRange(1, 10)
+        self.workers_spinbox.setToolTip("Maximum number of files downloaded at the same time (1–10).")
         self.workers_spinbox.setValue(self.current_settings.get("max_workers", 3))
         layout.addRow("Max Concurrent Downloads:", self.workers_spinbox)
 
@@ -2062,7 +2350,8 @@ class SettingsDialog(ThemedModalDialog):
         
         # Bandwidth Limit
         self.bandwidth_spinbox = QSpinBox()
-        self.bandwidth_spinbox.setRange(0, 1000) # 0 means unlimited
+        self.bandwidth_spinbox.setRange(0, 1000)
+        self.bandwidth_spinbox.setToolTip("Limit total download speed across active downloads in MB/s. Set to 0 for unlimited.") # 0 means unlimited
         self.bandwidth_spinbox.setSuffix(" MB/s")
         self.bandwidth_spinbox.setSpecialValueText("Unlimited")
         self.bandwidth_spinbox.setValue(self.current_settings.get("bandwidth_limit", 0))
@@ -2071,6 +2360,7 @@ class SettingsDialog(ThemedModalDialog):
         # CAPTCHA Timeout
         self.captcha_spinbox = QSpinBox()
         self.captcha_spinbox.setRange(5, 120)
+        self.captcha_spinbox.setToolTip("How many seconds to wait for automatic Cloudflare/CAPTCHA checks before timing out.")
         self.captcha_spinbox.setSuffix(" seconds")
         self.captcha_spinbox.setValue(self.current_settings.get("captcha_timeout", 10))
         layout.addRow("CAPTCHA Solve Timeout:", self.captcha_spinbox)
@@ -2086,16 +2376,19 @@ class SettingsDialog(ThemedModalDialog):
         # Extract Option
         self.extract_checkbox = QCheckBox()
         self.extract_checkbox.setChecked(self.current_settings.get("extract_after_download", False))
+        self.extract_checkbox.setToolTip("Pre-check Auto-Extract so finished archives (.zip, .rar, .7z) unpack automatically.")
         layout.addRow("Extract after download by default:", self.extract_checkbox)
         
         # Auto-retry Errors Option
         self.auto_retry_checkbox = QCheckBox()
         self.auto_retry_checkbox.setChecked(self.current_settings.get("auto_retry_errors", False))
+        self.auto_retry_checkbox.setToolTip("Automatically retry failed downloads up to 3 times before marking them as failed.")
         layout.addRow("Automatically retry failed downloads (up to 3 times):", self.auto_retry_checkbox)
         
         # Skip Delete Confirmation Option
         self.skip_delete_checkbox = QCheckBox()
         self.skip_delete_checkbox.setChecked(self.current_settings.get("skip_delete_confirmation", False))
+        self.skip_delete_checkbox.setToolTip("Remove items from the download queue immediately without asking for confirmation.")
         layout.addRow("Skip delete confirmation:", self.skip_delete_checkbox)
 
         # Close to System Tray Option
@@ -2117,6 +2410,14 @@ class SettingsDialog(ThemedModalDialog):
         )
         layout.addRow("Start minimized to tray at Windows login (Instant Wake):", self.start_on_login_checkbox)
 
+        # Auto-Start Downloads Once Added (ON by default)
+        self.auto_start_add_checkbox = QCheckBox()
+        self.auto_start_add_checkbox.setChecked(self.current_settings.get("auto_start_on_add", True))
+        self.auto_start_add_checkbox.setToolTip(
+            "Automatically begin downloading newly added links, .torrent files, and magnet links right away."
+        )
+        layout.addRow("Auto-start downloads once added:", self.auto_start_add_checkbox)
+
         # Auto-Start Downloads on Boot (Smallest Folder First)
         self.auto_start_boot_checkbox = QCheckBox()
         self.auto_start_boot_checkbox.setChecked(self.current_settings.get("auto_start_on_boot", False))
@@ -2132,6 +2433,14 @@ class SettingsDialog(ThemedModalDialog):
             "Automatically verify archive integrity (size, RAR/ZIP/7z headers, and CRC) once a folder "
             "finishes downloading, without extracting. Corrupt files are flagged so you can re-download only those parts.")
         layout.addRow("Auto-verify archive integrity after download:", self.auto_verify_checkbox)
+
+        # Start Download Folders Collapsed on Startup (ON by default)
+        self.start_folders_collapsed_checkbox = QCheckBox()
+        self.start_folders_collapsed_checkbox.setChecked(self.current_settings.get("start_folders_collapsed", True))
+        self.start_folders_collapsed_checkbox.setToolTip(
+            "Keep download folders collapsed in the Download Queue when BrassFork starts up."
+        )
+        layout.addRow("Start download folders collapsed by default:", self.start_folders_collapsed_checkbox)
 
         # Auto-Check for Updates on Launch (ON by default)
         self.auto_check_updates_checkbox = QCheckBox()
@@ -2180,6 +2489,7 @@ class SettingsDialog(ThemedModalDialog):
 
         bt_btn_row = QHBoxLayout()
         self.bt_install_btn = QPushButton("Download && Install")
+        self.bt_install_btn.setToolTip("Download and install optional BitTorrent support (~5 MB) into your user folder.")
         self.bt_install_btn.setProperty("accent", True)
         self.bt_install_btn.clicked.connect(self._start_bt_install)
         bt_btn_row.addWidget(self.bt_install_btn)
@@ -2190,6 +2500,7 @@ class SettingsDialog(ThemedModalDialog):
         bt_btn_row.addWidget(self.bt_cancel_btn)
 
         self.bt_uninstall_btn = QPushButton("Uninstall")
+        self.bt_uninstall_btn.setToolTip("Remove the optional BitTorrent add-on from BrassFork.")
         self.bt_uninstall_btn.clicked.connect(self._uninstall_bt)
         bt_btn_row.addWidget(self.bt_uninstall_btn)
         bt_btn_row.addStretch()
@@ -2198,6 +2509,30 @@ class SettingsDialog(ThemedModalDialog):
         self.show_bt_prompt_checkbox = QCheckBox("Ask to install BitTorrent support on startup if not installed")
         self.show_bt_prompt_checkbox.setChecked(not self.current_settings.get("hide_bittorrent_prompt", False))
         addon_layout.addWidget(self.show_bt_prompt_checkbox)
+
+        self.include_td_in_layouts_checkbox = QCheckBox(
+            "Include Torrent Details panel in built-in layouts by default"
+        )
+        self.include_td_in_layouts_checkbox.setToolTip(
+            "When checked (with BitTorrent support installed), built-in layouts show the Torrent Details panel at the bottom by default. "
+            "You can always show or hide Torrent Details manually from View -> Layout -> Panels."
+        )
+        self.include_td_in_layouts_checkbox.setChecked(
+            bool(self.current_settings.get("include_torrent_details_in_layouts", False))
+        )
+        addon_layout.addWidget(self.include_td_in_layouts_checkbox)
+
+        self.show_bt_columns_checkbox = QCheckBox(
+            "Show common BitTorrent columns in download queue by default"
+        )
+        self.show_bt_columns_checkbox.setToolTip(
+            "When checked (with BitTorrent support installed), automatically displays Seeds, Peers, Up Speed, and Ratio columns in the download queue. "
+            "You can always right-click the download queue column header bar to show or hide any column manually."
+        )
+        self.show_bt_columns_checkbox.setChecked(
+            bool(self.current_settings.get("show_bt_columns_by_default", False))
+        )
+        addon_layout.addWidget(self.show_bt_columns_checkbox)
 
         # Windows Default App registration for .torrent files and magnet: links
         self.bt_assoc_status_label = QLabel("")
@@ -2292,6 +2627,7 @@ class SettingsDialog(ThemedModalDialog):
         proxy_form.setSpacing(6)
 
         self.bt_proxy_type_combo = QComboBox()
+        self.bt_proxy_type_combo.setToolTip("Choose a proxy protocol for BitTorrent traffic, or None to connect directly.")
         self.bt_proxy_type_combo.addItem("None (Direct)", "none")
         self.bt_proxy_type_combo.addItem("SOCKS5", "socks5")
         self.bt_proxy_type_combo.addItem("SOCKS5 (with login)", "socks5_pw")
@@ -2302,8 +2638,10 @@ class SettingsDialog(ThemedModalDialog):
 
         proxy_addr_row = QHBoxLayout()
         self.bt_proxy_host_input = QLineEdit()
+        self.bt_proxy_host_input.setToolTip("Hostname or IP address of your SOCKS5 or HTTP proxy server.")
         self.bt_proxy_host_input.setPlaceholderText("e.g. 127.0.0.1 or proxy.example.com")
         self.bt_proxy_port_spin = QSpinBox()
+        self.bt_proxy_port_spin.setToolTip("Port number used by your proxy server (1–65535).")
         self.bt_proxy_port_spin.setRange(1, 65535)
         self.bt_proxy_port_spin.setPrefix("Port: ")
         proxy_addr_row.addWidget(self.bt_proxy_host_input, 1)
@@ -2312,8 +2650,10 @@ class SettingsDialog(ThemedModalDialog):
 
         proxy_auth_row = QHBoxLayout()
         self.bt_proxy_user_input = QLineEdit()
+        self.bt_proxy_user_input.setToolTip("Proxy login username (only used for proxy types with authentication).")
         self.bt_proxy_user_input.setPlaceholderText("Username")
         self.bt_proxy_pass_input = QLineEdit()
+        self.bt_proxy_pass_input.setToolTip("Proxy login password (only used for proxy types with authentication).")
         self.bt_proxy_pass_input.setPlaceholderText("Password")
         self.bt_proxy_pass_input.setEchoMode(QLineEdit.EchoMode.Password)
         proxy_auth_row.addWidget(self.bt_proxy_user_input, 1)
@@ -2399,6 +2739,7 @@ class SettingsDialog(ThemedModalDialog):
         # Buttons (shared below tabs)
         button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         self.reset_btn = button_box.addButton("Reset Defaults", QDialogButtonBox.ButtonRole.ResetRole)
+        self.reset_btn.setToolTip("Restore all settings, column layouts, and dismissed prompts to their defaults.")
         self.reset_btn.clicked.connect(self.reset_to_defaults)
         button_box.accepted.connect(self.accept)
         button_box.rejected.connect(self.reject)
@@ -2433,14 +2774,19 @@ class SettingsDialog(ThemedModalDialog):
             self.close_to_tray_checkbox.setChecked(False)
             self.start_on_login_checkbox.setChecked(False)
             self.exp_window_anim_checkbox.setChecked(False)
+            self.auto_start_add_checkbox.setChecked(True)
             self.auto_start_boot_checkbox.setChecked(False)
             self.auto_verify_checkbox.setChecked(False)
+            self.start_folders_collapsed_checkbox.setChecked(True)
             self.auto_check_updates_checkbox.setChecked(True)
             self.show_bt_prompt_checkbox.setChecked(True)
+            self.include_td_in_layouts_checkbox.setChecked(False)
+            self.show_bt_columns_checkbox.setChecked(False)
             self._load_bt_settings(default_torrent_settings())
             
             # Reset background invisible settings as well
             self.current_settings["column_widths"] = {}
+            self.current_settings["visible_columns"] = {}
             self.current_settings["show_warning_dialog"] = True
 
     def get_updated_settings(self):
@@ -2456,6 +2802,7 @@ class SettingsDialog(ThemedModalDialog):
             "auto_retry_errors": self.auto_retry_checkbox.isChecked(),
             "skip_delete_confirmation": self.skip_delete_checkbox.isChecked(),
             "column_widths": self.current_settings.get("column_widths", {}),
+            "visible_columns": self.current_settings.get("visible_columns", {}),
             "show_warning_dialog": self.current_settings.get("show_warning_dialog", True),
             "last_update_check": self.current_settings.get("last_update_check", 0.0),
             "layout_preset": self.current_settings.get("layout_preset", layout_manager.DEFAULT_PRESET),
@@ -2467,10 +2814,14 @@ class SettingsDialog(ThemedModalDialog):
             "experimental_window_animations": self.exp_window_anim_checkbox.isChecked(),
             "first_launch_setup_done": self.current_settings.get("first_launch_setup_done", False),
             "separate_completed_downloads": self.current_settings.get("separate_completed_downloads", True),
+            "auto_start_on_add": self.auto_start_add_checkbox.isChecked(),
             "auto_start_on_boot": self.auto_start_boot_checkbox.isChecked(),
             "auto_verify_archives": self.auto_verify_checkbox.isChecked(),
+            "start_folders_collapsed": self.start_folders_collapsed_checkbox.isChecked(),
             "auto_check_updates": self.auto_check_updates_checkbox.isChecked(),
             "hide_bittorrent_prompt": not self.show_bt_prompt_checkbox.isChecked(),
+            "include_torrent_details_in_layouts": self.include_td_in_layouts_checkbox.isChecked(),
+            "show_bt_columns_by_default": self.show_bt_columns_checkbox.isChecked(),
             "torrent_settings": self._collect_bt_settings(),
             "floating_panel_geometries": self.current_settings.get("floating_panel_geometries", {}),
             "queue_sort_mode": self.current_settings.get("queue_sort_mode", "auto:smart_default"),
@@ -2598,6 +2949,10 @@ class SettingsDialog(ThemedModalDialog):
         self.bt_install_btn.setEnabled(True)
         self.bt_uninstall_btn.setEnabled(True)
         self.bt_cancel_btn.setVisible(False)
+        if hasattr(self, "include_td_in_layouts_checkbox"):
+            self.include_td_in_layouts_checkbox.setEnabled(bool(installed))
+        if hasattr(self, "show_bt_columns_checkbox"):
+            self.show_bt_columns_checkbox.setEnabled(bool(installed))
         self._refresh_bt_assoc_status()
 
     def _refresh_bt_assoc_status(self):
@@ -2686,6 +3041,8 @@ class SettingsDialog(ThemedModalDialog):
             self.bt_status_label.setText("Cancelling download...")
 
     def _uninstall_bt(self):
+        if getattr(self, "_bt_uninstall_worker", None) is not None and self._bt_uninstall_worker.isRunning():
+            return
         reply = QMessageBox.question(
             self,
             "Remove BitTorrent Support",
@@ -2693,10 +3050,32 @@ class SettingsDialog(ThemedModalDialog):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        if reply == QMessageBox.StandardButton.Yes:
-            uninstall_libtorrent()
-            self.bt_progress_bar.setVisible(False)
-            self._refresh_bt_tab_state()
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self.bt_install_btn.setEnabled(False)
+        self.bt_uninstall_btn.setEnabled(False)
+        self.bt_cancel_btn.setVisible(False)
+        self.bt_progress_bar.setVisible(True)
+        self.bt_progress_bar.setRange(0, 0)
+        self.bt_status_label.setText("Removing BitTorrent support...")
+
+        worker = _LibtorrentUninstallWorker(parent=None)
+        self._bt_uninstall_worker = worker
+        _ACTIVE_INSTALL_WORKERS.add(worker)
+        worker.finished.connect(
+            lambda w=worker: (_ACTIVE_INSTALL_WORKERS.discard(w), w.deleteLater())
+        )
+        worker.uninstall_finished.connect(self._on_bt_uninstall_finished)
+        worker.start()
+
+    def _on_bt_uninstall_finished(self, ok, err_msg):
+        self._bt_uninstall_worker = None
+        self.bt_progress_bar.setRange(0, 100)
+        self.bt_progress_bar.setValue(0)
+        self.bt_progress_bar.setVisible(False)
+        self._refresh_bt_tab_state()
+        if not ok and err_msg:
+            self.bt_status_label.setText(f"<b>Status:</b> Uninstall error &mdash; {err_msg}")
 
     def _stop_bt_worker(self):
         worker = self._bt_worker
@@ -2714,6 +3093,15 @@ class SettingsDialog(ThemedModalDialog):
             if worker.isRunning():
                 worker.request_cancel()
                 worker.wait(1500)
+        u_worker = getattr(self, "_bt_uninstall_worker", None)
+        self._bt_uninstall_worker = None
+        if u_worker is not None:
+            try:
+                u_worker.uninstall_finished.disconnect(self._on_bt_uninstall_finished)
+            except Exception:
+                pass
+            if u_worker.isRunning():
+                u_worker.wait(1500)
 
     def done(self, result):
         self._stop_bt_worker()
@@ -2962,6 +3350,13 @@ class DownloadTask:
         self.upload_speed = 0.0
         self.peers = 0
         self.seeds = 0
+        self.total_peers = 0
+        self.total_seeds = 0
+        self.uploaded_bytes = 0
+        self.availability = 0.0
+        self.current_tracker = ""
+        self.added_on = time.time()
+        self.completed_on = 0.0
         self.ratio = 0.0
         self.info_hash = ""
         self.selected_files = None
@@ -2995,6 +3390,10 @@ class DownloadTask:
             "torrent_verified": self.torrent_verified,
             "torrent_extracted": self.torrent_extracted,
             "post_process_note": self.post_process_note,
+            "added_on": self.added_on,
+            "completed_on": self.completed_on,
+            "uploaded_bytes": self.uploaded_bytes,
+            "ratio": self.ratio,
         }
         
     @classmethod
@@ -3015,6 +3414,11 @@ class DownloadTask:
         task.total_bytes = data.get("total_bytes", 0)
         task.progress = data.get("progress", 0.0)
         task.error_message = data.get("error_message", "")
+        if data.get("added_on"):
+            task.added_on = float(data.get("added_on", 0.0))
+        task.completed_on = float(data.get("completed_on", 0.0) or 0.0)
+        task.uploaded_bytes = int(data.get("uploaded_bytes", 0) or 0)
+        task.ratio = float(data.get("ratio", 0.0) or 0.0)
         task.is_update = data.get("is_update", False)
         task.update_version = data.get("update_version")
         task.install_handled = data.get("install_handled", False)
@@ -3058,17 +3462,17 @@ def load_history():
 def save_history(tasks):
     history_path = get_history_path()
     try:
-        with open(history_path, 'w', encoding='utf-8') as f:
-            json.dump([t.to_dict() for t in tasks], f, indent=4)
+        _atomic_write_json(history_path, [t.to_dict() for t in tasks])
     except Exception as e:
         logging.error("Failed to save history: %s", e)
 
 class LayoutThumbnailWidget(QWidget):
     """Minimal theme-aware wireframe preview of a layout preset."""
 
-    def __init__(self, preset_name, parent=None):
+    def __init__(self, preset_name, parent=None, include_torrent_details=False):
         super().__init__(parent)
         self.preset_name = preset_name
+        self.include_torrent_details = bool(include_torrent_details)
         self.setFixedSize(92, 58)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
@@ -3087,33 +3491,59 @@ class LayoutThumbnailWidget(QWidget):
         painter.setBrush(QBrush(bg))
         painter.drawRoundedRect(1, 1, w - 2, h - 2, 5, 5)
 
-        def block(rx, ry, rw, rh, highlight=False):
-            fill = QColor(accent.red(), accent.green(), accent.blue(), 65) if highlight else panel
-            pen = QPen(accent if highlight else border, 1)
+        def block(rx, ry, rw, rh, highlight=False, subtle_accent=False):
+            if highlight:
+                fill = QColor(accent.red(), accent.green(), accent.blue(), 65)
+                pen = QPen(accent, 1)
+            elif subtle_accent:
+                fill = QColor(accent.red(), accent.green(), accent.blue(), 28)
+                pen = QPen(QColor(accent.red(), accent.green(), accent.blue(), 160), 1)
+            else:
+                fill = panel
+                pen = QPen(border, 1)
             painter.setPen(pen)
             painter.setBrush(QBrush(fill))
             painter.drawRoundedRect(int(rx), int(ry), int(rw), int(rh), 3, 3)
 
         p = self.preset_name
-        if p == "Modern Sidebar":
-            block(5, 5, 25, 22)              # Ingest
-            block(5, 30, 25, 13)             # Telemetry
-            block(33, 5, 54, 38, True)       # Queue Hero
-            block(5, 46, 82, 7)              # Controls
-        elif p == "Classic Bento":
-            block(5, 5, 52, 16)              # Ingest
-            block(60, 5, 27, 16)             # Telemetry
-            block(5, 24, 82, 19, True)       # Queue
-            block(5, 46, 82, 7)              # Controls
-        elif p == "Command Center":
-            block(5, 5, 21, 38)              # Ingest
-            block(29, 5, 34, 38, True)       # Queue
-            block(66, 5, 21, 38)             # Telemetry
-            block(5, 46, 82, 7)              # Controls
-        else:  # Compact Focus
-            block(5, 5, 58, 38, True)        # Queue Hero
-            block(66, 5, 21, 38)             # Tabbed Side
-            block(5, 46, 82, 7)              # Controls
+        if self.include_torrent_details:
+            if p == "Modern Sidebar":
+                block(5, 5, 25, 18)          # Ingest
+                block(5, 25, 25, 12)         # Telemetry
+                block(33, 5, 54, 32, True)   # Queue Hero
+            elif p == "Classic Bento":
+                block(5, 5, 52, 13)          # Ingest
+                block(60, 5, 27, 13)         # Telemetry
+                block(5, 20, 82, 17, True)   # Queue
+            elif p == "Command Center":
+                block(5, 5, 21, 32)          # Ingest
+                block(29, 5, 34, 32, True)   # Queue
+                block(66, 5, 21, 32)         # Telemetry
+            else:  # Compact Focus
+                block(5, 5, 58, 32, True)    # Queue Hero
+                block(66, 5, 21, 32)         # Tabbed Side
+            block(5, 39, 82, 6)              # Controls
+            block(5, 47, 82, 6, subtle_accent=True)  # Bottom Torrent Details
+        else:
+            if p == "Modern Sidebar":
+                block(5, 5, 25, 22)          # Ingest
+                block(5, 30, 25, 13)         # Telemetry
+                block(33, 5, 54, 38, True)   # Queue Hero
+                block(5, 46, 82, 7)          # Controls
+            elif p == "Classic Bento":
+                block(5, 5, 52, 16)          # Ingest
+                block(60, 5, 27, 16)         # Telemetry
+                block(5, 24, 82, 19, True)   # Queue
+                block(5, 46, 82, 7)          # Controls
+            elif p == "Command Center":
+                block(5, 5, 21, 38)          # Ingest
+                block(29, 5, 34, 38, True)   # Queue
+                block(66, 5, 21, 38)         # Telemetry
+                block(5, 46, 82, 7)          # Controls
+            else:  # Compact Focus
+                block(5, 5, 58, 38, True)    # Queue Hero
+                block(66, 5, 21, 38)         # Tabbed Side
+                block(5, 46, 82, 7)          # Controls
 
 
 class AppearanceSetupDialog(ThemedModalDialog):
@@ -3146,8 +3576,12 @@ class AppearanceSetupDialog(ThemedModalDialog):
             else layout_manager.DEFAULT_PRESET
         )
 
-        self.setMinimumSize(660, 540)
-        self.resize(700, 585)
+        self.include_torrent_details_in_layouts = bool(
+            main_window.settings.get("include_torrent_details_in_layouts", False)
+        )
+
+        self.setMinimumSize(740, 560)
+        self.resize(790, 620)
 
         outer = self.body_layout
         outer.setContentsMargins(18, 14, 18, 16)
@@ -3186,6 +3620,8 @@ class AppearanceSetupDialog(ThemedModalDialog):
 
         theme_grid = QGridLayout()
         theme_grid.setSpacing(8)
+        theme_grid.setColumnStretch(0, 1)
+        theme_grid.setColumnStretch(1, 1)
         self._theme_group = QButtonGroup(self)
         self._theme_group.setExclusive(True)
 
@@ -3244,40 +3680,50 @@ class AppearanceSetupDialog(ThemedModalDialog):
         body_l.addWidget(layout_hdr)
 
         layout_grid = QGridLayout()
-        layout_grid.setSpacing(8)
+        layout_grid.setSpacing(10)
+        layout_grid.setColumnStretch(0, 1)
+        layout_grid.setColumnStretch(1, 1)
         self._layout_group = QButtonGroup(self)
         self._layout_group.setExclusive(True)
         self._thumbs = []
 
+        include_td = self.include_torrent_details_in_layouts
+        card_min_h = 92 if include_td else 82
+
         for idx, pname in enumerate(layout_manager.list_preset_names()):
-            pspec = layout_manager.LAYOUT_PRESETS[pname]
             btn = QPushButton()
             btn.setObjectName("setupCard")
             btn.setCheckable(True)
             btn.setChecked(pname == self.selected_layout)
-            btn.setMinimumHeight(82)
+            btn.setMinimumHeight(card_min_h)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
             card_l = QHBoxLayout(btn)
-            card_l.setContentsMargins(10, 8, 10, 8)
-            card_l.setSpacing(10)
+            card_l.setContentsMargins(12, 9, 12, 9)
+            card_l.setSpacing(12)
 
-            thumb = LayoutThumbnailWidget(pname, btn)
+            thumb = LayoutThumbnailWidget(pname, btn, include_torrent_details=include_td)
             self._thumbs.append(thumb)
-            card_l.addWidget(thumb)
+            card_l.addWidget(thumb, alignment=Qt.AlignmentFlag.AlignVCenter)
 
             text_col = QVBoxLayout()
+            text_col.setContentsMargins(0, 0, 0, 0)
             text_col.setSpacing(3)
             plbl = QLabel(pname)
             plbl.setStyleSheet("font-size: 13px; font-weight: 700; background: transparent;")
             plbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            dlbl = QLabel(pspec.get("description", ""))
+            desc_text = layout_manager.get_preset_description(
+                pname, include_torrent_details=include_td
+            )
+            dlbl = QLabel(desc_text)
             dlbl.setObjectName("statLabel")
             dlbl.setWordWrap(True)
+            dlbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+            dlbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
             dlbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             text_col.addWidget(plbl)
             text_col.addWidget(dlbl)
-            text_col.addStretch()
             card_l.addLayout(text_col, stretch=1)
 
             btn.clicked.connect(lambda checked=False, p=pname: self._preview_layout(p))
@@ -3595,6 +4041,10 @@ class MainWindow(QMainWindow):
         self.timer.timeout.connect(self.update_ui)
         self.timer.start(500)
 
+        self._progress_anim_timer = QTimer(self)
+        self._progress_anim_timer.setInterval(33)
+        self._progress_anim_timer.timeout.connect(self._tick_progress_animation)
+
         self.sched_timer = QTimer(self)
         self.sched_timer.timeout.connect(self.scheduler_tick)
         self.sched_timer.start(30_000)
@@ -3712,10 +4162,20 @@ class MainWindow(QMainWindow):
     def _pause_all_from_tray(self):
         changed = False
         for task in self.tasks:
-            if task.status in ("Downloading", "Starting...", "Queued", "Pending"):
-                task.pause_flag = True
-                if task.status in ("Queued", "Pending"):
-                    task.status = "Paused"
+            if (
+                task.status in (
+                    "Downloading", "Starting...", "Fetching Metadata...", "Seeding",
+                    "Queued", "Pending", "Solving CAPTCHA...",
+                    "Waiting for you to solve CAPTCHA", "Resolving Container...",
+                )
+                or (isinstance(task.status, str) and task.status.startswith("Waiting ("))
+            ):
+                if hasattr(self, "backend_registry"):
+                    self.backend_registry.pause_task(task)
+                else:
+                    task.pause_flag = True
+                    if task.status in ("Queued", "Pending"):
+                        task.status = "Paused"
                 changed = True
         if changed:
             self.trigger_history_save()
@@ -3780,35 +4240,24 @@ class MainWindow(QMainWindow):
         if not self._closing and animator is not None and self._window_animations_enabled() and animator.intercept_close():
             event.ignore()
             return
+        if self._closing:
+            event.accept()
+            return
         self._closing = True
-        # Capture layout & column widths while window is still valid, then hide immediately
-        # so File -> Exit feels instantaneous with zero visible UI freeze.
-        col_widths = {}
+        app = QApplication.instance()
+
+        # 1. Capture layout & column widths while window is still valid (<1 ms)
+        col_widths = dict(self.settings.get("column_widths") or {})
         for i in range(self.tree.columnCount()):
-            col_widths[str(i)] = self.tree.columnWidth(i)
+            if not self.tree.isColumnHidden(i):
+                w = self.tree.columnWidth(i)
+                if w > 0:
+                    col_widths[str(i)] = w
         self.settings["column_widths"] = col_widths
         if hasattr(self, "_capture_layout_state"):
             self._capture_layout_state()
-        if self._tray_icon is not None:
-            try:
-                self._tray_icon.hide()
-            except Exception:
-                pass
-        if getattr(self, "_ipc_server", None) is not None:
-            try:
-                self._ipc_server.stop()
-            except Exception:
-                pass
-        if getattr(self, "_resize_helper", None) is not None:
-            try:
-                _app_inst = QApplication.instance()
-                if _app_inst is not None:
-                    _app_inst.removeEventFilter(self._resize_helper)
-            except Exception:
-                pass
-        save_history(self.tasks)
-        save_settings(self.settings)
-        offpeak.allow_sleep()
+
+        # 2. Stop all UI timers immediately so no callbacks fire during teardown
         for _tname in (
             "timer",
             "sched_timer",
@@ -3816,6 +4265,7 @@ class MainWindow(QMainWindow):
             "_settings_save_timer",
             "_history_save_timer",
             "_vpn_poll_timer",
+            "_progress_anim_timer",
         ):
             _tmr = getattr(self, _tname, None)
             if _tmr is not None:
@@ -3828,6 +4278,13 @@ class MainWindow(QMainWindow):
                 self.torrent_inspector._refresh_timer.stop()
             except Exception:
                 pass
+
+        # 3. Hide-first instant visual exit: tray + main window + floating docks + dialogs vanish in <15 ms
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.hide()
+            except Exception:
+                pass
         if hasattr(self, "backend_registry"):
             self.backend_registry.shutdown_all()
         if self._turnstile_solver is not None:
@@ -3835,7 +4292,58 @@ class MainWindow(QMainWindow):
         event.accept()
         app = QApplication.instance()
         if app is not None:
-            app.quit()
+            try:
+                app.setQuitOnLastWindowClosed(False)
+                for _w in app.topLevelWidgets():
+                    try:
+                        _w.hide()
+                    except Exception:
+                        pass
+                app.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+            except Exception:
+                pass
+        else:
+            self.hide()
+
+        # 4. Kill Chromium solver process tree immediately (<5 ms, zero lingering windows)
+        if self._turnstile_solver is not None:
+            try:
+                self._turnstile_solver.stop_immediate()
+            except Exception:
+                pass
+
+        # 5. Remove event filters, release sleep lock, stop IPC, and persist JSON atomically (invisible)
+        if getattr(self, "_resize_helper", None) is not None and app is not None:
+            try:
+                app.removeEventFilter(self._resize_helper)
+            except Exception:
+                pass
+        if getattr(self, "_ipc_server", None) is not None:
+            try:
+                self._ipc_server.stop()
+            except Exception:
+                pass
+        offpeak.allow_sleep()
+        save_history(self.tasks)
+        save_settings(self.settings)
+
+        # 6. Flush BitTorrent fastresume & stop HTTP backends on a bounded daemon thread, then hard-exit
+        event.accept()
+        def _bg_finalize():
+            try:
+                if hasattr(self, "backend_registry"):
+                    self.backend_registry.shutdown_all()
+            except Exception:
+                pass
+
+        t_fin = threading.Thread(target=_bg_finalize, name="BrassFork-Shutdown", daemon=True)
+        t_fin.start()
+        t_fin.join(timeout=2.0)
+        try:
+            logging.shutdown()
+        except Exception:
+            pass
+        os._exit(0)
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -3899,7 +4407,9 @@ class MainWindow(QMainWindow):
         self._bg_pixmap_path = ""
         self._bg_raw_cache = {}
         self._bg_scaled_cache = {}
-        self._bg_composited_cache = {}
+        self._bg_composited_cache = OrderedDict()
+        self._bg_composited_bytes = 0
+        self._bg_decode_pending_path = ""
         self._theme_transition_overlay = None
         self._settings_save_timer = QTimer(self)
         self._settings_save_timer.setSingleShot(True)
@@ -3937,10 +4447,10 @@ class MainWindow(QMainWindow):
         self.layout_menu.addSeparator()
 
         self.panels_menu = self.layout_menu.addMenu("Panels")
-        for pid in layout_manager.PANEL_IDS:
-            p_act = QAction(layout_manager.PANEL_META[pid]["title"], self)
+        for pid in layout_manager.CORE_PANEL_IDS:
+            p_act = QAction(layout_manager.PANEL_META[pid]["title"].replace("&", "&&"), self)
             p_act.setCheckable(True)
-            p_act.setChecked(True)
+            p_act.setChecked(pid != "torrent_details")
             p_act.triggered.connect(lambda checked=False, p=pid: self._toggle_panel_visibility(p, checked))
             self.panels_menu.addAction(p_act)
             self.panel_toggle_actions[pid] = p_act
@@ -3950,6 +4460,16 @@ class MainWindow(QMainWindow):
         self.search_bar_toggle_action.setChecked(True)
         self.search_bar_toggle_action.triggered.connect(self._toggle_search_bar)
         self.panels_menu.addAction(self.search_bar_toggle_action)
+
+        self.panels_menu.addSeparator()
+        self.torrent_panels_menu = self.panels_menu.addMenu("Torrent Panels")
+        for pid in layout_manager.TORRENT_SUBPANEL_IDS:
+            p_act = QAction(layout_manager.PANEL_META[pid]["title"].replace("&", "&&"), self)
+            p_act.setCheckable(True)
+            p_act.setChecked(False)
+            p_act.triggered.connect(lambda checked=False, p=pid: self._toggle_panel_visibility(p, checked))
+            self.torrent_panels_menu.addAction(p_act)
+            self.panel_toggle_actions[pid] = p_act
 
         self.separate_completed_action = QAction("Separate Completed Downloads", self)
         self.separate_completed_action.setCheckable(True)
@@ -4049,6 +4569,7 @@ class MainWindow(QMainWindow):
         banner_lbl.setWordWrap(True)
         banner_layout.addWidget(banner_lbl, stretch=1)
         done_custom_btn = QPushButton("Done Customizing")
+        done_custom_btn.setToolTip("Exit layout customize mode and lock panel positions.")
         done_custom_btn.setObjectName("primaryBtn")
         done_custom_btn.clicked.connect(lambda: self.set_customize_mode(False))
         banner_layout.addWidget(done_custom_btn)
@@ -4067,6 +4588,7 @@ class MainWindow(QMainWindow):
         qt_layout.addWidget(queue_title)
 
         self.queue_search_input = QLineEdit()
+        self.queue_search_input.setToolTip("Filter the download queue by filename, folder name, or status.")
         self.queue_search_input.setPlaceholderText("Filter queue by filename or status...")
         self.queue_search_input.setClearButtonEnabled(True)
         self.queue_search_input.textChanged.connect(self._apply_queue_filter)
@@ -4085,11 +4607,11 @@ class MainWindow(QMainWindow):
             qt_layout.addWidget(pill)
             self.filter_pills[cat] = pill
 
-        self.inspector_toggle_btn = QPushButton("Inspector")
+        self.inspector_toggle_btn = QPushButton("Torrent Details")
         self.inspector_toggle_btn.setObjectName("filterPill")
         self.inspector_toggle_btn.setCheckable(True)
-        self.inspector_toggle_btn.setChecked(False)
-        self.inspector_toggle_btn.setToolTip("Show or hide the BitTorrent Inspector (General, Trackers, Peers, Content, HTTP Sources)")
+        self.inspector_toggle_btn.setChecked(True)
+        self.inspector_toggle_btn.setToolTip("Show or hide the dockable Torrent Details panel (General, Graph, Trackers, Peers, Content, HTTP Sources)")
         self.inspector_toggle_btn.toggled.connect(self._toggle_torrent_inspector)
         qt_layout.addWidget(self.inspector_toggle_btn)
 
@@ -4102,34 +4624,22 @@ class MainWindow(QMainWindow):
 
         # MAIN QUEUE TREE
         self.tree = QTreeWidget()
-        self.tree.setColumnCount(7)
-        self.tree.setHeaderLabels(["Filename / Folder", "Sel", "Status", "Progress", "Speed", "ETA", "Size"])
+        self.tree.setUniformRowHeights(True)
+        self.tree.setColumnCount(len(QUEUE_COLUMNS))
+        self.tree.setHeaderLabels([c[1] for c in QUEUE_COLUMNS])
         self.tree.setItemDelegate(ProgressBarDelegate(self.tree))
 
-        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        self.tree.setColumnWidth(1, 38)
-        self.tree.header().setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-        self.tree.header().setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
-        self.tree.header().setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
-        self.tree.header().setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
-        self.tree.header().setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
+        hdr = self.tree.header()
+        saved_widths = self.settings.get("column_widths", {}) or {}
+        for i, (_ckey, _clbl, default_w, _def_vis, _bt_vis) in enumerate(QUEUE_COLUMNS):
+            hdr.setSectionResizeMode(i, QHeaderView.ResizeMode.Interactive)
+            w = saved_widths.get(str(i))
+            self.tree.setColumnWidth(i, int(w) if (w and int(w) > 0) else default_w)
 
-        saved_widths = self.settings.get("column_widths", {})
-        if saved_widths:
-            for i in range(self.tree.columnCount()):
-                width = saved_widths.get(str(i))
-                if width:
-                    self.tree.setColumnWidth(i, width)
-        else:
-            self.tree.setColumnWidth(0, 320)
-            self.tree.setColumnWidth(2, 110)
-            self.tree.setColumnWidth(3, 110)
-            self.tree.setColumnWidth(4, 90)
-            self.tree.setColumnWidth(5, 80)
-            self.tree.setColumnWidth(6, 120)
-
-        self.tree.header().moveSection(1, 0)
+        hdr.moveSection(1, 0)
+        hdr.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        hdr.customContextMenuRequested.connect(self._show_queue_header_menu)
+        self._apply_queue_column_visibility()
         self.tree.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -4140,23 +4650,7 @@ class MainWindow(QMainWindow):
         self.tree.itemClicked.connect(self.handle_item_clicked)
         self.tree.itemSelectionChanged.connect(self.handle_item_selection_changed)
         self._inspector_user_closed = False
-        self.queue_splitter = QSplitter(Qt.Orientation.Vertical)
-        self.queue_splitter.setChildrenCollapsible(False)
-        self.queue_splitter.addWidget(self.tree)
-
-        self.torrent_inspector = TorrentInspectorPanel(
-            get_engine_cb=self._get_torrent_engine,
-            get_accent_cb=lambda: (get_active_theme() or {}).get("accent", "#d4a24c"),
-            on_task_mutated_cb=self._on_inspector_task_mutated,
-            parent=self,
-        )
-        self.torrent_inspector.closed_by_user.connect(self._on_inspector_closed_by_user)
-        self.torrent_inspector.setVisible(False)
-        self.queue_splitter.addWidget(self.torrent_inspector)
-        self.queue_splitter.setStretchFactor(0, 3)
-        self.queue_splitter.setStretchFactor(1, 2)
-        self.queue_splitter.setSizes([420, 260])
-        main_layout.addWidget(self.queue_splitter, stretch=1)
+        main_layout.addWidget(self.tree, stretch=1)
 
         # --- MODULAR DOCK 1: INGEST & LINKS ---
         ingest_wrap = QWidget()
@@ -4183,6 +4677,7 @@ class MainWindow(QMainWindow):
         left_header.addWidget(open_tor_btn)
 
         paste_btn = QPushButton("Paste Clipboard")
+        paste_btn.setToolTip("Paste download URLs or magnet links from your clipboard into the box below.")
         paste_btn.clicked.connect(self.paste_from_clipboard)
         left_header.addWidget(paste_btn)
         left_layout.addLayout(left_header)
@@ -4211,6 +4706,7 @@ class MainWindow(QMainWindow):
         left_layout.addLayout(dir_row)
 
         add_btn = QPushButton("Add to Queue")
+        add_btn.setToolTip("Add the links or magnet URLs above to the download queue.")
         add_btn.setObjectName("primaryBtn")
         add_btn.clicked.connect(self.add_links)
         left_layout.addWidget(add_btn)
@@ -4299,39 +4795,57 @@ class MainWindow(QMainWindow):
         self.controls_box_layout.setSpacing(7)
 
         self.select_all_btn = QPushButton("Select All")
+        self.select_all_btn.setToolTip("Select or deselect all visible items in the download queue.")
         self.select_all_btn.clicked.connect(self.toggle_select_all)
         self.controls_box_layout.addWidget(self.select_all_btn)
 
+        self.collapse_btn = QPushButton("Collapse")
+        self.collapse_btn.setToolTip("Collapse the selected download folder(s). Use with Select All to collapse everything.")
+        self.collapse_btn.clicked.connect(self.collapse_selected)
+        self.controls_box_layout.addWidget(self.collapse_btn)
+
+        self.expand_btn = QPushButton("Expand")
+        self.expand_btn.setToolTip("Expand the selected download folder(s). Use with Select All to expand everything.")
+        self.expand_btn.clicked.connect(self.expand_selected)
+        self.controls_box_layout.addWidget(self.expand_btn)
+
         self.start_btn = QPushButton("Start / Resume")
         self.start_btn.setObjectName("successBtn")
+        self.start_btn.setToolTip("Start queued downloads or resume paused ones.")
         self.start_btn.clicked.connect(self.start_downloads)
         self.controls_box_layout.addWidget(self.start_btn)
 
         self.pause_btn = QPushButton("Pause")
         self.pause_btn.setObjectName("warningBtn")
+        self.pause_btn.setToolTip("Pause the selected active download(s).")
         self.pause_btn.clicked.connect(self.pause_selected)
         self.controls_box_layout.addWidget(self.pause_btn)
 
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setObjectName("dangerBtn")
+        self.cancel_btn.setToolTip("Cancel the selected active download(s) and stop their transfers.")
         self.cancel_btn.clicked.connect(self.cancel_selected)
         self.controls_box_layout.addWidget(self.cancel_btn)
 
         self.retry_btn = QPushButton("Retry")
         self.retry_btn.setObjectName("purpleBtn")
+        self.retry_btn.setToolTip("Retry the selected failed or canceled download(s).")
         self.retry_btn.clicked.connect(self.retry_selected)
         self.controls_box_layout.addWidget(self.retry_btn)
 
         self.force_redownload_btn = QPushButton("Force Redownload")
         self.force_redownload_btn.setObjectName("darkRedBtn")
+        self.force_redownload_btn.setToolTip("Re-download the selected item(s) from scratch, overwriting existing files.")
         self.force_redownload_btn.clicked.connect(self.force_redownload_selected)
         self.controls_box_layout.addWidget(self.force_redownload_btn)
 
         self.copy_log_btn = QPushButton("Copy Error Details")
+        self.copy_log_btn.setToolTip("Copy the error message and details for the selected item(s) to the clipboard.")
         self.copy_log_btn.clicked.connect(self.copy_selected_error_log)
         self.controls_box_layout.addWidget(self.copy_log_btn)
 
         self.delete_btn = QPushButton("Delete")
+        self.delete_btn.setToolTip("Remove the selected item(s) from the download queue.")
         self.delete_btn.clicked.connect(self.delete_selected)
         self.controls_box_layout.addWidget(self.delete_btn)
 
@@ -4339,13 +4853,58 @@ class MainWindow(QMainWindow):
 
         self.extract_checkbox = QCheckBox("Auto-Extract")
         self.extract_checkbox.setChecked(self.settings.get("extract_after_download", False))
+        self.extract_checkbox.setToolTip("Automatically extract supported archives (.zip, .rar, .7z) once finished.")
         self.controls_box_layout.addWidget(self.extract_checkbox)
 
         clear_btn = QPushButton("Clear Done")
+        clear_btn.setToolTip("Remove all completed items from the queue list (keeps downloaded files on disk).")
         clear_btn.clicked.connect(self.clear_finished)
         self.controls_box_layout.addWidget(clear_btn)
 
         controls_wrap_l.addWidget(controls_card)
+
+        # --- MODULAR DOCK 4: TORRENT DETAILS ---
+        torrent_details_wrap = QWidget()
+        torrent_details_wrap_l = QVBoxLayout(torrent_details_wrap)
+        torrent_details_wrap_l.setContentsMargins(6, 4, 6, 6)
+        torrent_details_wrap_l.setSpacing(0)
+
+        self.torrent_inspector = TorrentInspectorPanel(
+            get_engine_cb=self._get_torrent_engine,
+            get_accent_cb=lambda: (get_active_theme() or {}).get("accent", "#d4a24c"),
+            on_task_mutated_cb=self._on_inspector_task_mutated,
+            parent=torrent_details_wrap,
+        )
+        self.torrent_inspector.closed_by_user.connect(self._on_inspector_closed_by_user)
+        self.torrent_inspector.pieces_popout_requested.connect(
+            lambda: self._pop_out_torrent_subpanel("torrent_pieces", float_window=True)
+        )
+        self.torrent_inspector.tab_popout_requested.connect(
+            lambda pid, gpos: self._pop_out_torrent_subpanel(pid, float_window=True, global_pos=gpos)
+        )
+        torrent_details_wrap_l.addWidget(self.torrent_inspector)
+
+        # --- STANDALONE MODULAR TORRENT SUBPANELS (Pieces Bar + detachable tabs) ---
+        self._torrent_subpanel_layouts = {}
+        subpanel_widgets = []
+        pieces_wrap = QWidget()
+        pieces_wrap_l = QVBoxLayout(pieces_wrap)
+        pieces_wrap_l.setContentsMargins(6, 4, 6, 6)
+        pieces_wrap_l.setSpacing(0)
+        self.standalone_pieces_panel = StandalonePieceMapPanel(pieces_wrap)
+        pieces_wrap_l.addWidget(self.standalone_pieces_panel)
+        self.torrent_inspector.register_external_pieces_panel(self.standalone_pieces_panel)
+        subpanel_widgets.append(("torrent_pieces", pieces_wrap))
+
+        for sub_pid in layout_manager.TORRENT_SUBPANEL_IDS:
+            if sub_pid == "torrent_pieces":
+                continue
+            sw = QWidget()
+            sl = QVBoxLayout(sw)
+            sl.setContentsMargins(6, 4, 6, 6)
+            sl.setSpacing(0)
+            self._torrent_subpanel_layouts[sub_pid] = sl
+            subpanel_widgets.append((sub_pid, sw))
 
         # Register modular pop-out QDockWidgets
         self.docks = {}
@@ -4355,12 +4914,24 @@ class MainWindow(QMainWindow):
             "ingest": (ingest_wrap, left_card, left_title),
             "telemetry": (telemetry_wrap, right_card, right_title),
             "controls": (controls_wrap, controls_card),
+            "torrent_details": (torrent_details_wrap, self.torrent_inspector, self.torrent_inspector.title_lbl),
         }
-        for pid, content_widget in (
+        for sub_pid, sw in subpanel_widgets:
+            panel_ctx_targets[sub_pid] = (sw,)
+
+        self.torrent_inspector.set_external_visibility_cb(
+            lambda: any(
+                pid in self.docks and self.docks[pid].isVisible()
+                for pid in layout_manager.TORRENT_SUBPANEL_IDS
+            )
+        )
+
+        for pid, content_widget in [
             ("ingest", ingest_wrap),
             ("telemetry", telemetry_wrap),
             ("controls", controls_wrap),
-        ):
+            ("torrent_details", torrent_details_wrap),
+        ] + subpanel_widgets:
             meta = layout_manager.PANEL_META[pid]
             dock = ModularDockWidget(pid, f"BrassFork — {meta['title']}", self)
             dock.setObjectName(meta["object_name"])
@@ -4464,7 +5035,7 @@ class MainWindow(QMainWindow):
             action = QAction(f"{name} Theme", self.theme_menu, checkable=True)
             self._theme_action_group.addAction(action)
             action.setChecked(name == current_theme)
-            action.triggered.connect(lambda checked=False, t=name: QTimer.singleShot(0, lambda tn=t: self.switch_theme(tn)))
+            action.triggered.connect(lambda checked=False, t=name: (self.theme_menu.hide(), QTimer.singleShot(0, lambda tn=t: self.switch_theme(tn))))
             self.theme_menu.addAction(action)
             self.theme_actions[name] = action
 
@@ -4474,7 +5045,7 @@ class MainWindow(QMainWindow):
                 action = QAction(name, self.theme_menu, checkable=True)
                 self._theme_action_group.addAction(action)
                 action.setChecked(name == current_theme)
-                action.triggered.connect(lambda checked=False, t=name: QTimer.singleShot(0, lambda tn=t: self.switch_theme(tn)))
+                action.triggered.connect(lambda checked=False, t=name: (self.theme_menu.hide(), QTimer.singleShot(0, lambda tn=t: self.switch_theme(tn))))
                 self.theme_menu.addAction(action)
                 self.theme_actions[name] = action
 
@@ -4492,48 +5063,42 @@ class MainWindow(QMainWindow):
         self.theme_menu.addAction(open_folder_action)
 
     def _start_theme_prewarm(self):
-        """Pre-resolve theme specs and decode + pre-scale wallpaper QImages off the UI thread
-        so switching themes later has zero disk, JPEG decode, or SmoothTransformation latency."""
+        """Pre-resolve theme specs, warm Tier-1 compressed wallpaper bytes (<= 3 MiB), and
+        pre-decode 1 wallpaper at physical target pixels off the UI thread."""
         if getattr(self, "_closing", False):
             return
-        target_w = max(1, self.width())
-        target_h = max(1, self.height())
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        phys_w = max(1, int(round(self.width() * dpr)))
+        phys_h = max(1, int(round(self.height() * dpr)))
         def _worker():
             try:
                 for name in list_theme_names():
                     spec = resolve_theme(name)
+                    # Pre-populate compiled runtime QSS cache too
+                    _optimize_qss_for_runtime(spec.get("qss", ""), cache_result=True, spec=spec)
                     bg = spec.get("background", {})
                     bg_path = bg.get("resolved_image", "")
                     fit = bg.get("fit", "cover")
                     if bg_path and os.path.isfile(bg_path):
-                        img = _PREWARMED_BG_IMAGES.get(bg_path)
-                        if img is None:
-                            img = QImage(bg_path)
+                        _read_bg_file_bytes(bg_path)
+                        skey = (bg_path, phys_w, phys_h, fit)
+                        if skey not in _PREWARMED_SCALED_BG and len(_PREWARMED_SCALED_BG) < 1:
+                            img = _decode_wallpaper_to_target(bg_path, phys_w, phys_h, fit)
                             if not img.isNull():
-                                _PREWARMED_BG_IMAGES[bg_path] = img
-                        if img is not None and not img.isNull():
-                            skey = (bg_path, target_w, target_h, fit)
-                            if skey not in _PREWARMED_SCALED_BG:
-                                if fit == "contain":
-                                    aspect = Qt.AspectRatioMode.KeepAspectRatio
-                                elif fit == "stretch":
-                                    aspect = Qt.AspectRatioMode.IgnoreAspectRatio
-                                else:
-                                    aspect = Qt.AspectRatioMode.KeepAspectRatioByExpanding
-                                _PREWARMED_SCALED_BG[skey] = img.scaled(
-                                    target_w, target_h, aspect, Qt.TransformationMode.SmoothTransformation
-                                )
+                                _PREWARMED_SCALED_BG[skey] = img
             except Exception:
                 pass
-        threading.Thread(target=_worker, daemon=True).start()
+        threading.Thread(target=_worker, name="BrassFork-ThemePrewarm", daemon=True).start()
 
     def reload_themes(self):
         invalidate_theme_cache()
         _PREWARMED_BG_IMAGES.clear()
         _PREWARMED_SCALED_BG.clear()
-        self._bg_raw_cache.clear()
-        self._bg_scaled_cache.clear()
-        self._bg_composited_cache.clear()
+        self._clear_bg_caches()
+        with _BG_BYTES_CACHE_LOCK:
+            _BG_BYTES_CACHE.clear()
+            global _BG_BYTES_CACHE_BYTES
+            _BG_BYTES_CACHE_BYTES = 0
         self._bg_pixmap = None
         self._bg_pixmap_path = ""
         current = self.settings.get("theme", "Dark")
@@ -4564,33 +5129,24 @@ class MainWindow(QMainWindow):
             _LIVE_DRAG_ACTIVE = False
             dispose_dialog(dlg)
             self._bg_live_scratch = None
-            dlg.hide()
-            dlg.setParent(None)
-            dlg.deleteLater()
-            purge_qt_style_caches(QApplication.instance(), reset_stylesheet=(_LIVE_QSS_APPLY_COUNT > 0))
+            # Only perform the heavy double-QSS reset after intense live-drag sessions
+            purge_qt_style_caches(QApplication.instance(), reset_stylesheet=(_LIVE_QSS_APPLY_COUNT >= 12))
 
     def _on_theme_studio_saved(self, saved_name: str):
+        global _LIVE_QSS_APPLY_COUNT
         invalidate_theme_cache()
-        _PREWARMED_BG_IMAGES.clear()
-        _PREWARMED_SCALED_BG.clear()
-        self._bg_raw_cache.clear()
-        self._bg_scaled_cache.clear()
+        # Keep Tier-1 compressed wallpaper bytes warm; only clear composited tint/scrim cache
         self._bg_composited_cache.clear()
-        self._bg_pixmap = None
-        self._bg_pixmap_path = ""
+        self._bg_composited_bytes = 0
         self.settings["theme"] = saved_name
         self._rebuild_theme_menu()
         self.switch_theme(saved_name, force=True)
+        _LIVE_QSS_APPLY_COUNT = 0
 
     def _on_theme_studio_changed(self, active_override: str = None):
         invalidate_theme_cache()
-        _PREWARMED_BG_IMAGES.clear()
-        _PREWARMED_SCALED_BG.clear()
-        self._bg_raw_cache.clear()
-        self._bg_scaled_cache.clear()
         self._bg_composited_cache.clear()
-        self._bg_pixmap = None
-        self._bg_pixmap_path = ""
+        self._bg_composited_bytes = 0
         available = list_theme_names()
         if active_override and active_override in available:
             self.settings["theme"] = active_override
@@ -4598,84 +5154,117 @@ class MainWindow(QMainWindow):
             self.settings["theme"] = "Dark"
         self._rebuild_theme_menu()
 
-    def _get_raw_bg_pixmap(self, bg_path: str):
-        if not bg_path:
-            return None
-        pm = self._bg_raw_cache.get(bg_path)
-        if pm is not None:
-            return pm
-        prewarmed = _PREWARMED_BG_IMAGES.pop(bg_path, None)
-        if prewarmed is not None and not prewarmed.isNull():
-            pm = QPixmap.fromImage(prewarmed)
-        elif os.path.isfile(bg_path):
-            pm = QPixmap(bg_path)
-        else:
-            return None
-        if pm.isNull():
-            return None
-        self._bg_raw_cache.clear()
-        self._bg_raw_cache[bg_path] = pm
-        return pm
+    def _composited_cache_key(self, spec: dict, rect, dpr: float):
+        bg = spec.get("background", {})
+        fit = bg.get("fit", "cover")
+        opacity = float(bg.get("opacity", 0.50))
+        scrim_opacity = float(bg.get("scrim_opacity", 0.50))
+        scrim_color = bg.get("scrim_color", spec["colors"]["window_bg"])
+        win_bg = spec["colors"]["window_bg"]
+        phys_w = max(1, int(round(rect.width() * dpr)))
+        phys_h = max(1, int(round(rect.height() * dpr)))
+        return (
+            self._bg_pixmap_path, phys_w, phys_h, round(dpr, 2), fit,
+            round(opacity, 3), round(scrim_opacity, 3), str(scrim_color), str(win_bg),
+        )
 
-    def _on_bg_ready(self, bg_path: str, raw_img, scaled_img):
+    def _put_composited_bg(self, cache_key, pm: QPixmap):
+        """Tier-2 byte-budgeted LRU (<= 12 MiB) for opaque composited backdrops.
+        Holds 2-3 themes at 1080p/720p for 0 ms instant toggling; caps to 1 at 4K."""
+        pm_bytes = max(1, pm.width() * pm.height() * 4)
+        old = self._bg_composited_cache.pop(cache_key, None)
+        if old is not None:
+            self._bg_composited_bytes = max(0, self._bg_composited_bytes - max(1, old.width() * old.height() * 4))
+        while self._bg_composited_cache and (self._bg_composited_bytes + pm_bytes) > _BG_COMPOSITED_MAX_BYTES:
+            _, evicted = self._bg_composited_cache.popitem(last=False)
+            self._bg_composited_bytes = max(0, self._bg_composited_bytes - max(1, evicted.width() * evicted.height() * 4))
+        self._bg_composited_cache[cache_key] = pm
+        self._bg_composited_bytes += pm_bytes
+
+    def _clear_bg_caches(self):
+        self._bg_raw_cache.clear()
+        self._bg_scaled_cache.clear()
+        self._bg_composited_cache.clear()
+        self._bg_composited_bytes = 0
+
+    def _on_bg_ready(self, bg_path: str, decoded_img, meta):
         if getattr(self, "_closing", False) or bg_path != self._bg_pixmap_path:
             return
-        if raw_img is not None and not raw_img.isNull():
-            pm = QPixmap.fromImage(raw_img)
-            if not pm.isNull():
-                self._bg_raw_cache.clear()
-                self._bg_raw_cache[bg_path] = pm
-                self._bg_pixmap = pm
-                if scaled_img is not None and not scaled_img.isNull():
-                    sp = QPixmap.fromImage(scaled_img)
-                    if not sp.isNull():
-                        spec = get_active_theme()
-                        fit = spec.get("background", {}).get("fit", "cover")
-                        skey = (bg_path, sp.width(), sp.height(), fit)
-                        self._bg_scaled_cache[skey] = sp
-                self._bg_composited_cache.clear()
+        self._bg_decode_pending_path = ""
+        if decoded_img is not None and not decoded_img.isNull():
+            sp = QPixmap.fromImage(decoded_img)
+            if not sp.isNull():
+                phys_w, phys_h, fit = meta
+                skey = (bg_path, phys_w, phys_h, fit)
+                self._bg_scaled_cache.clear()
+                self._bg_scaled_cache[skey] = sp
+                self._bg_pixmap = sp
                 self.update()
 
     def reload_theme_background(self, async_load: bool = False, apply_title_bar: bool = True):
         spec = get_active_theme()
         bg = spec.get("background", {})
         bg_path = bg.get("resolved_image", "")
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        rect = self.rect()
         if bg_path != self._bg_pixmap_path:
             self._bg_pixmap_path = bg_path
-            if async_load and bg_path and bg_path not in self._bg_raw_cache and bg_path not in _PREWARMED_BG_IMAGES and os.path.isfile(bg_path):
+            if not bg_path:
                 self._bg_pixmap = None
-                target_w = max(1, self.width())
-                target_h = max(1, self.height())
-                fit = bg.get("fit", "cover")
-                def _decode_worker():
-                    try:
-                        img = QImage(bg_path)
-                        if img.isNull():
-                            return
-                        if fit == "contain":
-                            aspect = Qt.AspectRatioMode.KeepAspectRatio
-                        elif fit == "stretch":
-                            aspect = Qt.AspectRatioMode.IgnoreAspectRatio
-                        else:
-                            aspect = Qt.AspectRatioMode.KeepAspectRatioByExpanding
-                        scaled = img.scaled(target_w, target_h, aspect, Qt.TransformationMode.SmoothTransformation)
-                        self._bg_ready.emit(bg_path, img, scaled)
-                    except Exception:
-                        pass
-                threading.Thread(target=_decode_worker, name="BrassFork-BgDecode", daemon=True).start()
+                self._bg_decode_pending_path = ""
             else:
-                self._bg_pixmap = self._get_raw_bg_pixmap(bg_path)
+                # Fast-path: if exact composited backdrop is already in Tier-2 LRU, zero decode needed!
+                ckey = self._composited_cache_key(spec, rect, dpr)
+                if ckey in self._bg_composited_cache:
+                    self._bg_composited_cache.move_to_end(ckey)
+                    self._bg_pixmap = self._bg_composited_cache[ckey]
+                    self._bg_decode_pending_path = ""
+                else:
+                    phys_w = max(1, int(round(rect.width() * dpr)))
+                    phys_h = max(1, int(round(rect.height() * dpr)))
+                    fit = bg.get("fit", "cover")
+                    skey = (bg_path, phys_w, phys_h, fit)
+                    pre_img = _PREWARMED_SCALED_BG.pop(skey, None)
+                    if pre_img is not None and not pre_img.isNull():
+                        sp = QPixmap.fromImage(pre_img)
+                        self._bg_scaled_cache.clear()
+                        self._bg_scaled_cache[skey] = sp
+                        self._bg_pixmap = sp
+                        self._bg_decode_pending_path = ""
+                    elif async_load and os.path.isfile(bg_path):
+                        self._bg_pixmap = None
+                        self._bg_decode_pending_path = bg_path
+                        def _decode_worker():
+                            img = QImage()
+                            try:
+                                img = _decode_wallpaper_to_target(bg_path, phys_w, phys_h, fit)
+                            except Exception:
+                                img = QImage()
+                            try:
+                                self._bg_ready.emit(bg_path, img, (phys_w, phys_h, fit))
+                            except Exception:
+                                pass
+                        threading.Thread(target=_decode_worker, name="BrassFork-BgDecode", daemon=True).start()
+                    else:
+                        img = _decode_wallpaper_to_target(bg_path, phys_w, phys_h, fit)
+                        if not img.isNull():
+                            sp = QPixmap.fromImage(img)
+                            self._bg_scaled_cache.clear()
+                            self._bg_scaled_cache[skey] = sp
+                            self._bg_pixmap = sp
+                        else:
+                            self._bg_pixmap = None
         if apply_title_bar and getattr(self, "custom_title_bar", None) is not None:
             self.custom_title_bar.apply_theme_spec(spec)
         for dock in getattr(self, "docks", {}).values():
-            if dock.isFloating():
+            if dock.isVisible() and dock.isFloating():
                 dock.update()
         self.update()
 
-    def _get_scaled_bg_pixmap(self, bg_path: str, size, fit: str):
-        if not bg_path or self._bg_pixmap is None:
+    def _get_scaled_bg_pixmap(self, bg_path: str, phys_w: int, phys_h: int, fit: str):
+        if not bg_path:
             return None
-        skey = (bg_path, size.width(), size.height(), fit)
+        skey = (bg_path, phys_w, phys_h, fit)
         cached = self._bg_scaled_cache.get(skey)
         if cached is not None:
             return cached
@@ -4683,15 +5272,10 @@ class MainWindow(QMainWindow):
         if pre_img is not None and not pre_img.isNull():
             scaled = QPixmap.fromImage(pre_img)
         else:
-            if fit == "contain":
-                aspect = Qt.AspectRatioMode.KeepAspectRatio
-            elif fit == "stretch":
-                aspect = Qt.AspectRatioMode.IgnoreAspectRatio
-            else:
-                aspect = Qt.AspectRatioMode.KeepAspectRatioByExpanding
-            scaled = self._bg_pixmap.scaled(
-                size, aspect, Qt.TransformationMode.SmoothTransformation
-            )
+            img = _decode_wallpaper_to_target(bg_path, phys_w, phys_h, fit)
+            if img.isNull():
+                return None
+            scaled = QPixmap.fromImage(img)
         self._bg_scaled_cache.clear()
         self._bg_scaled_cache[skey] = scaled
         return scaled
@@ -4703,36 +5287,49 @@ class MainWindow(QMainWindow):
         scrim_opacity = float(bg.get("scrim_opacity", 0.50))
         scrim_color = bg.get("scrim_color", spec["colors"]["window_bg"])
         win_bg = spec["colors"]["window_bg"]
-        cache_key = (
-            self._bg_pixmap_path, rect.width(), rect.height(), fit,
-            round(opacity, 3), round(scrim_opacity, 3), str(scrim_color), str(win_bg),
-        )
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        phys_w = max(1, int(round(rect.width() * dpr)))
+        phys_h = max(1, int(round(rect.height() * dpr)))
+        cache_key = self._composited_cache_key(spec, rect, dpr)
         cached = self._bg_composited_cache.get(cache_key)
         if cached is not None:
+            self._bg_composited_cache.move_to_end(cache_key)
+            self._last_painted_bg = cached
             return cached
 
         # During live color dragging, reuse a single scratch QPixmap instead of allocating
         # and caching dozens of multi-megabyte GDI pixmaps in _bg_composited_cache
+        target_sz = QSize(phys_w, phys_h)
         if _LIVE_DRAG_ACTIVE:
             scratch = getattr(self, "_bg_live_scratch", None)
-            if scratch is None or scratch.size() != rect.size():
-                scratch = QPixmap(rect.size())
+            if scratch is None or scratch.size() != target_sz:
+                scratch = QPixmap(target_sz)
+                scratch.setDevicePixelRatio(dpr)
                 self._bg_live_scratch = scratch
             composed = scratch
         else:
-            composed = QPixmap(rect.size())
+            composed = QPixmap(target_sz)
+            composed.setDevicePixelRatio(dpr)
         composed.fill(_qcolor(win_bg, "#101421"))
         cp = QPainter(composed)
-        cp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        if self._bg_pixmap is not None and bg.get("resolved_image") and opacity > 0.005:
-            scaled = self._get_scaled_bg_pixmap(self._bg_pixmap_path, rect.size(), fit)
+        bg_pending = (getattr(self, "_bg_decode_pending_path", "") == self._bg_pixmap_path and self._bg_pixmap is None)
+        if self._bg_pixmap_path and bg.get("resolved_image") and opacity > 0.005 and not bg_pending:
+            scaled = self._get_scaled_bg_pixmap(self._bg_pixmap_path, phys_w, phys_h, fit)
             if scaled is not None and not scaled.isNull():
-                x = (rect.width() - scaled.width()) // 2
-                y = (rect.height() - scaled.height()) // 2
-                cp.setOpacity(max(0.0, min(1.0, opacity)))
-                cp.drawPixmap(x, y, scaled)
-                cp.setOpacity(1.0)
+                scaled.setDevicePixelRatio(dpr)
+                lw = scaled.width() / dpr
+                lh = scaled.height() / dpr
+                x = int(round((rect.width() - lw) * 0.5))
+                y = int(round((rect.height() - lh) * 0.5))
+                if opacity >= 0.995:
+                    cp.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+                    cp.drawPixmap(x, y, scaled)
+                    cp.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+                else:
+                    cp.setOpacity(max(0.0, min(1.0, opacity)))
+                    cp.drawPixmap(x, y, scaled)
+                    cp.setOpacity(1.0)
 
         if scrim_opacity > 0.005:
             scrim_base = _qcolor(scrim_color, "#0d111e")
@@ -4746,17 +5343,16 @@ class MainWindow(QMainWindow):
             cp.fillRect(rect, QBrush(scrim_grad))
         cp.end()
 
-        if not _LIVE_DRAG_ACTIVE:
-            self._bg_composited_cache.clear()
-            self._bg_composited_cache[cache_key] = composed
-            self._bg_scaled_cache.clear()  # Avoid holding duplicate scaled + composited copies
+        if not _LIVE_DRAG_ACTIVE and not bg_pending:
+            self._put_composited_bg(cache_key, composed)
+            self._bg_scaled_cache.clear()  # Never hold duplicate scaled + composited copies
         self._last_painted_bg = composed
         return composed
 
     def paintEvent(self, event):
         spec = get_active_theme()
         bg = spec.get("background", {})
-        has_wallpaper = self._bg_pixmap is not None and bool(bg.get("resolved_image"))
+        has_wallpaper = bool(self._bg_pixmap_path and bg.get("resolved_image"))
         if not has_wallpaper and not has_custom_background_paint(spec):
             super().paintEvent(event)
             if not self.isMaximized() and not self.isFullScreen():
@@ -4772,7 +5368,20 @@ class MainWindow(QMainWindow):
         rect = self.rect()
         composed = self._get_composited_background(spec, rect)
         painter = QPainter(self)
-        painter.drawPixmap(0, 0, composed)
+        # Fast opaque partial-rect blit (1:1 physical pixels, no alpha blend or smooth filter)
+        dirty = event.rect().intersected(rect)
+        if not dirty.isEmpty():
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            dpr = composed.devicePixelRatio()
+            if abs(dpr - 1.0) > 1e-3:
+                src_rect = QRectF(
+                    dirty.x() * dpr, dirty.y() * dpr,
+                    dirty.width() * dpr, dirty.height() * dpr,
+                )
+                painter.drawPixmap(QRectF(dirty), composed, src_rect)
+            else:
+                painter.drawPixmap(dirty, composed, dirty)
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
 
         if not self.isMaximized() and not self.isFullScreen():
             border_color = _qcolor(
@@ -4788,7 +5397,7 @@ class MainWindow(QMainWindow):
             return
         # Zero-capture cross-fade veil: reuse outgoing cached backdrop or window_bg color (0 ms DWM stall)
         prev_spec = get_active_theme()
-        prev_bg_pixmap = getattr(self, "_last_painted_bg", None) if (self._bg_pixmap is not None) else None
+        prev_bg_pixmap = getattr(self, "_last_painted_bg", None) if self._bg_pixmap_path else None
         prev_fill = _qcolor(prev_spec.get("colors", {}).get("window_bg", "#0d1117"), "#0d1117")
         show_veil = self.isVisible() and self.width() > 0 and self.height() > 0
         if show_veil and getattr(self, "_theme_transition_overlay", None) is not None:
@@ -5020,6 +5629,12 @@ class MainWindow(QMainWindow):
             dock_all_act.triggered.connect(self.dock_all_floating_panels)
             menu.addAction(dock_all_act)
 
+        if pid in self._torrent_subpanel_layouts:
+            menu.addSeparator()
+            reattach_act = QAction("Dock Back into Torrent Details", menu)
+            reattach_act.triggered.connect(lambda: self._toggle_panel_visibility(pid, False))
+            menu.addAction(reattach_act)
+
         menu.addSeparator()
         hide_act = QAction("Hide Panel", menu)
         hide_act.triggered.connect(lambda: self._toggle_panel_visibility(pid, False))
@@ -5038,6 +5653,8 @@ class MainWindow(QMainWindow):
             self.customize_layout_action.blockSignals(False)
         if hasattr(self, "customize_banner"):
             self.customize_banner.setVisible(self._customize_mode)
+        if hasattr(self, "torrent_inspector"):
+            self.torrent_inspector.set_customize_mode(self._customize_mode)
         self._apply_dock_chrome(self._customize_mode)
         if not self._customize_mode:
             self._capture_layout_state()
@@ -5086,6 +5703,56 @@ class MainWindow(QMainWindow):
             act.blockSignals(True)
             act.setChecked(bool(visible))
             act.blockSignals(False)
+        if pid == "torrent_details" and hasattr(self, "inspector_toggle_btn"):
+            self.inspector_toggle_btn.blockSignals(True)
+            self.inspector_toggle_btn.setChecked(bool(visible))
+            self.inspector_toggle_btn.blockSignals(False)
+        if pid in getattr(self, "_torrent_subpanel_layouts", {}):
+            if visible:
+                self._attach_torrent_tab_to_dock(pid)
+            else:
+                self._return_torrent_tab_to_inspector(pid)
+        elif pid == "torrent_pieces" and hasattr(self, "torrent_inspector"):
+            self.torrent_inspector.ensure_live_refresh()
+
+    def _attach_torrent_tab_to_dock(self, pid: str):
+        lay = self._torrent_subpanel_layouts.get(pid)
+        if lay is None or not hasattr(self, "torrent_inspector"):
+            return
+        w = self.torrent_inspector.detach_tab_widget(pid)
+        if w is not None and lay.indexOf(w) < 0:
+            lay.addWidget(w)
+            w.show()
+        self.torrent_inspector.ensure_live_refresh()
+
+    def _return_torrent_tab_to_inspector(self, pid: str):
+        lay = self._torrent_subpanel_layouts.get(pid)
+        if lay is None or not hasattr(self, "torrent_inspector"):
+            return
+        w = self.torrent_inspector._tab_widgets.get(pid)
+        if w is not None and lay.indexOf(w) >= 0:
+            lay.removeWidget(w)
+        self.torrent_inspector.reattach_tab_widget(pid)
+
+    def _pop_out_torrent_subpanel(self, pid: str, float_window: bool = True, global_pos=None):
+        dock = self.docks.get(pid)
+        if dock is None:
+            return
+        if pid in self._torrent_subpanel_layouts:
+            self._attach_torrent_tab_to_dock(pid)
+        dock.setVisible(True)
+        if float_window:
+            self.pop_out_panel(pid)
+            if global_pos is not None:
+                try:
+                    dock.move(max(0, global_pos.x() - 60), max(0, global_pos.y() - 18))
+                except Exception:
+                    pass
+        dock.raise_()
+        if hasattr(self, "torrent_inspector"):
+            self.torrent_inspector.ensure_live_refresh()
+        self._capture_layout_state()
+        save_settings(self.settings)
 
     def _toggle_panel_visibility(self, pid, visible):
         dock = self.docks.get(pid)
@@ -5139,12 +5806,20 @@ class MainWindow(QMainWindow):
                     self.resizeDocks(right_docks, [int(sizes["right_width"])] * len(right_docks), Qt.Orientation.Horizontal)
             if "telemetry_height" in sizes:
                 self.resizeDocks([self.docks["telemetry"]], [int(sizes["telemetry_height"])], Qt.Orientation.Vertical)
+            if "torrent_details_height" in sizes and "torrent_details" in self.docks:
+                self.resizeDocks([self.docks["torrent_details"]], [int(sizes["torrent_details_height"])], Qt.Orientation.Vertical)
             if "top_height" in sizes:
                 top_docks = [self.docks[p] for p, a in spec["areas"].items() if a == "top"]
                 if top_docks:
                     self.resizeDocks(top_docks, [int(sizes["top_height"])] * len(top_docks), Qt.Orientation.Vertical)
         except Exception as exc:
             logging.error("Deferred resizeDocks error: %s", exc)
+
+    def _should_default_show_torrent_details(self) -> bool:
+        return bool(
+            self.settings.get("include_torrent_details_in_layouts", False)
+            and is_libtorrent_installed()
+        )
 
     def apply_layout_preset(self, preset_name, save=True):
         resolved_name, spec = layout_manager.resolve_preset(preset_name)
@@ -5155,7 +5830,15 @@ class MainWindow(QMainWindow):
                     dock.setFloating(False)
                 area = self._qt_area(spec["areas"][pid])
                 self.addDockWidget(area, dock)
-                dock.setVisible(bool(spec["visible"].get(pid, True)))
+                if pid == "torrent_details":
+                    visible_flag = self._should_default_show_torrent_details()
+                elif pid in layout_manager.TORRENT_SUBPANEL_IDS:
+                    visible_flag = False
+                    if pid in getattr(self, "_torrent_subpanel_layouts", {}):
+                        self._return_torrent_tab_to_inspector(pid)
+                else:
+                    visible_flag = bool(spec["visible"].get(pid, True))
+                dock.setVisible(visible_flag)
 
             for first, second, orient in spec.get("splits", []):
                 qt_orient = Qt.Orientation.Vertical if orient == "vertical" else Qt.Orientation.Horizontal
@@ -5207,13 +5890,31 @@ class MainWindow(QMainWindow):
         finally:
             dispose_dialog(dlg)
 
+    def _apply_bittorrent_wizard_choices(self, installed_version, include_td: bool, show_bt_cols: bool):
+        if not installed_version:
+            return
+        self.settings["include_torrent_details_in_layouts"] = bool(include_td)
+        self.settings["show_bt_columns_by_default"] = bool(show_bt_cols)
+        if self.settings.get("layout_preset", layout_manager.DEFAULT_PRESET) != "Custom":
+            self._toggle_panel_visibility("torrent_details", self._should_default_show_torrent_details())
+        vis = dict(self.settings.get("visible_columns") or self._default_queue_column_visibility())
+        for k in COMMON_BT_COLUMN_KEYS:
+            vis[k] = bool(show_bt_cols)
+        self.settings["visible_columns"] = vis
+        self._apply_queue_column_visibility()
+        save_settings(self.settings)
+
     def open_bittorrent_setup_dialog(self):
         dlg = BitTorrentSetupDialog(parent=self)
         try:
             dlg.exec()
             dont_show = bool(dlg.dont_show_again)
+            installed_ver = dlg.installed_version
+            inc_td = bool(dlg.include_torrent_details_in_layouts)
+            show_cols = bool(dlg.show_bt_columns_by_default)
         finally:
             dispose_dialog(dlg)
+        self._apply_bittorrent_wizard_choices(installed_ver, inc_td, show_cols)
         if dont_show and not self.settings.get("hide_bittorrent_prompt", False):
             self.settings["hide_bittorrent_prompt"] = True
             save_settings(self.settings)
@@ -5344,6 +6045,21 @@ class MainWindow(QMainWindow):
             vis["search_bar"] = True
             self.settings["panel_visibility"] = vis
             self.settings["queue_toolbar_v1022_restored"] = True
+            save_settings(self.settings)
+        if not self.settings.get("torrent_details_panel_b52_init", False) and "torrent_details" in self.docks:
+            td_dock = self.docks["torrent_details"]
+            ctrl_dock = self.docks.get("controls")
+            if not td_dock.isFloating():
+                self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, td_dock)
+                if ctrl_dock is not None and not ctrl_dock.isFloating() and self.dockWidgetArea(ctrl_dock) == Qt.DockWidgetArea.BottomDockWidgetArea:
+                    self.splitDockWidget(ctrl_dock, td_dock, Qt.Orientation.Vertical)
+            show_td = self._should_default_show_torrent_details()
+            if saved_preset != "Custom":
+                td_dock.setVisible(show_td)
+                vis["torrent_details"] = show_td
+            self.settings["panel_visibility"] = vis
+            self.settings["torrent_details_panel_b52_init"] = True
+            self._capture_layout_state()
             save_settings(self.settings)
         show_bar = bool(vis.get("search_bar", True))
         self.queue_toolbar.setVisible(show_bar)
@@ -5540,6 +6256,146 @@ class MainWindow(QMainWindow):
         if sep_item is not None:
             sep_item.setHidden(not any_completed_visible)
 
+    def _default_queue_column_visibility(self) -> dict:
+        show_bt = bool(
+            self.settings.get("show_bt_columns_by_default", False)
+            and is_libtorrent_installed()
+        )
+        return {
+            key: bool(def_vis or (bt_vis and show_bt))
+            for key, _lbl, _w, def_vis, bt_vis in QUEUE_COLUMNS
+        }
+
+    def _apply_queue_column_visibility(self):
+        defaults = self._default_queue_column_visibility()
+        saved = self.settings.get("visible_columns") or {}
+        for idx, (key, _lbl, default_w, _def_vis, _bt_vis) in enumerate(QUEUE_COLUMNS):
+            if idx == 0:
+                visible = True
+            elif key in saved:
+                visible = bool(saved[key])
+            else:
+                visible = bool(defaults.get(key, False))
+            self.tree.setColumnHidden(idx, not visible)
+            if visible and self.tree.columnWidth(idx) <= 0:
+                self.tree.setColumnWidth(idx, default_w)
+
+    def _set_queue_column_visible(self, col_idx: int, visible: bool, save: bool = True):
+        if col_idx == 0:
+            return
+        key, _lbl, default_w, _def_vis, _bt_vis = QUEUE_COLUMNS[col_idx]
+        self.tree.setColumnHidden(col_idx, not bool(visible))
+        if visible and self.tree.columnWidth(col_idx) <= 0:
+            self.tree.setColumnWidth(col_idx, default_w)
+        vis = dict(self.settings.get("visible_columns") or self._default_queue_column_visibility())
+        vis[key] = bool(visible)
+        self.settings["visible_columns"] = vis
+        if save:
+            save_settings(self.settings)
+
+    def _reset_queue_columns_to_default(self):
+        self.settings["visible_columns"] = {}
+        self._apply_queue_column_visibility()
+        save_settings(self.settings)
+
+    def _get_all_batch_items(self):
+        batches = []
+        for i in range(self.tree.topLevelItemCount()):
+            it = self.tree.topLevelItem(i)
+            if it is not None and not self._is_separator_item(it):
+                batches.append(it)
+        return batches
+
+    def _get_selected_batch_items(self, fallback_item=None):
+        """Resolve all unique top-level folder/batch items targeted by checkboxes (Select All)
+        or row selection (mapping selected child files up to their parent folder)."""
+        seen = set()
+        batches = []
+
+        def _add_batch(node):
+            if node is None or self._is_separator_item(node):
+                return
+            parent = node.parent()
+            batch = parent if parent is not None else node
+            if batch is not None and not self._is_separator_item(batch):
+                bid = id(batch)
+                if bid not in seen:
+                    seen.add(bid)
+                    batches.append(batch)
+
+        for batch in self._get_all_batch_items():
+            if batch.checkState(1) == Qt.CheckState.Checked:
+                _add_batch(batch)
+                continue
+            for j in range(batch.childCount()):
+                ch = batch.child(j)
+                if ch is not None and ch.checkState(1) == Qt.CheckState.Checked:
+                    _add_batch(batch)
+                    break
+
+        for sel_it in self.tree.selectedItems():
+            _add_batch(sel_it)
+
+        if not batches and fallback_item is not None:
+            _add_batch(fallback_item)
+        return batches
+
+    def collapse_selected(self, checked=False, fallback_item=None):
+        for batch in self._get_selected_batch_items(fallback_item=fallback_item):
+            if batch.childCount() > 0:
+                batch.setExpanded(False)
+
+    def expand_selected(self, checked=False, fallback_item=None):
+        for batch in self._get_selected_batch_items(fallback_item=fallback_item):
+            if batch.childCount() > 0:
+                batch.setExpanded(True)
+
+    def collapse_all_folders(self):
+        for batch in self._get_all_batch_items():
+            if batch.childCount() > 0:
+                batch.setExpanded(False)
+
+    def expand_all_folders(self):
+        for batch in self._get_all_batch_items():
+            if batch.childCount() > 0:
+                batch.setExpanded(True)
+
+    def _show_queue_header_menu(self, position):
+        menu = QMenu(self)
+        hdr = self.tree.header()
+        logical_col = hdr.logicalIndexAt(position.x())
+        if logical_col == 0:
+            has_folders = any(b.childCount() > 0 for b in self._get_all_batch_items())
+            collapse_all_act = QAction("Collapse All", menu)
+            collapse_all_act.setEnabled(has_folders)
+            collapse_all_act.triggered.connect(self.collapse_all_folders)
+            menu.addAction(collapse_all_act)
+
+            expand_all_act = QAction("Expand All", menu)
+            expand_all_act.setEnabled(has_folders)
+            expand_all_act.triggered.connect(self.expand_all_folders)
+            menu.addAction(expand_all_act)
+            menu.addSeparator()
+        for idx, (key, label, _w, _def_vis, _bt_vis) in enumerate(QUEUE_COLUMNS):
+            if idx == 7:
+                menu.addSeparator()
+            act = QAction(label.replace("&", "&&"), menu)
+            act.setCheckable(True)
+            act.setChecked(not self.tree.isColumnHidden(idx))
+            if idx == 0:
+                act.setEnabled(False)
+            else:
+                act.triggered.connect(lambda checked=False, c=idx: self._set_queue_column_visible(c, checked))
+            menu.addAction(act)
+        menu.addSeparator()
+        reset_act = QAction("Reset Columns to Default", menu)
+        reset_act.triggered.connect(self._reset_queue_columns_to_default)
+        menu.addAction(reset_act)
+        try:
+            menu.exec(self.tree.header().mapToGlobal(position))
+        finally:
+            dispose_dialog(menu)
+
     def show_tree_context_menu(self, position):
         item = self.tree.itemAt(position)
         if self._is_separator_item(item):
@@ -5558,6 +6414,15 @@ class MainWindow(QMainWindow):
         menu.addAction("Extract Now", self.manual_extract_selected)
         menu.addAction("Verify Integrity", self.manual_verify_selected)
         menu.addAction("Open Folder", self.open_selected_folder)
+        target_batches = self._get_selected_batch_items(fallback_item=item)
+        if target_batches:
+            menu.addSeparator()
+            collapse_act = QAction("Collapse", menu)
+            collapse_act.triggered.connect(lambda checked=False, it=item: self.collapse_selected(fallback_item=it))
+            menu.addAction(collapse_act)
+            expand_act = QAction("Expand", menu)
+            expand_act.triggered.connect(lambda checked=False, it=item: self.expand_selected(fallback_item=it))
+            menu.addAction(expand_act)
         if any(t.is_update and t.status == "Completed" for t in self.get_selected_tasks()):
             menu.addAction("Install Update", self.install_selected_update)
         menu.addSeparator()
@@ -5577,7 +6442,7 @@ class MainWindow(QMainWindow):
         torrent_selected = [t for t in selected_for_menu if getattr(t, "backend_type", "http") == "torrent"]
         if torrent_selected:
             menu.addSeparator()
-            inspect_act = QAction("Torrent Inspector (Trackers / Peers / Files)", menu)
+            inspect_act = QAction("Open Torrent Details (Trackers / Peers / Content)", menu)
             inspect_act.triggered.connect(lambda: self._open_torrent_inspector_for(torrent_selected[0]))
             menu.addAction(inspect_act)
 
@@ -5601,7 +6466,7 @@ class MainWindow(QMainWindow):
             seq_act.triggered.connect(self.toggle_sequential_selected_torrents)
             menu.addAction(seq_act)
 
-            fl_act = QAction("Download First && Last Pieces First", menu)
+            fl_act = QAction("Prioritize Start and End (Media Preview)", menu)
             fl_act.setCheckable(True)
             fl_act.setChecked(bool(first_det.get("first_last_piece_prio", False)))
             fl_act.triggered.connect(self.toggle_first_last_selected_torrents)
@@ -5702,19 +6567,19 @@ class MainWindow(QMainWindow):
                     continue
                 placed_batches.add(folder_name)
 
-                # Reorder child tree items inside this folder
+                # Reorder child tree items inside this folder (use id() because PyQt6 QTreeWidgetItem is unhashable)
                 existing_children = []
                 while batch_item.childCount() > 0:
                     existing_children.append(batch_item.takeChild(0))
-                existing_set = set(existing_children)
-                added = set()
+                existing_ids = {id(ch) for ch in existing_children}
+                added_ids = set()
                 for t in ftasks:
                     ti = getattr(t, "tree_item", None)
-                    if ti is not None and ti in existing_set and ti not in added:
+                    if ti is not None and id(ti) in existing_ids and id(ti) not in added_ids:
                         batch_item.addChild(ti)
-                        added.add(ti)
+                        added_ids.add(id(ti))
                 for ch in existing_children:
-                    if ch not in added:
+                    if id(ch) not in added_ids:
                         batch_item.addChild(ch)
 
                 self.tree.addTopLevelItem(batch_item)
@@ -5728,9 +6593,18 @@ class MainWindow(QMainWindow):
         finally:
             self.tree.blockSignals(False)
 
+        # Automatically start queued/paused downloads in the newly applied order
+        for t in self.tasks:
+            if t.status in ("Queued", "Paused", "Pausing..."):
+                t.error_message = ""
+                t.cancel_flag = False
+                t.pause_flag = False
+                t.status = "Pending"
+
         self.settings["queue_sort_mode"] = sort_mode
         save_settings(self.settings)
         self._reorganize_completed_section(force=True)
+        self._apply_queue_filter()
         self.trigger_history_save()
 
     def get_or_create_batch_item(self, folder_name):
@@ -5867,7 +6741,7 @@ class MainWindow(QMainWindow):
             if folder_tasks and all(t.status in ("Completed", "Completed ✓", "Extracted", "Extract Cancelled", "Verified") for t in folder_tasks):
                 batch_item.setExpanded(False)
             else:
-                batch_item.setExpanded(True)
+                batch_item.setExpanded(not bool(self.settings.get("start_folders_collapsed", True)))
         self._reorganize_completed_section(force=True)
 
     def import_links_from_file(self):
@@ -5937,19 +6811,12 @@ class MainWindow(QMainWindow):
             "<hr>"
             f"<h4>What's New in BrassFork {CURRENT_VERSION}:</h4>"
             "<ul>"
-            "<li><b>All-in-One Download Manager &amp; BitTorrent Client Rebrand:</b> BrassFork has grown beyond a single-purpose host downloader into a unified download manager supporting BitTorrent, direct links, and specialized file hosts side by side.</li>"
-            "<li><b>Native BitTorrent Engine (On-Demand libtorrent &gt;= 2.1.3):</b> Installed on demand from PyPI into your user folder so the installer stays slim. Supports <code>magnet:</code> links, <code>.torrent</code> files, per-file selection dialogs, Windows default-app registration, and single-instance loopback IPC handoff.</li>"
-            "<li><b>BitTorrent Privacy &amp; Security Hardening:</b> VPN / network interface kill-switch binding with live status pill, forced MSE/PE encryption, SOCKS5/HTTP proxy with DNS-leak protection, anonymous mode, and strict path-traversal, symlink, and NTFS ADS guards.</li>"
-            "<li><b>Fair-Share Seeding &amp; Post-Processing Harmony:</b> Defaults to a <b>1.00 (1:1)</b> seeding ratio (customizable in Settings), displays inline swarm stats &amp; tooltips with zero extra columns, adds right-click <b>Stop Seeding</b>, <b>Copy Info Hash</b>, and safe <b>Remove &amp; Delete Files…</b>, and connects torrents to <b>Verify Integrity</b> and symlink-safe nested 7-Zip extraction.</li>"
-            "<li><b>Security &amp; Crash-Recovery Hardening:</b> HTTPS/GitHub host &amp; redirect allowlists and Zip-Slip/symlink guards on auto-updates and wheel installs, constant-time digest &amp; IPC token checks, resilient history/settings loading, and clean shutdown/crash recovery.</li>"
-            "<li><b>Dialog &amp; Menu Memory Hygiene:</b> Automatic C++ widget and backing-store disposal on modal/menu close plus cached dialog icons to keep RAM flat across repeated opens.</li>"
-            "<li><b>Developer Options Toolkit:</b> Right-click inside <b>About BrassFork</b> for on-demand dialog launchers, live runtime/RAM diagnostics, one-click <b>Copy Crash Log</b> / <b>Copy Full Support Bundle</b>, and internal build tracking.</li>"
-            "<li><b>One-Click Windows Source Builder:</b> Double-click <code>build_exe.bat</code> on a fresh Windows checkout to automatically bootstrap <code>.venv</code>, install dependencies, and compile <code>dist\BrassFork</code>.</li>"
-            "<li><b>Theme Studio &amp; Instant Theme Switching:</b> Live Dark/Light tone and Primary Accent palette builder, adaptive Quick Moods, 4 Button Styles, 3 bundled neutral wallpapers, Manage Themes multi-select, and zero-hang theme transitions.</li>"
-            "<li><b>Playwright Chromium Auto-Updater &amp; Boot Integrity Check:</b> Automatically downloads and silently updates Google Chrome for Testing Stable builds on demand without bloating the installer.</li>"
-            "<li><b>Download Queue Manager &amp; Modular Pop-Out Layouts:</b> Macro/micro drag-and-drop queue ordering, 4 layout presets, resizable floating panel pop-outs, Completed divider, Close to System Tray, and Boot Auto-Start.</li>"
-            "<li><b>Archive Integrity Verification:</b> Two-stage structural + full 7-Zip CRC verification without extracting—marking clean files <b>Completed ✓</b> and offering one-click re-download of corrupt parts.</li>"
-            "<li><b>Live Telemetry Seasonal Runner (Easter Egg):</b> When downloads are idle, click the Live Telemetry speed graph and press any arrow key to launch a hidden retro runner right inside the telemetry card—featuring a Snowman and falling snow in December, and a Medieval Knight under clouds and stars the rest of the year (<code>Up</code> jump, <code>Down</code> duck/fast-fall, <code>Left</code>/<code>Right</code> move, <code>M</code> mute, <code>Esc</code> exit).</li>"
+            "<li><b>Torrent Details &amp; Detachable Panels:</b> Dockable bottom Torrent Details panel (General, Graph, Trackers, Peers, Content, HTTP Sources) with piece-map bar, per-file priorities, sequential download, Prioritize Start and End (Media Preview), super-seeding, per-torrent speed limits, and detachable sub-panels.</li>"
+            "<li><b>Customizable Queue Columns &amp; Folder Controls:</b> Toggle 18 queue columns from the header right-click menu, start folders collapsed by default, and use Collapse / Expand in Action Controls and context menus (plus Collapse All / Expand All on the Filename / Folder header).</li>"
+            "<li><b>Theme Switching &amp; Memory Improvements:</b> Folded title-bar menu QSS, lazy Torrent Details tabs, bounded wallpaper caches with direct-to-target decode, staged Theme Studio Manage operations, and tighter Appearance &amp; Layout preset cards.</li>"
+            "<li><b>Tooltips &amp; Settings:</b> Added tooltips across Torrent Details, Settings, Action Controls, Queue toolbar, Ingest, and Theme Studio, plus Auto-Start Downloads on Add and opt-in Torrent Details in built-in layouts.</li>"
+            "<li><b>Reliability Fixes:</b> Fixed libtorrent 2.x pause/resume/seeding state handling, interruptible Turnstile cancellation, bounded 8 MiB POSIX disk I/O, thread-safe theme caches, empty folder cleanup, and clean exit teardown.</li>"
+            "<li><b>Live Telemetry Seasonal Runner (Easter Egg):</b> When downloads are idle, click the Live Telemetry speed graph and press any arrow key to launch the hidden runner inside the telemetry card (<code>Up</code> jump, <code>Down</code> duck/fast-fall, <code>Left</code>/<code>Right</code> move, <code>M</code> mute, <code>Esc</code> exit).</li>"
             "</ul>"
             "<hr>"
             "<p><i>See CHANGELOG.md for the full BrassFork &amp; upstream SilverSpoon history.</i></p>"
@@ -5974,7 +6841,7 @@ class MainWindow(QMainWindow):
                     if QApplication.clipboard() is not None else None
                 )
                 menu.addAction(copy_sel)
-            copy_ver = QAction("Copy Version & Build Info", menu)
+            copy_ver = QAction("Copy Version && Build Info", menu)
             copy_ver.triggered.connect(
                 lambda: QApplication.clipboard().setText(f"BrassFork {format_build_label()}")
                 if QApplication.clipboard() is not None else None
@@ -6388,10 +7255,24 @@ class MainWindow(QMainWindow):
         finally:
             dispose_dialog(dialog)
         if accepted and updated is not None:
+            old_inc_td = bool(self.settings.get("include_torrent_details_in_layouts", False))
+            old_bt_cols = bool(self.settings.get("show_bt_columns_by_default", False))
             # Merge (not replace) so keys the dialog doesn't manage — e.g. the
             # off-peak "schedule" — are preserved.
             self.settings.update(updated)
             save_settings(self.settings)
+            new_inc_td = bool(self.settings.get("include_torrent_details_in_layouts", False))
+            if new_inc_td != old_inc_td and self.settings.get("layout_preset", layout_manager.DEFAULT_PRESET) != "Custom":
+                self._toggle_panel_visibility("torrent_details", self._should_default_show_torrent_details())
+            new_bt_cols = bool(self.settings.get("show_bt_columns_by_default", False))
+            if new_bt_cols != old_bt_cols:
+                show_common = bool(new_bt_cols and is_libtorrent_installed())
+                vis = dict(self.settings.get("visible_columns") or self._default_queue_column_visibility())
+                for k in COMMON_BT_COLUMN_KEYS:
+                    vis[k] = show_common
+                self.settings["visible_columns"] = vis
+                self._apply_queue_column_visibility()
+                save_settings(self.settings)
             self.switch_theme(self.settings.get("theme", "Dark"))
             self.max_workers = self.settings.get("max_workers", 3)
             new_timeout = self.settings.get("captcha_timeout", 10)
@@ -6628,10 +7509,10 @@ class MainWindow(QMainWindow):
         for task in scheduled:
             if task.status in ("Queued", "Paused", "Cancelled", "Error",
                                "CAPTCHA Timeout"):
-                task.status = "Pending"
                 task.error_message = ""
                 task.cancel_flag = False
                 task.pause_flag = False
+                task.status = "Pending"
                 started += 1
         logging.info("Download window opened; queued %d task(s).", started)
 
@@ -6642,9 +7523,19 @@ class MainWindow(QMainWindow):
         for task in self.tasks:
             if uids is not None and task.uid not in uids:
                 continue
-            if task.status in ("Downloading", "Pending", "Starting..."):
-                task.pause_flag = True
-                task.status = "Pausing..." if task.status == "Downloading" else "Paused"
+            if (
+                task.status in (
+                    "Downloading", "Pending", "Starting...", "Fetching Metadata...",
+                    "Seeding", "Solving CAPTCHA...",
+                    "Waiting for you to solve CAPTCHA", "Resolving Container...",
+                )
+                or (isinstance(task.status, str) and task.status.startswith("Waiting ("))
+            ):
+                if hasattr(self, "backend_registry"):
+                    self.backend_registry.pause_task(task)
+                else:
+                    task.pause_flag = True
+                    task.status = "Pausing..." if task.status == "Downloading" else "Paused"
 
         session = self.offpeak_session
         self.offpeak_session = None
@@ -6731,23 +7622,33 @@ class MainWindow(QMainWindow):
     def _restore_and_activate_window(self):
         if self._tray_icon is not None and self._tray_icon.isVisible():
             self._tray_icon.hide()
+        was_maximized = self.isMaximized() or bool(self.windowState() & Qt.WindowState.WindowMaximized)
         was_hidden = self.isHidden()
         if was_hidden:
-            self.show()
+            if was_maximized:
+                self.showMaximized()
+            else:
+                self.show()
             animator = getattr(self, "_window_animator", None)
             if animator is not None and self._window_animations_enabled():
                 animator.animate_restore()
             elif self.windowOpacity() < 0.99:
                 self.setWindowOpacity(1.0)
         if self.isMinimized():
-            self.showNormal()
+            if was_maximized:
+                self.showMaximized()
+            else:
+                self.showNormal()
         self.raise_()
         self.activateWindow()
         if sys.platform == "win32":
             try:
                 import ctypes
                 hwnd = int(self.winId())
-                ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                # Only call SW_RESTORE if minimized (IsIconic) — calling SW_RESTORE on a
+                # maximized window un-maximizes it back to normal size!
+                if ctypes.windll.user32.IsIconic(hwnd):
+                    ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
                 ctypes.windll.user32.SetForegroundWindow(hwnd)
             except Exception:
                 pass
@@ -6819,9 +7720,13 @@ class MainWindow(QMainWindow):
         dlg = BitTorrentSetupDialog(self)
         try:
             dlg.exec()
-            dont_show = dlg.dont_show_again_checked()
+            dont_show = bool(dlg.dont_show_again)
+            installed_ver = dlg.installed_version
+            inc_td = bool(dlg.include_torrent_details_in_layouts)
+            show_cols = bool(dlg.show_bt_columns_by_default)
         finally:
             dispose_dialog(dlg)
+        self._apply_bittorrent_wizard_choices(installed_ver, inc_td, show_cols)
         if dont_show:
             self.settings["hide_bittorrent_prompt"] = True
             save_settings(self.settings)
@@ -6833,6 +7738,10 @@ class MainWindow(QMainWindow):
         if low.startswith("magnet:?"):
             display_name = parse_torrent_display_name(cleaned)
             task = DownloadTask(cleaned, save_dir, folder_name=display_name)
+            if self.settings.get("auto_start_on_add", True):
+                task.pause_flag = False
+                task.cancel_flag = False
+                task.status = "Pending"
             self.add_task_to_ui(task)
             return True
 
@@ -6858,7 +7767,7 @@ class MainWindow(QMainWindow):
             return False
 
         selected_indices = None
-        if len(info.get("files") or []) > 1:
+        if len(info.get("files") or []) >= 1:
             picker = TorrentFileSelectionDialog(info, parent=self)
             try:
                 if not picker.exec():
@@ -6881,6 +7790,10 @@ class MainWindow(QMainWindow):
             )
         else:
             task.total_bytes = int(info.get("total_size", 0) or 0)
+        if self.settings.get("auto_start_on_add", True):
+            task.pause_flag = False
+            task.cancel_flag = False
+            task.status = "Pending"
         self.add_task_to_ui(task)
         return True
 
@@ -6929,8 +7842,13 @@ class MainWindow(QMainWindow):
             )
             if ok and folder_name.strip():
                 folder_name = folder_name.strip()
+                auto_start = bool(self.settings.get("auto_start_on_add", True))
                 for link in http_links:
                     task = DownloadTask(link, save_dir, folder_name)
+                    if auto_start:
+                        task.pause_flag = False
+                        task.cancel_flag = False
+                        task.status = "Pending"
                     self.add_task_to_ui(task)
                 added_any = True
 
@@ -6994,6 +7912,7 @@ class MainWindow(QMainWindow):
                 task = next((t for t in self.tasks if t.tree_item == item), None)
                 if task:
                     task.is_selected = (state == Qt.CheckState.Checked)
+        self._sync_torrent_inspector_selection(clicked_item=item)
                     
     def handle_item_selection_changed(self):
         for i in range(self.tree.topLevelItemCount()):
@@ -7021,8 +7940,13 @@ class MainWindow(QMainWindow):
 
     def _get_torrent_engine(self):
         reg = getattr(self, "backend_registry", None)
-        if reg is not None and hasattr(reg, "torrent_backend"):
-            return getattr(reg.torrent_backend, "engine", None)
+        if reg is None:
+            return None
+        tb = getattr(reg, "torrent_backend", None)
+        if tb is None and hasattr(reg, "get"):
+            tb = reg.get("torrent")
+        if tb is not None:
+            return getattr(tb, "_engine", None) or getattr(tb, "engine", None)
         return None
 
     def _on_inspector_task_mutated(self):
@@ -7032,10 +7956,7 @@ class MainWindow(QMainWindow):
 
     def _on_inspector_closed_by_user(self):
         self._inspector_user_closed = True
-        if hasattr(self, "inspector_toggle_btn"):
-            self.inspector_toggle_btn.blockSignals(True)
-            self.inspector_toggle_btn.setChecked(False)
-            self.inspector_toggle_btn.blockSignals(False)
+        self._toggle_panel_visibility("torrent_details", False)
 
     def _toggle_torrent_inspector(self, checked: bool):
         if not hasattr(self, "torrent_inspector"):
@@ -7048,37 +7969,60 @@ class MainWindow(QMainWindow):
             else:
                 any_t = next((t for t in self.tasks if getattr(t, "backend_type", "http") == "torrent"), None)
                 self.torrent_inspector.set_task(any_t)
-            self.torrent_inspector.setVisible(True)
+            self._toggle_panel_visibility("torrent_details", True)
+            dock = self.docks.get("torrent_details")
+            if dock is not None:
+                dock.raise_()
         else:
             self._inspector_user_closed = True
-            self.torrent_inspector.setVisible(False)
+            self._toggle_panel_visibility("torrent_details", False)
 
     def _open_torrent_inspector_for(self, task):
         if not hasattr(self, "torrent_inspector"):
             return
         self._inspector_user_closed = False
         self.torrent_inspector.set_task(task)
-        self.torrent_inspector.setVisible(True)
-        if hasattr(self, "inspector_toggle_btn"):
-            self.inspector_toggle_btn.blockSignals(True)
-            self.inspector_toggle_btn.setChecked(True)
-            self.inspector_toggle_btn.blockSignals(False)
+        self._toggle_panel_visibility("torrent_details", True)
+        dock = self.docks.get("torrent_details")
+        if dock is not None:
+            dock.raise_()
 
-    def _sync_torrent_inspector_selection(self):
+    def _tasks_for_tree_item(self, item):
+        if item is None or self._is_separator_item(item):
+            return []
+        if item.parent() is None:
+            found = []
+            for i in range(item.childCount()):
+                ch = item.child(i)
+                t = next((x for x in self.tasks if x.tree_item == ch), None)
+                if t is not None:
+                    found.append(t)
+            return found
+        t = next((x for x in self.tasks if x.tree_item == item), None)
+        return [t] if t is not None else []
+
+    def _sync_torrent_inspector_selection(self, clicked_item=None):
         if not hasattr(self, "torrent_inspector"):
             return
-        sel = self.get_selected_tasks()
-        torrents = [t for t in sel if getattr(t, "backend_type", "http") == "torrent"]
+        candidates = []
+        if clicked_item is not None:
+            candidates.extend(self._tasks_for_tree_item(clicked_item))
+        if not candidates and hasattr(self, "tree"):
+            cur = self.tree.currentItem()
+            if cur is not None:
+                candidates.extend(self._tasks_for_tree_item(cur))
+            for it in self.tree.selectedItems():
+                for t in self._tasks_for_tree_item(it):
+                    if t not in candidates:
+                        candidates.append(t)
+        if not candidates:
+            candidates = self.get_selected_tasks()
+
+        torrents = [t for t in candidates if getattr(t, "backend_type", "http") == "torrent"]
         if torrents:
             self.torrent_inspector.set_task(torrents[0])
-            if not self._inspector_user_closed and not self.torrent_inspector.isVisible():
-                self.torrent_inspector.setVisible(True)
-                if hasattr(self, "inspector_toggle_btn"):
-                    self.inspector_toggle_btn.blockSignals(True)
-                    self.inspector_toggle_btn.setChecked(True)
-                    self.inspector_toggle_btn.blockSignals(False)
-        elif sel and self.torrent_inspector.isVisible() and not self.inspector_toggle_btn.isChecked():
-            self.torrent_inspector.setVisible(False)
+        elif not any(getattr(t, "backend_type", "http") == "torrent" for t in self.tasks):
+            self.torrent_inspector.set_task(None)
 
     def force_recheck_selected_torrents(self):
         eng = self._get_torrent_engine()
@@ -7165,11 +8109,11 @@ class MainWindow(QMainWindow):
 
     def start_downloads(self):
         for task in self.get_selected_tasks():
-            if task.status in ("Queued", "Cancelled", "Error", "Paused", "Pausing...", "CAPTCHA Timeout", "Solving CAPTCHA...", "Waiting for you to solve CAPTCHA"):
-                task.status = "Pending"
+            if task.status in ("Queued", "Cancelled", "Error", "Paused", "Pausing...", "CAPTCHA Timeout"):
                 task.error_message = ""
                 task.cancel_flag = False
                 task.pause_flag = False
+                task.status = "Pending"
 
     def pause_selected(self):
         for task in self.get_selected_tasks():
@@ -7321,7 +8265,23 @@ class MainWindow(QMainWindow):
             # 4. Remove from tasks list
             if task in self.tasks:
                 self.tasks.remove(task)
-                
+
+        # 5. Clean up any now-empty task folders created on disk when "Also delete files" was checked
+        if delete_files:
+            remaining_dirs = {
+                os.path.normcase(os.path.realpath(getattr(t, "save_dir", "") or ""))
+                for t in self.tasks
+                if getattr(t, "save_dir", "") and os.path.isdir(getattr(t, "save_dir", ""))
+            }
+            for task in tasks_to_delete:
+                if getattr(task, "backend_type", "http") != "torrent":
+                    sdir = getattr(task, "save_dir", "") or ""
+                    bdir = getattr(task, "base_save_dir", "") or ""
+                    if sdir and os.path.isdir(sdir) and os.path.normcase(os.path.realpath(sdir)) not in remaining_dirs:
+                        torrent_engine.cleanup_empty_task_folder(sdir, bdir)
+
+        if hasattr(self, "torrent_inspector"):
+            self._sync_torrent_inspector_selection()
         self.trigger_history_save()
 
     def stop_seeding_selected(self):
@@ -7464,9 +8424,23 @@ class MainWindow(QMainWindow):
         else:
             return f"{s}s"
 
+    def _tick_progress_animation(self):
+        if getattr(self, "_closing", False):
+            self._progress_anim_timer.stop()
+            return
+        if hasattr(self, "tree") and self.tree is not None and self.tree.isVisible():
+            self.tree.viewport().update()
+
     def update_ui(self):
         if hasattr(self, "backend_registry"):
             self.backend_registry.poll_all(self.tasks)
+        # Periodic gentle working-set trim (~every 45s) while downloading so transient
+        # disk/network/Python buffers never accumulate in Windows Task Manager RAM.
+        _now_mono = time.monotonic()
+        _last_trim = getattr(self, "_last_mem_trim_ts", 0.0)
+        if _now_mono - _last_trim >= 45.0:
+            self._last_mem_trim_ts = _now_mono
+            _trim_process_memory(clear_pixmap_cache=False)
         global_speed = 0.0
         
         # Update individual tasks
@@ -7477,7 +8451,7 @@ class MainWindow(QMainWindow):
             if extracting:
                 prog_str = f"{task.extract_progress:.1f}%" if task.extract_progress is not None else "-"
             else:
-                prog_str = f"{task.progress:.1f}%" if task.status not in ("Extracted", "Extract Error") else "-"
+                prog_str = f"{clamp_progress(task.progress):.1f}%" if task.status not in ("Extracted", "Extract Error") else "-"
             status_str = format_torrent_status(task)
             speed_str = format_torrent_speed(task)
             size_mb = task.total_bytes / (1024*1024)
@@ -7523,13 +8497,83 @@ class MainWindow(QMainWindow):
                 item.setText(5, eta_str)
             if item.text(6) != size_str:
                 item.setText(6, size_str)
+            if task.status in ("Completed", "Completed ✓", "Extracted", "Verified", "Seeding") and not getattr(task, "completed_on", 0.0):
+                task.completed_on = time.time()
+            is_tor = getattr(task, "backend_type", "http") == "torrent"
+            if not self.tree.isColumnHidden(7):
+                if is_tor:
+                    sd = int(getattr(task, "seeds", 0) or 0)
+                    tsd = int(getattr(task, "total_seeds", 0) or 0)
+                    v = f"{sd} ({tsd})" if tsd > 0 else str(sd)
+                else:
+                    v = "-"
+                if item.text(7) != v:
+                    item.setText(7, v)
+            if not self.tree.isColumnHidden(8):
+                if is_tor:
+                    pr = int(getattr(task, "peers", 0) or 0)
+                    tpr = int(getattr(task, "total_peers", 0) or 0)
+                    v = f"{pr} ({tpr})" if tpr > 0 else str(pr)
+                else:
+                    v = "-"
+                if item.text(8) != v:
+                    item.setText(8, v)
+            if not self.tree.isColumnHidden(9):
+                up = float(getattr(task, "upload_speed", 0.0) or 0.0)
+                v = f"{up:.2f} MB/s" if (is_tor and up > 0) else ("0.00 MB/s" if is_tor else "-")
+                if item.text(9) != v:
+                    item.setText(9, v)
+            if not self.tree.isColumnHidden(10):
+                v = f"{float(getattr(task, 'ratio', 0.0) or 0.0):.2f}" if is_tor else "-"
+                if item.text(10) != v:
+                    item.setText(10, v)
+            if not self.tree.isColumnHidden(11):
+                ub = int(getattr(task, "uploaded_bytes", 0) or 0)
+                v = self.format_bytes(ub) if (is_tor and ub > 0) else ("0 B" if is_tor else "-")
+                if item.text(11) != v:
+                    item.setText(11, v)
+            if not self.tree.isColumnHidden(12):
+                av = float(getattr(task, "availability", 0.0) or 0.0)
+                v = f"{av:.3f}" if (is_tor and av > 0) else "-"
+                if item.text(12) != v:
+                    item.setText(12, v)
+            if not self.tree.isColumnHidden(13):
+                tr = str(getattr(task, "current_tracker", "") or "")
+                if is_tor and tr:
+                    try:
+                        v = urllib.parse.urlparse(tr).netloc or tr
+                    except Exception:
+                        v = tr
+                else:
+                    v = "-"
+                if item.text(13) != v:
+                    item.setText(13, v)
+            if not self.tree.isColumnHidden(14):
+                v = str(getattr(task, "save_dir", "") or "-")
+                if item.text(14) != v:
+                    item.setText(14, v)
+            if not self.tree.isColumnHidden(15):
+                ts = float(getattr(task, "added_on", 0.0) or 0.0)
+                v = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts > 0 else "-"
+                if item.text(15) != v:
+                    item.setText(15, v)
+            if not self.tree.isColumnHidden(16):
+                ts = float(getattr(task, "completed_on", 0.0) or 0.0)
+                v = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts > 0 else "-"
+                if item.text(16) != v:
+                    item.setText(16, v)
+            if not self.tree.isColumnHidden(17):
+                ih = str(getattr(task, "info_hash", "") or "")
+                v = ih if (is_tor and ih) else "-"
+                if item.text(17) != v:
+                    item.setText(17, v)
             
             if task.status == "Downloading":
                 global_speed += task.speed
                 
             # Store the progress and status in the item's data for the custom delegate to paint
             # (while extracting, the bar shows extraction progress instead).
-            bar_value = (task.extract_progress or 0.0) if extracting else task.progress
+            bar_value = clamp_progress((task.extract_progress or 0.0) if extracting else task.progress)
             if item.data(0, Qt.ItemDataRole.UserRole) != bar_value:
                 item.setData(0, Qt.ItemDataRole.UserRole, bar_value)
             if item.data(1, Qt.ItemDataRole.UserRole) != task.status:
@@ -7592,11 +8636,12 @@ class MainWindow(QMainWindow):
                 if task:
                     # Add task.total_bytes if it's available
                     if hasattr(task, 'total_bytes') and task.total_bytes > 0:
-                        total_dl += getattr(task, 'downloaded_bytes', 0)
+                        total_dl += min(max(0, getattr(task, 'downloaded_bytes', 0)), task.total_bytes)
                         total_size += task.total_bytes
                     elif task.status == "Downloading" and hasattr(task, 'total_bytes'):
-                        total_dl += getattr(task, 'downloaded_bytes', 0)
-                        total_size += getattr(task, 'total_bytes', 0)
+                        t_sz = max(0, getattr(task, 'total_bytes', 0))
+                        total_dl += min(max(0, getattr(task, 'downloaded_bytes', 0)), t_sz) if t_sz > 0 else 0
+                        total_size += t_sz
                     else:
                         # Estimate total size for UI based on largest known file
                         ext = os.path.splitext(task.filename)[1].lower()
@@ -7635,12 +8680,12 @@ class MainWindow(QMainWindow):
             elif any_downloading:
                 batch_status = "Active"
                 
-            prog = (total_dl / total_size * 100) if total_size > 0 else 0
+            prog = clamp_progress((total_dl / total_size * 100) if total_size > 0 else 0.0)
             prog_str = f"{prog:.1f}%"
             if batch_status in ("Extracting...", "Verifying..."):
                 # The whole folder extracts together, so its tasks share one value.
                 known = [p for p in extracting_progress if p is not None]
-                prog = sum(known) / len(known) if known else 0.0
+                prog = clamp_progress(sum(known) / len(known) if known else 0.0)
                 prog_str = f"{prog:.1f}%" if known else "-"
             speed_str = f"{total_speed:.2f} MB/s" if total_speed > 0 else "-"
             size_mb = total_size / (1024*1024)
@@ -7681,10 +8726,36 @@ class MainWindow(QMainWindow):
             batch_item.setText(4, speed_str)
             batch_item.setText(5, eta_str)
             batch_item.setText(6, size_str)
+            if batch_item.childCount() == 1:
+                only_child = batch_item.child(0)
+                for c_idx in range(7, len(QUEUE_COLUMNS)):
+                    if not self.tree.isColumnHidden(c_idx):
+                        cv = only_child.text(c_idx)
+                        if batch_item.text(c_idx) != cv:
+                            batch_item.setText(c_idx, cv)
+            elif batch_item.childCount() > 1:
+                for c_idx in range(7, len(QUEUE_COLUMNS)):
+                    if not self.tree.isColumnHidden(c_idx):
+                        if c_idx == 14:
+                            cv = batch_item.child(0).text(14)
+                        else:
+                            cv = "-"
+                        if batch_item.text(c_idx) != cv:
+                            batch_item.setText(c_idx, cv)
             
             # Store the progress and status in the item's data for the custom delegate to paint
             batch_item.setData(0, Qt.ItemDataRole.UserRole, prog)
             batch_item.setData(1, Qt.ItemDataRole.UserRole, batch_status)
+
+        if hasattr(self, "_progress_anim_timer"):
+            needs_anim = any(
+                is_indeterminate_progress_status(t.status, t.extract_progress if t.status in ("Extracting...", "Verifying...") else t.progress)
+                for t in self.tasks
+            )
+            if needs_anim and not self._progress_anim_timer.isActive():
+                self._progress_anim_timer.start()
+            elif not needs_anim and self._progress_anim_timer.isActive():
+                self._progress_anim_timer.stop()
 
         self._reorganize_completed_section(force=False)
         self._check_update_task_done()
@@ -7703,7 +8774,7 @@ class MainWindow(QMainWindow):
             )
             if active < self.max_workers:
                 for task in self.tasks:
-                    if task.status == "Pending":
+                    if task.status == "Pending" and not getattr(task, "pause_flag", False):
                         if self.backend_registry.start_task(task):
                             active += 1
                             if active >= self.max_workers:
@@ -8259,15 +9330,26 @@ class MainWindow(QMainWindow):
                 self.extracted_folders.remove(folder_name)
             self.trigger_history_save()
 
-    def get_direct_link(self, task):
+    def get_direct_link(self, task, should_stop=None):
+        stop_fn = should_stop or (lambda: bool(task.pause_flag or task.cancel_flag))
+        if stop_fn():
+            task.error_message = ""
+            return None
         try:
             task.status = "Solving CAPTCHA..."
 
             def notify(waiting):
+                if stop_fn():
+                    return
                 # The solver shows its window when a check needs a human click.
                 task.status = "Waiting for you to solve CAPTCHA" if waiting else "Solving CAPTCHA..."
 
-            result = self.turnstile_solver.get_direct_link(task.link, notify=notify)
+            result = self.turnstile_solver.get_direct_link(
+                task.link, notify=notify, should_stop=stop_fn
+            )
+            if stop_fn():
+                task.error_message = ""
+                return None
             direct_link = result.get("direct_url")
             if direct_link:
                 # Stash cookies/UA on the task for the download transport
@@ -8277,12 +9359,19 @@ class MainWindow(QMainWindow):
             task.status = "CAPTCHA Timeout"
             task.error_message = "The file host did not return a direct download link. The link may be expired or unavailable."
         except Exception as e:
+            if type(e).__name__ == "SolverAborted" or stop_fn():
+                logging.info("Direct link resolution aborted for paused/cancelled task: %s", task.link)
+                task.error_message = ""
+                return None
             logging.error(f"Error getting direct link for {task.link}: {e}", exc_info=True)
             if "after " in str(e) and " seconds" in str(e):
                 task.status = "CAPTCHA Timeout"
             else:
                 task.status = "Error"
             task.error_message = f"Could not get the direct download link. {format_error_message(e)}"
+            return None
+        if stop_fn():
+            task.error_message = ""
             return None
         if not task.error_message:
             task.status = "Error"
@@ -8357,7 +9446,7 @@ class MainWindow(QMainWindow):
                         if dur > 0:
                             task.speed = ((task.downloaded_bytes - w0b) / dur) / (1024 * 1024)
                         if task.total_bytes > 0:
-                            task.progress = (task.downloaded_bytes / task.total_bytes) * 100
+                            task.progress = clamp_progress((task.downloaded_bytes / task.total_bytes) * 100)
 
             task.progress = 100
             task.speed = 0
@@ -8434,7 +9523,7 @@ class MainWindow(QMainWindow):
         def on_progress(done):
             now = time.time()
             task.downloaded_bytes = done
-            task.progress = done / total * 100
+            task.progress = clamp_progress(done / total * 100)
             samples.append((now, done))
             while len(samples) > 1 and now - samples[0][0] > 3:
                 samples.popleft()
@@ -8513,6 +9602,36 @@ class MainWindow(QMainWindow):
         return url
 
     def download_worker(self, task):
+        my_token = getattr(task, "_run_token", 0)
+        task._http_worker_active = True
+        try:
+            self._download_worker_body(task, my_token)
+        finally:
+            if getattr(task, "_run_token", 0) == my_token or getattr(task, "_http_worker_active", False):
+                task._http_worker_active = False
+
+    def _download_worker_body(self, task, my_token):
+        def _stopped():
+            return bool(
+                task.pause_flag
+                or task.cancel_flag
+                or getattr(task, "_run_token", 0) != my_token
+            )
+
+        def _finalize_stopped():
+            if getattr(task, "_run_token", 0) != my_token:
+                return
+            task.speed = 0.0
+            task.error_message = ""
+            if task.cancel_flag:
+                task.status = "Cancelled"
+            elif task.pause_flag:
+                task.status = "Paused"
+
+        if _stopped():
+            _finalize_stopped()
+            return
+
         # App updates and any non-resolver (general direct) URL download straight
         # over HTTP via urllib; form hosts (FileKeeper) first trade the page for
         # a direct link over plain HTTP. Only FuckingFast/DataNodes-style links
@@ -8521,12 +9640,20 @@ class MainWindow(QMainWindow):
             url = None
             if not getattr(task, "is_update", False) and needs_form_resolution(task.link):
                 url = self._resolve_form_link(task)
-                if not url:
+                if not url or _stopped():
+                    if _stopped():
+                        _finalize_stopped()
                     return
+            if _stopped():
+                _finalize_stopped()
+                return
             self._download_direct_file(task, url)
             return
 
-        dl_url = self.get_direct_link(task)
+        dl_url = self.get_direct_link(task, should_stop=_stopped)
+        if _stopped():
+            _finalize_stopped()
+            return
         if not dl_url:
             if not task.cancel_flag and not task.pause_flag:
                 # Don't auto-retry a CAPTCHA timeout: re-solving immediately just
@@ -8545,18 +9672,18 @@ class MainWindow(QMainWindow):
                         task.error_message = "Could not get the direct download link."
             return
             
-        if task.cancel_flag:
-            task.status = "Cancelled"
-            return
-            
-        if task.pause_flag:
-            task.status = "Paused"
+        if _stopped():
+            _finalize_stopped()
             return
 
         if download_resolved_directly(task.link):
             # bzzhr.to: the resolved link needs no browser cookies, so use the
             # direct downloader (resume, multiple connections, server file name).
             self._download_direct_file(task, dl_url)
+            return
+
+        if _stopped():
+            _finalize_stopped()
             return
 
         task.status = "Downloading"
@@ -8595,7 +9722,12 @@ class MainWindow(QMainWindow):
                     total_size = int(head_req.headers.get('content-length', 0))
                 except (TypeError, ValueError):
                     total_size = 0
-            task.total_bytes = total_size
+            # Never clobber a previously known total_bytes with 0 (failed HEAD) or
+            # a bogus tiny length smaller than what is already on disk when resuming.
+            if total_size > 0 and (initial_size == 0 or total_size >= initial_size):
+                task.total_bytes = total_size
+            elif total_size > 0 and getattr(task, "total_bytes", 0) <= 0:
+                task.total_bytes = max(total_size, initial_size)
             
             if initial_size > 0 and initial_size == total_size:
                 task.downloaded_bytes = total_size
@@ -8706,7 +9838,7 @@ class MainWindow(QMainWindow):
                                     (task.downloaded_bytes - window_bytes) / window_duration
                                 ) / (1024 * 1024)
                             if task.total_bytes > 0:
-                                task.progress = (task.downloaded_bytes / task.total_bytes) * 100
+                                task.progress = clamp_progress((task.downloaded_bytes / task.total_bytes) * 100)
 
                             if now - last_time > 0.5:
                                 last_time = now

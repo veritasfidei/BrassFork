@@ -54,9 +54,40 @@ def priority_to_label(prio: int) -> str:
     return PRIORITY_LABELS.get(int(prio), "Normal")
 
 
+class SwarmHistoryBuffer:
+    """Rolling per-torrent time-series buffer for Speed (DL/UL MB/s) and Swarm (Seeds/Peers)."""
+
+    def __init__(self, max_points: int = 90):
+        self.max_points = max(10, int(max_points))
+        self._series: Dict[str, List[Dict[str, float]]] = {}
+
+    def record(self, uid: str, dl_bps: float, ul_bps: float, seeds: int, peers: int) -> None:
+        if not uid:
+            return
+        buf = self._series.setdefault(uid, [])
+        buf.append({
+            "dl_mb": max(0.0, float(dl_bps or 0.0)) / (1024.0 * 1024.0),
+            "ul_mb": max(0.0, float(ul_bps or 0.0)) / (1024.0 * 1024.0),
+            "seeds": float(max(0, int(seeds or 0))),
+            "peers": float(max(0, int(peers or 0))),
+        })
+        if len(buf) > self.max_points:
+            del buf[:-self.max_points]
+
+    def get_samples(self, uid: str) -> List[Dict[str, float]]:
+        return list(self._series.get(uid, ()))
+
+    def clear(self, uid: Optional[str] = None) -> None:
+        if uid is None:
+            self._series.clear()
+        else:
+            self._series.pop(uid, None)
+
+
+
 try:
     from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QRectF
-    from PyQt6.QtGui import QAction, QColor, QPainter, QPainterPath
+    from PyQt6.QtGui import QAction, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
     from PyQt6.QtWidgets import (
         QAbstractItemView,
         QApplication,
@@ -73,6 +104,7 @@ try:
         QPushButton,
         QScrollArea,
         QSpinBox,
+        QTabBar,
         QTabWidget,
         QTreeWidget,
         QTreeWidgetItem,
@@ -88,15 +120,111 @@ except Exception:
 
 if _HAS_PYQT6:
 
+    TORRENT_TAB_SPECS = (
+        ("torrent_general", "General"),
+        ("torrent_graph", "Graph"),
+        ("torrent_trackers", "Trackers"),
+        ("torrent_peers", "Peers"),
+        ("torrent_content", "Content"),
+        ("torrent_webseeds", "HTTP Sources"),
+    )
+
+    class DetachableTabBar(QTabBar):
+        """TabBar supporting right-click pop-out and drag-to-detach in Customize Layout mode."""
+
+        tab_popout_requested = pyqtSignal(int, object)
+
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self._drag_start_pos = None
+            self._drag_tab_index = -1
+            self._customize_mode = False
+            self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            self.customContextMenuRequested.connect(self._on_context_menu)
+
+        def set_customize_mode(self, enabled: bool) -> None:
+            self._customize_mode = bool(enabled)
+
+        def _on_context_menu(self, pos):
+            idx = self.tabAt(pos)
+            if idx < 0:
+                return
+            tab_name = self.tabText(idx)
+            gpos = self.mapToGlobal(pos)
+            menu = QMenu(self)
+            act = QAction(f"Pop Out '{tab_name}' to Separate Panel", menu)
+            act.triggered.connect(lambda _c=False, i=idx, gp=gpos: self.tab_popout_requested.emit(i, gp))
+            menu.addAction(act)
+            try:
+                menu.exec(gpos)
+            finally:
+                dispose_dialog(menu)
+
+        def mousePressEvent(self, event):
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._drag_start_pos = event.position().toPoint()
+                self._drag_tab_index = self.tabAt(self._drag_start_pos)
+            super().mousePressEvent(event)
+
+        def mouseMoveEvent(self, event):
+            if (
+                self._drag_start_pos is not None
+                and self._drag_tab_index >= 0
+                and (event.buttons() & Qt.MouseButton.LeftButton)
+            ):
+                cur = event.position().toPoint()
+                dy = abs(cur.y() - self._drag_start_pos.y())
+                dx = abs(cur.x() - self._drag_start_pos.x())
+                threshold = 18 if self._customize_mode else 34
+                if dy >= threshold or (self._customize_mode and dx >= 42 and dy >= 10):
+                    idx = self._drag_tab_index
+                    self._drag_start_pos = None
+                    self._drag_tab_index = -1
+                    self.tab_popout_requested.emit(idx, event.globalPosition().toPoint())
+                    return
+            super().mouseMoveEvent(event)
+
+        def mouseReleaseEvent(self, event):
+            self._drag_start_pos = None
+            self._drag_tab_index = -1
+            super().mouseReleaseEvent(event)
+
     class PieceProgressBar(QWidget):
         """Compact custom-painted piece completion bar (like qBittorrent's Pieces bar)."""
 
-        def __init__(self, parent=None):
+        popout_requested = pyqtSignal()
+
+        def __init__(self, parent=None, expandable: bool = False):
             super().__init__(parent)
             self._bins: List[float] = []
             self._fallback_pct: float = 0.0
             self._accent = QColor("#d4a24c")
-            self.setFixedHeight(14)
+            self._expandable = bool(expandable)
+            if self._expandable:
+                self.setMinimumHeight(24)
+            else:
+                self.setFixedHeight(14)
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+                self.setToolTip("Double-click or right-click to pop out the Pieces Bar into its own window.")
+                self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                self.customContextMenuRequested.connect(self._on_context_menu)
+
+        def _on_context_menu(self, pos):
+            menu = QMenu(self)
+            act = QAction("Pop Out Pieces Bar to Separate Window", menu)
+            act.triggered.connect(lambda: self.popout_requested.emit())
+            menu.addAction(act)
+            try:
+                menu.exec(self.mapToGlobal(pos))
+            finally:
+                dispose_dialog(menu)
+
+        def mouseDoubleClickEvent(self, event):
+            if not self._expandable and event.button() == Qt.MouseButton.LeftButton:
+                self.popout_requested.emit()
+                event.accept()
+                return
+            super().mouseDoubleClickEvent(event)
 
         def set_bins(self, bins: List[float], fallback_pct: float = 0.0, accent_hex: str = "") -> None:
             self._bins = list(bins or [])
@@ -138,10 +266,161 @@ if _HAS_PYQT6:
             p.end()
 
 
+    class SwarmActivityGraph(QWidget):
+        """Dual-band live graph plotting Download/Upload Speed (top) and Seeders/Peers (bottom)."""
+
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self._samples: List[Dict[str, float]] = []
+            self._accent = QColor("#d4a24c")
+            self.setMinimumHeight(130)
+
+        def set_samples(self, samples: List[Dict[str, float]], accent_hex: str = "") -> None:
+            self._samples = list(samples or [])
+            if accent_hex:
+                c = QColor(accent_hex)
+                if c.isValid():
+                    self._accent = c
+            self.update()
+
+        def _draw_series(self, p: QPainter, rect: QRectF, values: List[float], max_val: float, color: QColor, fill: bool = False):
+            if not values:
+                return
+            n = len(values)
+            span = max(1, n - 1)
+            path = QPainterPath()
+            for i, v in enumerate(values):
+                x = rect.left() + (rect.width() * i / float(span)) if n > 1 else rect.right()
+                y = rect.bottom() - (rect.height() * min(1.0, max(0.0, v / max_val)))
+                if i == 0:
+                    path.moveTo(x, y)
+                else:
+                    path.lineTo(x, y)
+            if fill and n > 1:
+                fill_path = QPainterPath(path)
+                fill_path.lineTo(rect.right(), rect.bottom())
+                fill_path.lineTo(rect.left(), rect.bottom())
+                fill_path.closeSubpath()
+                grad = QLinearGradient(rect.left(), rect.top(), rect.left(), rect.bottom())
+                top_c = QColor(color)
+                top_c.setAlpha(68)
+                bot_c = QColor(color)
+                bot_c.setAlpha(6)
+                grad.setColorAt(0.0, top_c)
+                grad.setColorAt(1.0, bot_c)
+                p.fillPath(fill_path, grad)
+            pen = QPen(color, 1.8)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.drawPath(path)
+
+        def paintEvent(self, event):
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            w = float(self.width())
+            h = float(self.height())
+            if w < 40 or h < 40:
+                p.end()
+                return
+
+            pad_l, pad_r, pad_t, pad_b, gap = 8.0, 8.0, 6.0, 6.0, 10.0
+            band_h = max(28.0, (h - pad_t - pad_b - gap) / 2.0)
+            speed_rect = QRectF(pad_l, pad_t, w - pad_l - pad_r, band_h)
+            swarm_rect = QRectF(pad_l, pad_t + band_h + gap, w - pad_l - pad_r, band_h)
+
+            font = QFont(self.font())
+            font.setPointSize(8)
+            p.setFont(font)
+
+            for r in (speed_rect, swarm_rect):
+                p.setPen(QColor(150, 150, 150, 55))
+                p.setBrush(QColor(128, 128, 128, 22))
+                p.drawRoundedRect(r, 6.0, 6.0)
+                mid_y = r.top() + r.height() * 0.5
+                grid_pen = QPen(QColor(150, 150, 150, 35), 1.0, Qt.PenStyle.DashLine)
+                p.setPen(grid_pen)
+                p.drawLine(int(r.left() + 4), int(mid_y), int(r.right() - 4), int(mid_y))
+
+            dl_vals = [s["dl_mb"] for s in self._samples]
+            ul_vals = [s["ul_mb"] for s in self._samples]
+            sd_vals = [s["seeds"] for s in self._samples]
+            pr_vals = [s["peers"] for s in self._samples]
+
+            max_spd = max(0.5, max(dl_vals or [0.0]), max(ul_vals or [0.0]))
+            max_swm = max(5.0, max(sd_vals or [0.0]), max(pr_vals or [0.0]))
+
+            inner_spd = speed_rect.adjusted(4, 16, -4, -4)
+            inner_swm = swarm_rect.adjusted(4, 16, -4, -4)
+
+            c_dl = QColor("#38bdf8")
+            c_ul = QColor("#a78bfa")
+            c_sd = QColor("#4ade80")
+            c_pr = QColor(self._accent)
+
+            self._draw_series(p, inner_spd, dl_vals, max_spd, c_dl, fill=True)
+            self._draw_series(p, inner_spd, ul_vals, max_spd, c_ul, fill=False)
+            self._draw_series(p, inner_swm, pr_vals, max_swm, c_pr, fill=True)
+            self._draw_series(p, inner_swm, sd_vals, max_swm, c_sd, fill=False)
+
+            cur_dl = dl_vals[-1] if dl_vals else 0.0
+            cur_ul = ul_vals[-1] if ul_vals else 0.0
+            cur_sd = int(sd_vals[-1]) if sd_vals else 0
+            cur_pr = int(pr_vals[-1]) if pr_vals else 0
+
+            p.setPen(c_dl)
+            p.drawText(int(speed_rect.left() + 8), int(speed_rect.top() + 12), f"↓ DL {cur_dl:.2f} MB/s")
+            p.setPen(c_ul)
+            p.drawText(int(speed_rect.left() + 125), int(speed_rect.top() + 12), f"↑ UL {cur_ul:.2f} MB/s")
+            p.setPen(QColor(175, 175, 175, 190))
+            p.drawText(int(speed_rect.right() - 88), int(speed_rect.top() + 12), f"Peak {max_spd:.1f} MB/s")
+
+            p.setPen(c_sd)
+            p.drawText(int(swarm_rect.left() + 8), int(swarm_rect.top() + 12), f"● Seeds {cur_sd}")
+            p.setPen(c_pr)
+            p.drawText(int(swarm_rect.left() + 100), int(swarm_rect.top() + 12), f"● Peers {cur_pr}")
+            p.setPen(QColor(175, 175, 175, 190))
+            p.drawText(int(swarm_rect.right() - 88), int(swarm_rect.top() + 12), f"Max {int(max_swm)} peers")
+
+            if not self._samples:
+                p.setPen(QColor(160, 160, 160, 150))
+                p.drawText(speed_rect, Qt.AlignmentFlag.AlignCenter, "Select an active torrent to plot speed & peers")
+
+            p.end()
+
+
+    class StandalonePieceMapPanel(QFrame):
+        """Standalone dockable / pop-out Pieces Bar panel fed live by TorrentInspectorPanel."""
+
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.setObjectName("bentoCard")
+            lay = QVBoxLayout(self)
+            lay.setContentsMargins(10, 8, 10, 8)
+            lay.setSpacing(6)
+            top = QHBoxLayout()
+            top.setSpacing(8)
+            self.name_lbl = QLabel("Select a torrent in the queue")
+            self.name_lbl.setStyleSheet("font-weight: 600; background: transparent;")
+            top.addWidget(self.name_lbl, stretch=1)
+            self.summary_lbl = QLabel("0.0%")
+            self.summary_lbl.setStyleSheet("font-size: 11px; opacity: 0.85; background: transparent;")
+            top.addWidget(self.summary_lbl)
+            lay.addLayout(top)
+            self.piece_bar = PieceProgressBar(self, expandable=True)
+            lay.addWidget(self.piece_bar, stretch=1)
+
+        def update_pieces(self, name: str, bins: List[float], pct: float, summary: str, accent_hex: str) -> None:
+            self.name_lbl.setText(name or "Torrent")
+            self.summary_lbl.setText(summary or f"{pct:.1f}%")
+            self.piece_bar.set_bins(bins, pct, accent_hex)
+
     class TorrentInspectorPanel(QFrame):
         """Fluid bottom drawer for inspecting and managing the selected BitTorrent task."""
 
         closed_by_user = pyqtSignal()
+        pieces_popout_requested = pyqtSignal()
+        tab_popout_requested = pyqtSignal(str, object)
 
         def __init__(
             self,
@@ -166,7 +445,8 @@ if _HAS_PYQT6:
             # --- Compact Header Bar ---
             hdr = QHBoxLayout()
             hdr.setSpacing(8)
-            self.title_lbl = QLabel("TORRENT INSPECTOR")
+            self._history = SwarmHistoryBuffer(max_points=90)
+            self.title_lbl = QLabel("TORRENT DETAILS")
             self.title_lbl.setObjectName("sectionTitle")
             hdr.addWidget(self.title_lbl)
 
@@ -179,37 +459,66 @@ if _HAS_PYQT6:
             hdr.addWidget(self.state_badge)
 
             self.btn_reannounce = QPushButton("Reannounce")
-            self.btn_reannounce.setToolTip("Force tracker & DHT reannounce now")
+            self.btn_reannounce.setToolTip("Ask all trackers and DHT for fresh peers right now.")
             self.btn_reannounce.clicked.connect(self._on_force_reannounce)
             hdr.addWidget(self.btn_reannounce)
 
             self.btn_recheck = QPushButton("Recheck")
-            self.btn_recheck.setToolTip("Force full libtorrent piece-hash recheck")
+            self.btn_recheck.setToolTip("Verify all downloaded files on disk to check for missing or damaged data.")
             self.btn_recheck.clicked.connect(self._on_force_recheck)
             hdr.addWidget(self.btn_recheck)
 
             self.btn_copy_magnet = QPushButton("Copy Magnet")
-            self.btn_copy_magnet.setToolTip("Copy magnet URI to clipboard")
+            self.btn_copy_magnet.setToolTip("Copy this torrent's magnet link to the clipboard.")
             self.btn_copy_magnet.clicked.connect(self._on_copy_magnet)
             hdr.addWidget(self.btn_copy_magnet)
 
             self.btn_close = QPushButton("×")
             self.btn_close.setFixedWidth(26)
-            self.btn_close.setToolTip("Hide Torrent Inspector")
+            self.btn_close.setToolTip("Hide Torrent Details Panel")
             self.btn_close.clicked.connect(self._on_close_clicked)
+            self.btn_close.setVisible(False)
             hdr.addWidget(self.btn_close)
 
             root.addLayout(hdr)
 
-            # --- 5-Tab Inspector ---
+            # --- 6-Tab Inspector (with detachable tabs) ---
+            self._tab_widgets: Dict[str, QWidget] = {}
+            self._tab_titles: Dict[str, str] = {pid: title for pid, title in TORRENT_TAB_SPECS}
+            self._detached_tab_ids: set = set()
+            self._external_pieces_panel = None
+            self._external_visible_cb = None
+
             self.tabs = QTabWidget(self)
+            self._tab_bar = DetachableTabBar(self.tabs)
+            self._tab_bar.tab_popout_requested.connect(self._on_tab_bar_popout)
+            self.tabs.setTabBar(self._tab_bar)
             root.addWidget(self.tabs, stretch=1)
 
+            self._tab_built: set = set()
+            self._tab_builders = {
+                "torrent_graph": self._populate_swarm_graph_tab_ui,
+                "torrent_trackers": self._populate_trackers_tab_ui,
+                "torrent_peers": self._populate_peers_tab_ui,
+                "torrent_content": self._populate_content_tab_ui,
+                "torrent_webseeds": self._populate_webseeds_tab_ui,
+            }
             self._build_general_tab()
-            self._build_trackers_tab()
-            self._build_peers_tab()
-            self._build_content_tab()
-            self._build_webseeds_tab()
+            self._tab_built.add("torrent_general")
+            for _sub_pid, _sub_title in (
+                ("torrent_graph", "Graph"),
+                ("torrent_trackers", "Trackers"),
+                ("torrent_peers", "Peers"),
+                ("torrent_content", "Content"),
+                ("torrent_webseeds", "HTTP Sources"),
+            ):
+                _placeholder = QWidget()
+                if _sub_pid == "torrent_graph":
+                    _placeholder.setStyleSheet("background: transparent;")
+                self._tab_widgets[_sub_pid] = _placeholder
+                self.tabs.addTab(_placeholder, _sub_title)
+            self.piece_bar.popout_requested.connect(self.pieces_popout_requested.emit)
+            self.tabs.currentChanged.connect(self._on_tab_changed)
 
             # Live 1-second refresh timer (only runs while visible and bound to a torrent)
             self._refresh_timer = QTimer(self)
@@ -275,14 +584,19 @@ if _HAS_PYQT6:
             ctrl_row.setSpacing(10)
 
             self.chk_sequential = QCheckBox("Sequential Download")
+            self.chk_sequential.setToolTip("Download pieces in order from start to finish so media files can be played while downloading.")
             self.chk_sequential.toggled.connect(self._on_toggle_sequential)
             ctrl_row.addWidget(self.chk_sequential)
 
-            self.chk_first_last = QCheckBox("First & Last Pieces First")
+            self.chk_first_last = QCheckBox("Prioritize Start and End (Media Preview)")
+            self.chk_first_last.setToolTip(
+                "Download the beginning and end of each file first so video or audio files can be previewed while still downloading."
+            )
             self.chk_first_last.toggled.connect(self._on_toggle_first_last)
             ctrl_row.addWidget(self.chk_first_last)
 
             self.chk_super_seed = QCheckBox("Super-Seeding")
+            self.chk_super_seed.setToolTip("Initial-seeding mode that sends each piece once to different peers to distribute new torrents faster when you are the only seed.")
             self.chk_super_seed.toggled.connect(self._on_toggle_super_seeding)
             ctrl_row.addWidget(self.chk_super_seed)
 
@@ -293,6 +607,7 @@ if _HAS_PYQT6:
             self.spin_dl_limit.setRange(0, 1_000_000)
             self.spin_dl_limit.setSuffix(" KB/s")
             self.spin_dl_limit.setSpecialValueText("Unlimited")
+            self.spin_dl_limit.setToolTip("Limit download speed for this torrent in KB/s. Set to 0 for unlimited, then click Apply.")
             self.spin_dl_limit.setFixedWidth(105)
             ctrl_row.addWidget(self.spin_dl_limit)
 
@@ -301,38 +616,106 @@ if _HAS_PYQT6:
             self.spin_ul_limit.setRange(0, 1_000_000)
             self.spin_ul_limit.setSuffix(" KB/s")
             self.spin_ul_limit.setSpecialValueText("Unlimited")
+            self.spin_ul_limit.setToolTip("Limit upload speed for this torrent in KB/s. Set to 0 for unlimited, then click Apply.")
             self.spin_ul_limit.setFixedWidth(105)
             ctrl_row.addWidget(self.spin_ul_limit)
 
             self.btn_apply_limits = QPushButton("Apply")
+            self.btn_apply_limits.setToolTip("Apply the download and upload speed limits above to this torrent.")
             self.btn_apply_limits.clicked.connect(self._on_apply_limits)
             ctrl_row.addWidget(self.btn_apply_limits)
 
             self.btn_set_loc = QPushButton("Set Location…")
+            self.btn_set_loc.setToolTip("Move this torrent's files to a different folder on disk.")
             self.btn_set_loc.clicked.connect(self._on_set_location)
             ctrl_row.addWidget(self.btn_set_loc)
 
             lay.addLayout(ctrl_row)
             lay.addStretch(1)
             scroll.setWidget(wrap)
+            self._tab_widgets["torrent_general"] = scroll
             self.tabs.addTab(scroll, "General")
 
-        def _build_trackers_tab(self):
-            tab = QWidget()
+        def _ensure_tab_built(self, panel_id: str) -> None:
+            if panel_id in self._tab_built:
+                return
+            builder = self._tab_builders.get(panel_id)
+            tab = self._tab_widgets.get(panel_id)
+            if builder is not None and tab is not None:
+                builder(tab)
+            self._tab_built.add(panel_id)
+
+        def _panel_id_for_widget(self, w) -> Optional[str]:
+            for pid, tw in self._tab_widgets.items():
+                if tw is w:
+                    return pid
+            return None
+
+        def _on_tab_changed(self, idx: int) -> None:
+            w = self.tabs.widget(idx)
+            pid = self._panel_id_for_widget(w)
+            if pid:
+                self._ensure_tab_built(pid)
+            self.refresh_now()
+
+        def _populate_swarm_graph_tab_ui(self, tab: QWidget):
+            lay = QVBoxLayout(tab)
+            lay.setContentsMargins(6, 6, 6, 6)
+            lay.setSpacing(6)
+
+            top_row = QHBoxLayout()
+            top_row.setSpacing(14)
+            self.graph_stat_dl = QLabel("DL: 0 B/s")
+            self.graph_stat_ul = QLabel("UL: 0 B/s")
+            self.graph_stat_seeds = QLabel("Seeds: 0 (0)")
+            self.graph_stat_peers = QLabel("Peers: 0 (0)")
+            self.graph_stat_avail = QLabel("Availability: 0.00")
+            for lbl in (
+                self.graph_stat_dl,
+                self.graph_stat_ul,
+                self.graph_stat_seeds,
+                self.graph_stat_peers,
+                self.graph_stat_avail,
+            ):
+                lbl.setStyleSheet("font-size: 11px; font-weight: 600; background: transparent;")
+                top_row.addWidget(lbl)
+            top_row.addStretch()
+            btn_clear = QPushButton("Reset Graph")
+            btn_clear.setToolTip("Clear the speed and peer history graph for the currently selected torrent.")
+            btn_clear.clicked.connect(self._on_clear_graph)
+            top_row.addWidget(btn_clear)
+            lay.addLayout(top_row)
+
+            self.swarm_graph = SwarmActivityGraph(tab)
+            lay.addWidget(self.swarm_graph, stretch=1)
+
+            return tab
+
+        def _on_clear_graph(self):
+            if self._task is not None:
+                uid = getattr(self._task, "uid", "")
+                self._history.clear(uid)
+                if "torrent_graph" in self._tab_built and hasattr(self, "swarm_graph"):
+                    self.swarm_graph.set_samples([], accent_hex=self._get_accent())
+
+        def _populate_trackers_tab_ui(self, tab: QWidget):
             lay = QVBoxLayout(tab)
             lay.setContentsMargins(4, 4, 4, 4)
             lay.setSpacing(4)
 
             bar = QHBoxLayout()
             btn_add = QPushButton("Add Trackers…")
+            btn_add.setToolTip("Add one or more tracker URLs to find additional peers for this torrent.")
             btn_add.clicked.connect(self._on_add_trackers)
             bar.addWidget(btn_add)
 
             btn_rem = QPushButton("Remove Selected")
+            btn_rem.setToolTip("Remove the selected tracker(s) from this torrent.")
             btn_rem.clicked.connect(self._on_remove_trackers)
             bar.addWidget(btn_rem)
 
             btn_reann = QPushButton("Force Reannounce")
+            btn_reann.setToolTip("Ask all trackers and DHT for fresh peers right now.")
             btn_reann.clicked.connect(self._on_force_reannounce)
             bar.addWidget(btn_reann)
             bar.addStretch(1)
@@ -354,24 +737,26 @@ if _HAS_PYQT6:
             self.trackers_tree.customContextMenuRequested.connect(self._show_trackers_menu)
             lay.addWidget(self.trackers_tree, stretch=1)
 
-            self.tabs.addTab(tab, "Trackers")
+            return tab
 
-        def _build_peers_tab(self):
-            tab = QWidget()
+        def _populate_peers_tab_ui(self, tab: QWidget):
             lay = QVBoxLayout(tab)
             lay.setContentsMargins(4, 4, 4, 4)
             lay.setSpacing(4)
 
             bar = QHBoxLayout()
             btn_add = QPushButton("Add Peer…")
+            btn_add.setToolTip("Manually connect to a peer using its IP address and port (for example, 203.0.113.10:51413).")
             btn_add.clicked.connect(self._on_add_peer)
             bar.addWidget(btn_add)
 
             btn_ban = QPushButton("Ban Selected IP")
+            btn_ban.setToolTip("Block the selected peer IP address(es) for the rest of this session.")
             btn_ban.clicked.connect(self._on_ban_selected_peer)
             bar.addWidget(btn_ban)
 
             btn_copy = QPushButton("Copy IP:Port")
+            btn_copy.setToolTip("Copy the selected peer IP:Port address(es) to the clipboard.")
             btn_copy.clicked.connect(self._on_copy_selected_peer)
             bar.addWidget(btn_copy)
             bar.addStretch(1)
@@ -396,18 +781,25 @@ if _HAS_PYQT6:
             self.peers_tree.customContextMenuRequested.connect(self._show_peers_menu)
             lay.addWidget(self.peers_tree, stretch=1)
 
-            self.tabs.addTab(tab, "Peers")
+            return tab
 
-        def _build_content_tab(self):
-            tab = QWidget()
+        def _populate_content_tab_ui(self, tab: QWidget):
             lay = QVBoxLayout(tab)
             lay.setContentsMargins(4, 4, 4, 4)
             lay.setSpacing(4)
 
             bar = QHBoxLayout()
             bar.addWidget(QLabel("Set Selected Priority:"))
+            _prio_tips = {
+                0: "Skip the selected file(s) and do not download them.",
+                1: "Download the selected file(s) at low priority.",
+                4: "Download the selected file(s) at normal priority.",
+                6: "Prioritize the selected file(s) ahead of normal files.",
+                7: "Download the selected file(s) before all other files.",
+            }
             for lbl, prio in (("Do Not Download", 0), ("Low", 1), ("Normal", 4), ("High", 6), ("Maximum", 7)):
                 b = QPushButton(lbl)
+                b.setToolTip(_prio_tips[prio])
                 b.clicked.connect(lambda checked=False, p=prio: self._on_set_selected_files_priority(p))
                 bar.addWidget(b)
             bar.addStretch(1)
@@ -427,20 +819,21 @@ if _HAS_PYQT6:
             self.files_tree.customContextMenuRequested.connect(self._show_files_menu)
             lay.addWidget(self.files_tree, stretch=1)
 
-            self.tabs.addTab(tab, "Content")
+            return tab
 
-        def _build_webseeds_tab(self):
-            tab = QWidget()
+        def _populate_webseeds_tab_ui(self, tab: QWidget):
             lay = QVBoxLayout(tab)
             lay.setContentsMargins(4, 4, 4, 4)
             lay.setSpacing(4)
 
             bar = QHBoxLayout()
             btn_add = QPushButton("Add HTTP Source…")
+            btn_add.setToolTip("Add a direct HTTP/HTTPS web seed URL to supplement peer downloads.")
             btn_add.clicked.connect(self._on_add_webseed)
             bar.addWidget(btn_add)
 
             btn_rem = QPushButton("Remove Selected")
+            btn_rem.setToolTip("Remove the selected HTTP source URL(s) from this torrent.")
             btn_rem.clicked.connect(self._on_remove_webseed)
             bar.addWidget(btn_rem)
             bar.addStretch(1)
@@ -448,37 +841,105 @@ if _HAS_PYQT6:
 
             self.webseeds_tree = QTreeWidget()
             self.webseeds_tree.setColumnCount(1)
-            self.webseeds_tree.setHeaderLabels(["HTTP Source / Web Seed URL"])
+            self.webseeds_tree.setHeaderLabels(["HTTP Source URL"])
             self.webseeds_tree.setRootIsDecorated(False)
             self.webseeds_tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
             lay.addWidget(self.webseeds_tree, stretch=1)
 
-            self.tabs.addTab(tab, "HTTP Sources")
+            return tab
 
         # ------------------------------------------------------------------
         # Lifecycle & Live Refresh
         # ------------------------------------------------------------------
+        def register_external_pieces_panel(self, panel) -> None:
+            self._external_pieces_panel = panel
+
+        def set_external_visibility_cb(self, cb) -> None:
+            self._external_visible_cb = cb
+
+        def set_customize_mode(self, enabled: bool) -> None:
+            if hasattr(self, "_tab_bar"):
+                self._tab_bar.set_customize_mode(bool(enabled))
+
+        def _any_panel_visible(self) -> bool:
+            if self.isVisible():
+                return True
+            if callable(self._external_visible_cb):
+                try:
+                    return bool(self._external_visible_cb())
+                except Exception:
+                    pass
+            return False
+
+        def ensure_live_refresh(self) -> None:
+            if self._task is not None and self._any_panel_visible():
+                self.refresh_now()
+                if not self._refresh_timer.isActive():
+                    self._refresh_timer.start()
+            elif not self._any_panel_visible():
+                self._refresh_timer.stop()
+
+        def _on_tab_bar_popout(self, tab_idx: int, global_pos) -> None:
+            w = self.tabs.widget(tab_idx)
+            if w is None:
+                return
+            for pid, tw in self._tab_widgets.items():
+                if tw is w:
+                    self.tab_popout_requested.emit(pid, global_pos)
+                    return
+
+        def detach_tab_widget(self, panel_id: str):
+            self._ensure_tab_built(panel_id)
+            w = self._tab_widgets.get(panel_id)
+            if w is None:
+                return None
+            idx = self.tabs.indexOf(w)
+            if idx >= 0:
+                self.tabs.removeTab(idx)
+            self._detached_tab_ids.add(panel_id)
+            w.show()
+            self.ensure_live_refresh()
+            return w
+
+        def reattach_tab_widget(self, panel_id: str) -> None:
+            w = self._tab_widgets.get(panel_id)
+            if w is None:
+                return
+            self._detached_tab_ids.discard(panel_id)
+            if self.tabs.indexOf(w) < 0:
+                canonical_order = [p for p, _t in TORRENT_TAB_SPECS]
+                target_rank = canonical_order.index(panel_id) if panel_id in canonical_order else len(canonical_order)
+                insert_at = 0
+                for i in range(self.tabs.count()):
+                    existing_w = self.tabs.widget(i)
+                    existing_pid = next((p for p, tw in self._tab_widgets.items() if tw is existing_w), None)
+                    existing_rank = canonical_order.index(existing_pid) if existing_pid in canonical_order else len(canonical_order)
+                    if existing_rank < target_rank:
+                        insert_at = i + 1
+                title = self._tab_titles.get(panel_id, panel_id)
+                self.tabs.insertTab(insert_at, w, title)
+            self.ensure_live_refresh()
         def set_task(self, task: Any) -> None:
             self._task = task
             if task is None:
                 self._last_task_uid = ""
                 self.name_lbl.setText("Select a torrent in the queue to inspect")
                 self.state_badge.setText("")
+                if self._external_pieces_panel is not None:
+                    self._external_pieces_panel.update_pieces("Select a torrent in the queue", [], 0.0, "0.0%", self._get_accent())
                 self._refresh_timer.stop()
                 return
             self.refresh_now()
-            if self.isVisible() and not self._refresh_timer.isActive():
+            if self._any_panel_visible() and not self._refresh_timer.isActive():
                 self._refresh_timer.start()
 
         def showEvent(self, event):
             super().showEvent(event)
-            if self._task is not None:
-                self.refresh_now()
-                if not self._refresh_timer.isActive():
-                    self._refresh_timer.start()
+            self.ensure_live_refresh()
 
         def hideEvent(self, event):
-            self._refresh_timer.stop()
+            if not self._any_panel_visible():
+                self._refresh_timer.stop()
             super().hideEvent(event)
 
         def _on_close_clicked(self):
@@ -499,17 +960,25 @@ if _HAS_PYQT6:
             self._last_task_uid = uid
 
             self.name_lbl.setText(d.get("name", "Torrent"))
-            active_tag = "" if d.get("active") else " (inactive handle — start torrent for live swarm)"
+            active_tag = "" if d.get("active") else " (inactive — start torrent for live stats)"
             self.state_badge.setText(f"{d.get('state_str', '')} · {d.get('progress', 0.0):.1f}%{active_tag}")
 
-            # General tab
-            self.piece_bar.set_bins(d.get("piece_bins", []), d.get("progress", 0.0), self._get_accent())
+            # General tab & standalone Pieces Bar panel
+            accent_now = self._get_accent()
+            self.piece_bar.set_bins(d.get("piece_bins", []), d.get("progress", 0.0), accent_now)
             if d.get("num_pieces", 0) > 0:
-                self.piece_summary_lbl.setText(
-                    f"{d['pieces_done']} / {d['num_pieces']} ({format_bytes_human(d['piece_length'])} each)"
-                )
+                piece_summary = f"{d['pieces_done']} / {d['num_pieces']} ({format_bytes_human(d['piece_length'])} each)"
             else:
-                self.piece_summary_lbl.setText(f"{d.get('progress', 0.0):.1f}%")
+                piece_summary = f"{d.get('progress', 0.0):.1f}%"
+            self.piece_summary_lbl.setText(piece_summary)
+            if self._external_pieces_panel is not None:
+                self._external_pieces_panel.update_pieces(
+                    d.get("name", "Torrent"),
+                    d.get("piece_bins", []),
+                    d.get("progress", 0.0),
+                    piece_summary,
+                    accent_now,
+                )
 
             self._gen_vals["downloaded"].setText(
                 f"{format_bytes_human(d['downloaded'])} ({format_bytes_human(d['session_download'])} this session)"
@@ -546,25 +1015,59 @@ if _HAS_PYQT6:
             finally:
                 self._syncing_controls = False
 
+            # Record live speed & peer sample for the Speed & Peers Graph
+            uid_now = getattr(self._task, "uid", "")
+            self._history.record(
+                uid_now,
+                d.get("download_rate", 0.0),
+                d.get("upload_rate", 0.0),
+                d.get("seeds", 0),
+                d.get("peers", 0),
+            )
+            cur_pid = self._panel_id_for_widget(self.tabs.currentWidget())
+            if "torrent_graph" in self._tab_built and (
+                task_switched or cur_pid == "torrent_graph" or "torrent_graph" in self._detached_tab_ids
+            ):
+                self.graph_stat_dl.setText(f"DL: {format_speed_human(d.get('download_rate', 0.0))}")
+                self.graph_stat_ul.setText(f"UL: {format_speed_human(d.get('upload_rate', 0.0))}")
+                self.graph_stat_seeds.setText(f"Seeds: {d.get('seeds', 0)} ({d.get('total_seeds', 0)})")
+                self.graph_stat_peers.setText(f"Peers: {d.get('peers', 0)} ({d.get('total_peers', 0)})")
+                self.graph_stat_avail.setText(f"Availability: {d.get('availability', 0.0):.2f}")
+                self.swarm_graph.set_samples(self._history.get_samples(uid_now), accent_hex=self._get_accent())
             # Tab titles with live counts
             trackers = d.get("trackers", [])
             peers_list = d.get("peers_list", [])
             files = d.get("files", [])
             web_seeds = d.get("web_seeds", [])
-            self.tabs.setTabText(1, f"Trackers ({len(trackers)})")
-            self.tabs.setTabText(2, f"Peers ({len(peers_list)})")
-            self.tabs.setTabText(3, f"Content ({len(files)})")
-            self.tabs.setTabText(4, f"HTTP Sources ({len(web_seeds)})")
+            for _pid, _txt in (
+                ("torrent_trackers", f"Trackers ({len(trackers)})"),
+                ("torrent_peers", f"Peers ({len(peers_list)})"),
+                ("torrent_content", f"Content ({len(files)})"),
+                ("torrent_webseeds", f"HTTP Sources ({len(web_seeds)})"),
+            ):
+                self._tab_titles[_pid] = _txt
+                _w = self._tab_widgets.get(_pid)
+                if _w is not None:
+                    _idx = self.tabs.indexOf(_w)
+                    if _idx >= 0:
+                        self.tabs.setTabText(_idx, _txt)
 
-            # Refresh only the currently active secondary tab (plus on task switch) to save CPU
-            cur_tab = self.tabs.currentIndex()
-            if task_switched or cur_tab == 1:
+            # Refresh only built & active/detached secondary tabs to save CPU and keep widget tree lean
+            if "torrent_trackers" in self._tab_built and (
+                task_switched or cur_pid == "torrent_trackers" or "torrent_trackers" in self._detached_tab_ids
+            ):
                 self._populate_trackers(trackers)
-            if task_switched or cur_tab == 2:
+            if "torrent_peers" in self._tab_built and (
+                task_switched or cur_pid == "torrent_peers" or "torrent_peers" in self._detached_tab_ids
+            ):
                 self._populate_peers(peers_list)
-            if task_switched or cur_tab == 3:
+            if "torrent_content" in self._tab_built and (
+                task_switched or cur_pid == "torrent_content" or "torrent_content" in self._detached_tab_ids
+            ):
                 self._populate_files(files)
-            if task_switched or cur_tab == 4:
+            if "torrent_webseeds" in self._tab_built and (
+                task_switched or cur_pid == "torrent_webseeds" or "torrent_webseeds" in self._detached_tab_ids
+            ):
                 self._populate_webseeds(web_seeds)
 
         def _populate_trackers(self, trackers: List[Dict[str, Any]]) -> None:
