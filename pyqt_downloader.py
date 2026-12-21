@@ -871,7 +871,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.4"
-INTERNAL_BUILD_NUMBER = 76
+INTERNAL_BUILD_NUMBER = 77
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -3482,6 +3482,7 @@ class DownloadTask:
         self.completed_on = 0.0
         self.ratio = 0.0
         self.seed_ratio_limit = None  # None = global default, -1.0 = unlimited, >= 0.0 = custom ratio
+        self.seed_mode = False
         self.info_hash = ""
         self.selected_files = None
         self.torrent_verified = False
@@ -3520,6 +3521,7 @@ class DownloadTask:
             "uploaded_bytes": self.uploaded_bytes,
             "ratio": self.ratio,
             "seed_ratio_limit": self.seed_ratio_limit,
+            "seed_mode": bool(getattr(self, "seed_mode", False)),
         }
         
     @classmethod
@@ -3528,8 +3530,12 @@ class DownloadTask:
         if data.get("save_dir"):
             task.save_dir = os.path.normpath(data["save_dir"])
             task.filepath = os.path.normpath(os.path.join(task.save_dir, task.filename))
-        # Ensure it doesn't auto-start if it was active when closed
-        if data["status"] in ("Downloading", "Pending", "Starting...", "Resolving Container...", "Pausing...", "Solving CAPTCHA...", "Waiting for you to solve CAPTCHA"):
+        task.seed_mode = bool(data.get("seed_mode", False))
+        # Ensure it doesn't auto-start if it was active when closed, except torrents marked for seeding
+        if task.seed_mode and data["status"] in ("Pending", "Queued"):
+            task.status = "Seeding"
+            task.pause_flag = False
+        elif data["status"] in ("Downloading", "Pending", "Starting...", "Resolving Container...", "Pausing...", "Solving CAPTCHA...", "Waiting for you to solve CAPTCHA"):
             task.status = "Paused"
             task.pause_flag = True
         else:
@@ -8485,10 +8491,12 @@ class MainWindow(QMainWindow):
             task.progress = 100.0
         task.pause_flag = False
         task.cancel_flag = False
-        task.status = "Pending"
+        task.status = "Seeding"
         self.add_task_to_ui(task)
+        if hasattr(self, "backend_registry"):
+            self.backend_registry.start_task(task)
+        self._reorganize_completed_section(force=True)
         save_history(self.tasks)
-        self.process_queue()
         return True
 
     def _ensure_bittorrent_ready_for_ingest(self) -> bool:

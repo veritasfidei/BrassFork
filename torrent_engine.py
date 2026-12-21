@@ -234,6 +234,30 @@ def validate_torrent_info_paths(torrent_info: Any, save_dir: str) -> None:
                 raise ValueError(f"Blocked symlink entry in torrent metadata: {rel_path!r}")
 
 
+def _torrent_files_exist_on_disk(torrent_info: Any, save_dir: str) -> bool:
+    """Return True when every file listed in torrent_info exists under save_dir with matching size."""
+    if torrent_info is None or not save_dir:
+        return False
+    files = torrent_info.files() if hasattr(torrent_info, "files") else None
+    if files is None:
+        return False
+    num_files = files.num_files() if hasattr(files, "num_files") else 0
+    if num_files <= 0:
+        return False
+    for idx in range(num_files):
+        try:
+            rel_path = files.file_path(idx)
+            expected_size = int(files.file_size(idx))
+            full_path = os.path.join(save_dir, rel_path)
+            if not os.path.isfile(full_path):
+                return False
+            if os.path.getsize(full_path) != expected_size:
+                return False
+        except Exception:
+            return False
+    return True
+
+
 def build_libtorrent_settings_pack(
     config: Optional[Dict[str, Any]] = None,
     lt_module: Optional[Any] = None,
@@ -1003,6 +1027,7 @@ class TorrentEngine:
                 logging.warning("Ignoring corrupt fastresume for %s: %s", task.uid, exc)
                 atp = None
 
+        loaded_from_fastresume = atp is not None
         if atp is None:
             link = (getattr(task, "link", "") or "").strip()
             cached_tf = self._cached_torrent_path(task.uid)
@@ -1057,9 +1082,26 @@ class TorrentEngine:
             except Exception:
                 pass
 
-        # When seeding a freshly created .torrent whose files are already verified on disk,
-        # set libtorrent's seed_mode flag so it enters Seeding immediately instead of re-downloading.
-        if getattr(task, "seed_mode", False) and hasattr(atp, "flags"):
+        # When seeding a torrent whose files are already present on disk (explicit seed_mode
+        # or restarting a completed/seeding torrent without a .fastresume file), set seed_mode
+        # so libtorrent enters Seeding immediately instead of queuing a download from 0%.
+        want_seed_mode = bool(getattr(task, "seed_mode", False))
+        if (
+            not want_seed_mode
+            and not loaded_from_fastresume
+            and getattr(atp, "ti", None) is not None
+            and (
+                getattr(task, "status", "") == "Seeding"
+                or float(getattr(task, "progress", 0.0) or 0.0) >= 100.0
+            )
+            and _torrent_files_exist_on_disk(atp.ti, save_dir)
+        ):
+            want_seed_mode = True
+            try:
+                task.seed_mode = True
+            except Exception:
+                pass
+        if want_seed_mode and hasattr(atp, "flags"):
             seed_mode_flag = getattr(tflags, "seed_mode", 0)
             if seed_mode_flag:
                 try:
@@ -1161,8 +1203,11 @@ class TorrentEngine:
                 if ih:
                     task.info_hash = ih
                 link = (getattr(task, "link", "") or "").strip().lower()
+                has_local_ti = getattr(atp, "ti", None) is not None
                 if getattr(task, "status", "") == "Seeding" or getattr(task, "seed_mode", False):
                     task.status = "Seeding"
+                elif has_local_ti:
+                    task.status = "Downloading"
                 else:
                     task.status = "Fetching Metadata..." if link.startswith("magnet:?") else "Downloading"
                 return True
@@ -1506,7 +1551,18 @@ class TorrentEngine:
                     continue
                 try:
                     st = handle.status()
-                    task.progress = round(float(getattr(st, "progress", 0.0)) * 100.0, 2)
+                    ts_enum = getattr(self._lt, "torrent_status", None)
+                    checking_states = {
+                        v for v in (
+                            getattr(ts_enum, "checking_files", None),
+                            getattr(ts_enum, "checking_resume_data", None),
+                        )
+                        if v is not None
+                    }
+                    st_state = getattr(st, "state", None)
+                    is_checking = (st_state in checking_states) if checking_states else False
+                    if not (is_checking and getattr(task, "seed_mode", False) and float(getattr(task, "progress", 0.0) or 0.0) >= 100.0):
+                        task.progress = round(float(getattr(st, "progress", 0.0)) * 100.0, 2)
                     dl_bps = float(getattr(st, "download_payload_rate", getattr(st, "download_rate", 0.0)))
                     ul_bps = float(getattr(st, "upload_payload_rate", getattr(st, "upload_rate", 0.0)))
                     task.speed = dl_bps / (1024.0 * 1024.0)
@@ -1567,6 +1623,9 @@ class TorrentEngine:
                         task.upload_speed = 0.0
                         if task.status not in PROTECTED_TORRENT_STATUSES:
                             task.status = "Paused"
+                    elif is_checking and not getattr(st, "is_seeding", False):
+                        if task.status not in PROTECTED_TORRENT_STATUSES:
+                            task.status = "Checking Files..."
                     elif getattr(st, "is_seeding", False) or task.progress >= 100.0:
                         if not self._check_seeding_limit(task, handle):
                             task.progress = 100.0
