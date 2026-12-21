@@ -4,7 +4,7 @@
   <p>An all-in-one, all-purpose desktop download manager and BitTorrent client—combining native BitTorrent (<code>magnet:</code> &amp; <code>.torrent</code>), multi-connection direct HTTP/HTTPS downloads, and bulk file-host support (DataNodes, FileKeeper, FuckingFast, BZZHR, and more).</p>
   <p>
     <a href="https://github.com/veritasfidei/BrassFork/releases">
-      <img src="https://img.shields.io/badge/release-v1.0.3-d4a24c?style=for-the-badge" alt="Release v1.0.3" />
+      <img src="https://img.shields.io/badge/release-v1.0.4-d4a24c?style=for-the-badge" alt="Release v1.0.4" />
     </a>
     <a href="LICENSE">
       <img src="https://img.shields.io/badge/license-GPL--3.0-22c55e?style=for-the-badge" alt="License GPL-3.0" />
@@ -74,7 +74,7 @@
 ## Installation
 
 ### Windows Installer
-Download **BrassFork-1.0.3-Setup.exe** from the [Releases](https://github.com/veritasfidei/BrassFork/releases) page and run it. On first launch, BrassFork prompts to download the latest Chromium build automatically into your user folder.
+Download **BrassFork-1.0.4-Setup.exe** from the [Releases](https://github.com/veritasfidei/BrassFork/releases) page and run it. On first launch, BrassFork prompts to download the latest Chromium build automatically into your user folder.
 
 ### Build From Source (Windows One-Click)
 Clone or download the repository and double-click **`build_exe.bat`**. It automatically creates a local `.venv` (using `uv` or Python 3.12), installs `requirements.txt` and `pyinstaller`, and compiles the standalone `dist\BrassFork` distribution.

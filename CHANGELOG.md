@@ -2,6 +2,26 @@
 
 All notable changes to **BrassFork** (and its upstream **SilverSpoon** foundation by **billysams21**) are documented in this file.
 
+## [BrassFork v1.0.4] - 2026-12-20
+
+### Added
+* **Torrent Details Panel & Detachable Torrent Panels (`torrent_inspector.py`, `layout_manager.py`)**: Dockable bottom **Torrent Details** panel (`General`, `Graph`, `Trackers`, `Peers`, `Content`, `HTTP Sources`) with a piece-map bar, per-file priority/skip controls, sequential download, **Prioritize Start and End (Media Preview)**, super-seeding, and per-torrent speed limits. Individual tabs and the Pieces Bar can be popped out as standalone panels via right-click, drag-to-detach, or **View → Layout → Panels → Torrent Panels**.
+* **Customizable Queue Columns**: Right-click the Download Queue header to toggle 18 columns (core columns plus Seeds, Peers, Up Speed, Ratio, Uploaded, Availability, Tracker, Save Path, Added On, Completed On, Info Hash), with a BitTorrent setting to show BitTorrent columns by default.
+* **Queue Folder Collapse/Expand Controls**: Added **Start download folders collapsed by default** (checked by default) in **File → Settings**, **Collapse** and **Expand** actions in Action Controls and queue item context menus, and **Collapse All** / **Expand All** in the `Filename / Folder` column header right-click menu.
+* **Auto-Start & Layout Options**: Added **Start downloads automatically when added** (checked by default) in **File → Settings**, plus an opt-in **Include Torrent Details panel in built-in layouts by default** setting and BitTorrent setup wizard options.
+* **Tooltips**: Added tooltips across Torrent Details controls, **File → Settings**, Action Controls, the Queue toolbar, the Ingest card, and Theme Studio.
+
+### Changed
+* **Theme Switching Performance & Memory**: Folded title-bar menu QSS into the app stylesheet, deferred building secondary Torrent Details tabs until opened, added bounded wallpaper byte/pixmap caches with direct-to-target decode and partial-rect painting, and cached queue status colors while keeping the 140 ms cross-fade transition.
+* **Theme Studio Manage-Tab Staging**: Staged duplicate, rename, and delete operations in **Manage Themes** so disk changes only commit on **Apply / Save**.
+* **Appearance & Layout Setup**: Layout preset cards and thumbnails only include the bottom Torrent Details bar when enabled in BitTorrent settings, with tightened vertical card padding.
+* **Disk I/O & Shutdown**: Switched libtorrent disk I/O to bounded 8 MiB queued POSIX I/O and added immediate Turnstile browser/job termination on exit.
+
+### Fixed
+* **BitTorrent Pause, Resume & Seeding**: Stripped `auto_managed` on pause and fixed libtorrent 2.x flag handling so paused torrents do not auto-resume, pending resumes after long pauses wake trackers cleanly, and `is_task_seeding()` does not misreport paused handles.
+* **Startup, UI & Concurrency**: Fixed PyQt6 `QPixmap`/`QBuffer` compatibility, queue child-item hashing, unescaped `&` characters in rich-text headers/labels, async wallpaper decode pending state, thread-safe locking on theme/QSS caches, `BitTorrentSetupDialog` signal cleanup on close, minimized-window restore (`IsIconic`), and empty download folder cleanup on removal.
+* **HTTP & Turnstile Cancellation**: Made Cloudflare Turnstile wait loops interruptible so pausing or canceling during challenge resolution stops promptly.
+
 ## [BrassFork v1.0.3] - 2026-12-20
 
 ### Rebrand & Positioning

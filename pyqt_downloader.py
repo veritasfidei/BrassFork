@@ -848,8 +848,8 @@ from providers import (
 )
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
-CURRENT_VERSION = "v1.0.3"
-INTERNAL_BUILD_NUMBER = 68
+CURRENT_VERSION = "v1.0.4"
+INTERNAL_BUILD_NUMBER = 69
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -6805,19 +6805,12 @@ class MainWindow(QMainWindow):
             "<hr>"
             f"<h4>What's New in BrassFork {CURRENT_VERSION}:</h4>"
             "<ul>"
-            "<li><b>All-in-One Download Manager &amp; BitTorrent Client Rebrand:</b> BrassFork has grown beyond a single-purpose host downloader into a unified download manager supporting BitTorrent, direct links, and specialized file hosts side by side.</li>"
-            "<li><b>Native BitTorrent Engine (On-Demand libtorrent &gt;= 2.1.3):</b> Installed on demand from PyPI into your user folder so the installer stays slim. Supports <code>magnet:</code> links, <code>.torrent</code> files, per-file selection dialogs, Windows default-app registration, and single-instance loopback IPC handoff.</li>"
-            "<li><b>BitTorrent Privacy &amp; Security Hardening:</b> VPN / network interface kill-switch binding with live status pill, forced MSE/PE encryption, SOCKS5/HTTP proxy with DNS-leak protection, anonymous mode, and strict path-traversal, symlink, and NTFS ADS guards.</li>"
-            "<li><b>Fair-Share Seeding &amp; Post-Processing Harmony:</b> Defaults to a <b>1.00 (1:1)</b> seeding ratio (customizable in Settings), displays inline peer stats &amp; tooltips with zero extra columns, adds right-click <b>Stop Seeding</b>, <b>Copy Info Hash</b>, and safe <b>Remove &amp; Delete Files…</b>, and connects torrents to <b>Verify Integrity</b> and symlink-safe nested 7-Zip extraction.</li>"
-            "<li><b>Security &amp; Crash-Recovery Hardening:</b> HTTPS/GitHub host &amp; redirect allowlists and Zip-Slip/symlink guards on auto-updates and wheel installs, constant-time digest &amp; IPC token checks, resilient history/settings loading, and clean shutdown/crash recovery.</li>"
-            "<li><b>Dialog &amp; Menu Memory Hygiene:</b> Automatic C++ widget and backing-store disposal on modal/menu close plus cached dialog icons to keep RAM flat across repeated opens.</li>"
-            "<li><b>Developer Options Toolkit:</b> Right-click inside <b>About BrassFork</b> for on-demand dialog launchers, live runtime/RAM diagnostics, one-click <b>Copy Crash Log</b> / <b>Copy Full Support Bundle</b>, and internal build tracking.</li>"
-            "<li><b>One-Click Windows Source Builder:</b> Double-click <code>build_exe.bat</code> on a fresh Windows checkout to automatically bootstrap <code>.venv</code>, install dependencies, and compile <code>dist\BrassFork</code>.</li>"
-            "<li><b>Theme Studio &amp; Instant Theme Switching:</b> Live Dark/Light tone and Primary Accent palette builder, adaptive Quick Moods, 4 Button Styles, 3 bundled neutral wallpapers, Manage Themes multi-select, and zero-hang theme transitions.</li>"
-            "<li><b>Playwright Chromium Auto-Updater &amp; Boot Integrity Check:</b> Automatically downloads and silently updates Google Chrome for Testing Stable builds on demand without bloating the installer.</li>"
-            "<li><b>Download Queue Manager &amp; Modular Pop-Out Layouts:</b> Macro/micro drag-and-drop queue ordering, 4 layout presets, resizable floating panel pop-outs, Completed divider, Close to System Tray, and Boot Auto-Start.</li>"
-            "<li><b>Archive Integrity Verification:</b> Two-stage structural + full 7-Zip CRC verification without extracting—marking clean files <b>Completed ✓</b> and offering one-click re-download of corrupt parts.</li>"
-            "<li><b>Live Telemetry Seasonal Runner (Easter Egg):</b> When downloads are idle, click the Live Telemetry speed graph and press any arrow key to launch a hidden retro runner right inside the telemetry card—featuring a Snowman and falling snow in December, and a Medieval Knight under clouds and stars the rest of the year (<code>Up</code> jump, <code>Down</code> duck/fast-fall, <code>Left</code>/<code>Right</code> move, <code>M</code> mute, <code>Esc</code> exit).</li>"
+            "<li><b>Torrent Details &amp; Detachable Panels:</b> Dockable bottom Torrent Details panel (General, Graph, Trackers, Peers, Content, HTTP Sources) with piece-map bar, per-file priorities, sequential download, Prioritize Start and End (Media Preview), super-seeding, per-torrent speed limits, and detachable sub-panels.</li>"
+            "<li><b>Customizable Queue Columns &amp; Folder Controls:</b> Toggle 18 queue columns from the header right-click menu, start folders collapsed by default, and use Collapse / Expand in Action Controls and context menus (plus Collapse All / Expand All on the Filename / Folder header).</li>"
+            "<li><b>Theme Switching &amp; Memory Improvements:</b> Folded title-bar menu QSS, lazy Torrent Details tabs, bounded wallpaper caches with direct-to-target decode, staged Theme Studio Manage operations, and tighter Appearance &amp; Layout preset cards.</li>"
+            "<li><b>Tooltips &amp; Settings:</b> Added tooltips across Torrent Details, Settings, Action Controls, Queue toolbar, Ingest, and Theme Studio, plus Auto-Start Downloads on Add and opt-in Torrent Details in built-in layouts.</li>"
+            "<li><b>Reliability Fixes:</b> Fixed libtorrent 2.x pause/resume/seeding state handling, interruptible Turnstile cancellation, bounded 8 MiB POSIX disk I/O, thread-safe theme caches, empty folder cleanup, and clean exit teardown.</li>"
+            "<li><b>Live Telemetry Seasonal Runner (Easter Egg):</b> When downloads are idle, click the Live Telemetry speed graph and press any arrow key to launch the hidden runner inside the telemetry card (<code>Up</code> jump, <code>Down</code> duck/fast-fall, <code>Left</code>/<code>Right</code> move, <code>M</code> mute, <code>Esc</code> exit).</li>"
             "</ul>"
             "<hr>"
             "<p><i>See CHANGELOG.md for the full BrassFork &amp; upstream SilverSpoon history.</i></p>"
