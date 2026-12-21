@@ -56,13 +56,25 @@ Root: HKCU; Subkey: "Software\BrassFork\Capabilities\FileAssociations"; ValueTyp
 Root: HKCU; Subkey: "Software\BrassFork\Capabilities\URLAssociations"; ValueType: string; ValueName: "magnet"; ValueData: "BrassFork.Magnet"; Tasks: torrentassoc
 Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "BrassFork"; ValueData: "Software\BrassFork\Capabilities"; Flags: uninsdeletevalue; Tasks: torrentassoc
 
-; Add "Create .torrent with BrassFork" to Windows Explorer file and folder context menus (per-user HKCU)
-Root: HKCU; Subkey: "Software\Classes\*\shell\BrassForkCreateTorrent"; ValueType: string; ValueName: ""; ValueData: "Create .torrent with BrassFork"; Flags: uninsdeletekey; Tasks: explorercontextmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\BrassForkCreateTorrent"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\BrassFork.exe"",0"; Tasks: explorercontextmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\BrassForkCreateTorrent\command"; ValueType: string; ValueName: ""; ValueData: """{app}\BrassFork.exe"" --create-torrent ""%1"""; Tasks: explorercontextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\BrassForkCreateTorrent"; ValueType: string; ValueName: ""; ValueData: "Create .torrent with BrassFork"; Flags: uninsdeletekey; Tasks: explorercontextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\BrassForkCreateTorrent"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\BrassFork.exe"",0"; Tasks: explorercontextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\BrassForkCreateTorrent\command"; ValueType: string; ValueName: ""; ValueData: """{app}\BrassFork.exe"" --create-torrent ""%1"""; Tasks: explorercontextmenu
+; Add cascading "BrassFork -> Create .torrent with BrassFork" submenu to Windows Explorer (per-user HKCU)
+Root: HKCU; Subkey: "Software\Classes\*\shell\BrassFork"; ValueType: string; ValueName: "MUIVerb"; ValueData: "BrassFork"; Flags: uninsdeletekey; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\BrassFork"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\BrassFork.exe"",0"; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\BrassFork"; ValueType: string; ValueName: "SubCommands"; ValueData: ""; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\BrassFork"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\BrassFork\shell\CreateTorrent"; ValueType: string; ValueName: ""; ValueData: "Create .torrent with BrassFork"; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\BrassFork\shell\CreateTorrent"; ValueType: string; ValueName: "MUIVerb"; ValueData: "Create .torrent with BrassFork"; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\BrassFork\shell\CreateTorrent"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\BrassFork.exe"",0"; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\BrassFork\shell\CreateTorrent"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\BrassFork\shell\CreateTorrent\command"; ValueType: string; ValueName: ""; ValueData: """{app}\BrassFork.exe"" --create-torrent ""%1"""; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\BrassFork"; ValueType: string; ValueName: "MUIVerb"; ValueData: "BrassFork"; Flags: uninsdeletekey; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\BrassFork"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\BrassFork.exe"",0"; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\BrassFork"; ValueType: string; ValueName: "SubCommands"; ValueData: ""; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\BrassFork"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\BrassFork\shell\CreateTorrent"; ValueType: string; ValueName: ""; ValueData: "Create .torrent with BrassFork"; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\BrassFork\shell\CreateTorrent"; ValueType: string; ValueName: "MUIVerb"; ValueData: "Create .torrent with BrassFork"; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\BrassFork\shell\CreateTorrent"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\BrassFork.exe"",0"; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\BrassFork\shell\CreateTorrent"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\BrassFork\shell\CreateTorrent\command"; ValueType: string; ValueName: ""; ValueData: """{app}\BrassFork.exe"" --create-torrent ""%1"""; Tasks: explorercontextmenu
 
 [Run]
 Filename: "{app}\BrassFork.exe"; Description: "{cm:LaunchProgram,BrassFork}"; Flags: nowait postinstall

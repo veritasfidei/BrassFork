@@ -2334,10 +2334,37 @@ def _default_windows_create_torrent_command() -> Tuple[str, str]:
     return f'"{py_exe}" "{script}" --create-torrent "%1"', icon
 
 
-_EXPLORER_CTX_KEYS: Tuple[str, str] = (
+_EXPLORER_CTX_ROOT_KEYS: Tuple[str, str] = (
+    r"Software\Classes\*\shell\BrassFork",
+    r"Software\Classes\Directory\shell\BrassFork",
+)
+_EXPLORER_CTX_LEGACY_KEYS: Tuple[str, str] = (
     r"Software\Classes\*\shell\BrassForkCreateTorrent",
     r"Software\Classes\Directory\shell\BrassForkCreateTorrent",
 )
+_EXPLORER_CTX_SUBVERB = r"shell\CreateTorrent"
+
+
+def _delete_reg_tree_best_effort(wr, root, subkey: str) -> None:
+    """Recursively remove a registry key and its subkeys without failing on missing entries."""
+    try:
+        with wr.OpenKey(root, subkey) as k:
+            children = []
+            idx = 0
+            while True:
+                try:
+                    children.append(wr.EnumKey(k, idx))
+                    idx += 1
+                except OSError:
+                    break
+        for child in children:
+            _delete_reg_tree_best_effort(wr, root, subkey + "\\" + child)
+    except OSError:
+        pass
+    try:
+        wr.DeleteKey(root, subkey)
+    except OSError:
+        pass
 
 
 def register_windows_explorer_context_menu(
@@ -2345,7 +2372,7 @@ def register_windows_explorer_context_menu(
     icon_path: Optional[str] = None,
     winreg_module: Optional[Any] = None,
 ) -> Tuple[bool, str]:
-    """Add 'Create .torrent with BrassFork' to Windows Explorer file and folder menus (HKCU)."""
+    """Register a cascading 'BrassFork -> Create .torrent with BrassFork' Explorer submenu (HKCU)."""
     if winreg_module is None and sys.platform != "win32":
         return False, "Explorer context menu registration is only supported on Windows."
 
@@ -2362,10 +2389,23 @@ def register_windows_explorer_context_menu(
             with wr.CreateKey(root, subkey) as k:
                 wr.SetValueEx(k, name, 0, wr.REG_SZ, value)
 
-        for base_key in _EXPLORER_CTX_KEYS:
-            _set_val(base_key, "", "Create .torrent with BrassFork")
+        # Clean up any legacy flat context menu entries so there are no duplicates.
+        for legacy_key in _EXPLORER_CTX_LEGACY_KEYS:
+            _delete_reg_tree_best_effort(wr, root, legacy_key)
+
+        for base_key in _EXPLORER_CTX_ROOT_KEYS:
+            _set_val(base_key, "MUIVerb", "BrassFork")
             _set_val(base_key, "Icon", icon)
-            _set_val(base_key + r"\command", "", cmd)
+            _set_val(base_key, "SubCommands", "")
+            # MultiSelectModel=Player allows selecting many files/folders at once in Explorer.
+            _set_val(base_key, "MultiSelectModel", "Player")
+
+            verb_key = base_key + "\\" + _EXPLORER_CTX_SUBVERB
+            _set_val(verb_key, "", "Create .torrent with BrassFork")
+            _set_val(verb_key, "MUIVerb", "Create .torrent with BrassFork")
+            _set_val(verb_key, "Icon", icon)
+            _set_val(verb_key, "MultiSelectModel", "Player")
+            _set_val(verb_key + r"\command", "", cmd)
 
         if winreg_module is None and sys.platform == "win32":
             try:
@@ -2374,7 +2414,7 @@ def register_windows_explorer_context_menu(
             except Exception:
                 pass
 
-        return True, "Added 'Create .torrent with BrassFork' to the Windows Explorer right-click menu."
+        return True, "Added the 'BrassFork -> Create .torrent with BrassFork' submenu to Windows Explorer."
     except Exception as exc:
         return False, f"Failed to register Explorer context menu: {exc}"
 
@@ -2382,7 +2422,7 @@ def register_windows_explorer_context_menu(
 def unregister_windows_explorer_context_menu(
     winreg_module: Optional[Any] = None,
 ) -> Tuple[bool, str]:
-    """Remove 'Create .torrent with BrassFork' from Windows Explorer file and folder menus."""
+    """Remove the cascading BrassFork submenu (and any legacy flat entries) from Windows Explorer."""
     if winreg_module is None and sys.platform != "win32":
         return False, "Explorer context menu registration is only supported on Windows."
 
@@ -2392,14 +2432,8 @@ def unregister_windows_explorer_context_menu(
             import winreg as wr
         root = wr.HKEY_CURRENT_USER
 
-        for base_key in _EXPLORER_CTX_KEYS:
-            for subkey in (base_key + r"\command", base_key):
-                try:
-                    wr.DeleteKey(root, subkey)
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    pass
+        for base_key in _EXPLORER_CTX_ROOT_KEYS + _EXPLORER_CTX_LEGACY_KEYS:
+            _delete_reg_tree_best_effort(wr, root, base_key)
 
         if winreg_module is None and sys.platform == "win32":
             try:
@@ -2408,7 +2442,7 @@ def unregister_windows_explorer_context_menu(
             except Exception:
                 pass
 
-        return True, "Removed 'Create .torrent with BrassFork' from the Windows Explorer right-click menu."
+        return True, "Removed the BrassFork submenu from the Windows Explorer right-click menu."
     except Exception as exc:
         return False, f"Failed to remove Explorer context menu: {exc}"
 
@@ -2416,7 +2450,7 @@ def unregister_windows_explorer_context_menu(
 def get_windows_explorer_context_menu_status(
     winreg_module: Optional[Any] = None,
 ) -> Dict[str, bool]:
-    """Return {'registered': bool, 'files': bool, 'folders': bool} for the Explorer menu."""
+    """Return {'registered': bool, 'files': bool, 'folders': bool} for the cascading Explorer menu."""
     status = {"registered": False, "files": False, "folders": False}
     if winreg_module is None and sys.platform != "win32":
         return status
@@ -2426,16 +2460,16 @@ def get_windows_explorer_context_menu_status(
             import winreg as wr
         root = wr.HKEY_CURRENT_USER
 
-        def _has_cmd(subkey: str) -> bool:
+        def _has_submenu(base_key: str) -> bool:
             try:
-                with wr.OpenKey(root, subkey + r"\command") as k:
+                with wr.OpenKey(root, base_key + "\\" + _EXPLORER_CTX_SUBVERB + r"\command") as k:
                     val, _ = wr.QueryValueEx(k, "")
                     return bool(val)
             except OSError:
                 return False
 
-        status["files"] = _has_cmd(_EXPLORER_CTX_KEYS[0])
-        status["folders"] = _has_cmd(_EXPLORER_CTX_KEYS[1])
+        status["files"] = _has_submenu(_EXPLORER_CTX_ROOT_KEYS[0])
+        status["folders"] = _has_submenu(_EXPLORER_CTX_ROOT_KEYS[1])
         status["registered"] = bool(status["files"] and status["folders"])
     except Exception:
         pass

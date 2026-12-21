@@ -1,8 +1,8 @@
 """Pure-Python BEP-3 / BEP-12 / BEP-19 .torrent file creator for BrassFork.
 
-Creates standard BitTorrent v1 .torrent files from a single file or folder
-using only the Python standard library so torrent creation works even when
-libtorrent is not yet installed.
+Creates standard BitTorrent v1 .torrent files from a single file, a folder,
+or an arbitrary list of files and folders using only the Python standard
+library so torrent creation works even when libtorrent is not yet installed.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ import hashlib
 import os
 import time
 import urllib.parse
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 
 PIECE_SIZE_OPTIONS: Tuple[Tuple[str, int], ...] = (
@@ -126,65 +126,192 @@ def parse_web_seeds(raw_text: str) -> List[str]:
     return seeds
 
 
+def normalize_source_paths(source_paths: Union[str, Sequence[str]]) -> List[str]:
+    """Normalize a single path or sequence of paths into a deduplicated list."""
+    if isinstance(source_paths, str):
+        raw_list = [source_paths]
+    else:
+        raw_list = list(source_paths or [])
+    cleaned: List[str] = []
+    seen = set()
+    for p in raw_list:
+        if not isinstance(p, str):
+            continue
+        s = p.strip().strip('"').strip("'")
+        if not s:
+            continue
+        norm = os.path.abspath(s).rstrip(os.sep)
+        key = os.path.normcase(norm)
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(norm)
+    return cleaned
+
+
+def _common_parent_dir(abs_paths: List[str]) -> str:
+    """Return the common parent directory for abs_paths, or the first item's parent."""
+    parents = [os.path.dirname(p) for p in abs_paths if os.path.dirname(p)]
+    if not parents:
+        return ""
+    try:
+        common = os.path.commonpath(parents)
+        if os.path.isdir(common):
+            return common
+    except ValueError:
+        pass
+    return parents[0]
+
+
+def default_torrent_name_and_output(
+    source_paths: Union[str, Sequence[str]],
+) -> Tuple[str, str]:
+    """Suggest (torrent_name, output_torrent_path) for one or more source paths."""
+    paths = normalize_source_paths(source_paths)
+    if not paths:
+        return "", ""
+    if len(paths) == 1:
+        p = paths[0]
+        name = os.path.basename(p)
+        parent = os.path.dirname(p)
+        return name, (os.path.join(parent, f"{name}.torrent") if name else "")
+
+    common_dir = _common_parent_dir(paths)
+    folder_name = os.path.basename(common_dir.rstrip(os.sep)) if common_dir else ""
+    name = folder_name or os.path.splitext(os.path.basename(paths[0]))[0] or "BrassFork_Torrent"
+    out = os.path.join(common_dir, f"{name}.torrent") if common_dir else f"{name}.torrent"
+    return name, out
+
+
+def default_output_torrent_path(source_paths: Union[str, Sequence[str]]) -> str:
+    """Suggest a default .torrent output path for one or more source files/folders."""
+    _, out = default_torrent_name_and_output(source_paths)
+    return out
+
+
+def _dedupe_rel_parts(rel_parts: List[str], used_rel_paths: set) -> List[str]:
+    """Ensure every file entry inside a multi-file torrent has a unique relative path."""
+    key = tuple(p.lower() for p in rel_parts)
+    if key not in used_rel_paths:
+        used_rel_paths.add(key)
+        return rel_parts
+    stem, ext = os.path.splitext(rel_parts[-1])
+    counter = 2
+    while True:
+        candidate = rel_parts[:-1] + [f"{stem} ({counter}){ext}"]
+        ckey = tuple(p.lower() for p in candidate)
+        if ckey not in used_rel_paths:
+            used_rel_paths.add(ckey)
+            return candidate
+        counter += 1
+
+
 def collect_source_files(
-    source_path: str,
+    source_paths: Union[str, Sequence[str]],
+    torrent_name: str = "",
 ) -> Tuple[bool, str, List[Tuple[str, List[str], int]], int]:
-    """Collect payload files for a single-file or multi-file torrent.
+    """Collect payload files for a single file, a single folder, or multiple files/folders.
 
     Returns (is_multi_file, root_name, entries, total_bytes) where each entry is
     (absolute_path, relative_path_parts, byte_size).
     """
-    abs_src = os.path.abspath(source_path)
-    if not os.path.exists(abs_src):
-        raise FileNotFoundError(f"Source path not found: {source_path}")
+    paths = normalize_source_paths(source_paths)
+    if not paths:
+        raise ValueError("Select at least one file or folder.")
 
-    root_name = os.path.basename(abs_src.rstrip(os.sep))
-    if not root_name:
-        raise ValueError("Cannot create a torrent from a drive root directly; pick a file or folder.")
+    for abs_src in paths:
+        if not os.path.exists(abs_src):
+            raise FileNotFoundError(f"Source path not found: {abs_src}")
 
-    if os.path.isfile(abs_src):
+    # Single file -> BEP-3 single-file torrent
+    if len(paths) == 1 and os.path.isfile(paths[0]):
+        abs_src = paths[0]
+        base = os.path.basename(abs_src)
+        if not base:
+            raise ValueError("Cannot create a torrent from a drive root directly; pick a file or folder.")
         size = os.path.getsize(abs_src)
         if size <= 0:
             raise ValueError("Cannot create a torrent from an empty (0-byte) file.")
+        root_name = (torrent_name or "").strip() or base
         return False, root_name, [(abs_src, [root_name], size)], size
 
-    if not os.path.isdir(abs_src):
-        raise ValueError("Source must be a regular file or folder.")
+    # Single folder -> BEP-3 multi-file torrent rooted at that folder
+    if len(paths) == 1 and os.path.isdir(paths[0]):
+        abs_src = paths[0]
+        base = os.path.basename(abs_src)
+        if not base:
+            raise ValueError("Cannot create a torrent from a drive root directly; pick a file or folder.")
+        root_name = (torrent_name or "").strip() or base
+        entries: List[Tuple[str, List[str], int]] = []
+        total_bytes = 0
+        for dirpath, dirnames, filenames in os.walk(abs_src, followlinks=False):
+            dirnames[:] = sorted(
+                d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))
+            )
+            for fn in sorted(filenames):
+                full = os.path.join(dirpath, fn)
+                if os.path.islink(full) or not os.path.isfile(full):
+                    continue
+                rel = os.path.relpath(full, abs_src)
+                parts = [p for p in rel.replace("\\", "/").split("/") if p and p != "."]
+                if not parts:
+                    continue
+                size = os.path.getsize(full)
+                entries.append((full, parts, size))
+                total_bytes += size
+        if not entries:
+            raise ValueError("Selected folder contains no files.")
+        if total_bytes <= 0:
+            raise ValueError("Selected folder has 0 total bytes of file data.")
+        return True, root_name, entries, total_bytes
 
-    entries: List[Tuple[str, List[str], int]] = []
+    # Multiple selected files and/or folders -> BEP-3 multi-file torrent
+    suggested_name, _ = default_torrent_name_and_output(paths)
+    root_name = (torrent_name or "").strip() or suggested_name or "BrassFork_Torrent"
+
+    entries = []
     total_bytes = 0
-    for dirpath, dirnames, filenames in os.walk(abs_src, followlinks=False):
-        dirnames[:] = sorted(
-            d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))
-        )
-        for fn in sorted(filenames):
-            full = os.path.join(dirpath, fn)
-            if os.path.islink(full) or not os.path.isfile(full):
+    seen_abs_files = set()
+    used_rel_paths = set()
+
+    for abs_src in paths:
+        if os.path.isfile(abs_src):
+            if os.path.islink(abs_src):
                 continue
-            rel = os.path.relpath(full, abs_src)
-            parts = [p for p in rel.replace("\\", "/").split("/") if p and p != "."]
-            if not parts:
+            fkey = os.path.normcase(abs_src)
+            if fkey in seen_abs_files:
                 continue
-            size = os.path.getsize(full)
-            entries.append((full, parts, size))
+            seen_abs_files.add(fkey)
+            rel_parts = _dedupe_rel_parts([os.path.basename(abs_src)], used_rel_paths)
+            size = os.path.getsize(abs_src)
+            entries.append((abs_src, rel_parts, size))
             total_bytes += size
+        elif os.path.isdir(abs_src):
+            folder_base = os.path.basename(abs_src)
+            for dirpath, dirnames, filenames in os.walk(abs_src, followlinks=False):
+                dirnames[:] = sorted(
+                    d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))
+                )
+                for fn in sorted(filenames):
+                    full = os.path.join(dirpath, fn)
+                    if os.path.islink(full) or not os.path.isfile(full):
+                        continue
+                    fkey = os.path.normcase(full)
+                    if fkey in seen_abs_files:
+                        continue
+                    seen_abs_files.add(fkey)
+                    rel = os.path.relpath(full, abs_src)
+                    sub_parts = [p for p in rel.replace("\\", "/").split("/") if p and p != "."]
+                    rel_parts = _dedupe_rel_parts([folder_base] + sub_parts, used_rel_paths)
+                    size = os.path.getsize(full)
+                    entries.append((full, rel_parts, size))
+                    total_bytes += size
 
     if not entries:
-        raise ValueError("Selected folder contains no files.")
+        raise ValueError("Selected items contain no files.")
     if total_bytes <= 0:
-        raise ValueError("Selected folder has 0 total bytes of file data.")
+        raise ValueError("Selected items have 0 total bytes of file data.")
 
     return True, root_name, entries, total_bytes
-
-
-def default_output_torrent_path(source_path: str) -> str:
-    """Suggest a default .torrent output path right beside the source file or folder."""
-    abs_src = os.path.abspath(source_path).rstrip(os.sep)
-    parent = os.path.dirname(abs_src)
-    name = os.path.basename(abs_src)
-    if not name:
-        return ""
-    return os.path.join(parent, f"{name}.torrent")
 
 
 def build_magnet_uri(info_hash: str, name: str, trackers: Optional[List[str]] = None) -> str:
@@ -199,7 +326,7 @@ def build_magnet_uri(info_hash: str, name: str, trackers: Optional[List[str]] = 
 
 
 def create_torrent_file(
-    source_path: str,
+    source_path: Union[str, Sequence[str]],
     output_path: str,
     piece_length: int = 0,
     trackers: Optional[List[List[str]]] = None,
@@ -207,11 +334,15 @@ def create_torrent_file(
     comment: str = "",
     private: bool = False,
     created_by: str = "BrassFork",
+    torrent_name: str = "",
     progress_cb: Optional[Callable[[int, int], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, object]:
-    """Hash source_path and write a standard BEP-3 .torrent file atomically."""
-    is_multi, root_name, entries, total_bytes = collect_source_files(source_path)
+    """Hash one or more source files/folders and write a BEP-3 .torrent file atomically."""
+    norm_sources = normalize_source_paths(source_path)
+    is_multi, root_name, entries, total_bytes = collect_source_files(
+        norm_sources, torrent_name=torrent_name
+    )
 
     plen = int(piece_length or 0)
     if plen <= 0:
@@ -312,8 +443,8 @@ def create_torrent_file(
             except OSError:
                 pass
 
-    abs_src = os.path.abspath(source_path).rstrip(os.sep)
-    save_dir = os.path.dirname(abs_src)
+    save_dir = os.path.dirname(norm_sources[0]) if len(norm_sources) == 1 else _common_parent_dir(norm_sources)
+    can_seed_in_place = len(norm_sources) == 1 and root_name == os.path.basename(norm_sources[0])
 
     return {
         "output_path": abs_out,
@@ -326,4 +457,5 @@ def create_torrent_file(
         "file_count": len(entries),
         "is_multi_file": is_multi,
         "save_dir": save_dir,
+        "can_seed_in_place": can_seed_in_place,
     }

@@ -170,7 +170,7 @@ if hasattr(threading, "excepthook"):
 
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QLineEdit, QPushButton, QTextEdit, QPlainTextEdit, QTreeWidget,
+    QLabel, QLineEdit, QPushButton, QTextEdit, QPlainTextEdit, QListWidget, QTreeWidget,
     QTreeWidgetItem, QHeaderView, QColorDialog, QFileDialog, QAbstractItemView,
     QCheckBox, QDialog, QFormLayout, QSpinBox, QDoubleSpinBox, QDialogButtonBox,
     QMessageBox, QInputDialog, QMenu, QStyledItemDelegate,
@@ -871,7 +871,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.4"
-INTERNAL_BUILD_NUMBER = 71
+INTERNAL_BUILD_NUMBER = 72
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -3070,14 +3070,14 @@ class SettingsDialog(ThemedModalDialog):
         st = get_windows_explorer_context_menu_status()
         if st.get("registered"):
             self.bt_explorer_ctx_status_label.setText(
-                "<b>Windows Explorer Menu:</b> 'Create .torrent with BrassFork' is enabled for files &amp; folders"
+                "<b>Windows Explorer Menu:</b> 'BrassFork &rarr; Create .torrent with BrassFork' submenu is enabled"
             )
-            self.bt_explorer_ctx_btn.setText("Remove 'Create .torrent' from Explorer Menu")
+            self.bt_explorer_ctx_btn.setText("Remove BrassFork Submenu from Explorer")
         else:
             self.bt_explorer_ctx_status_label.setText(
                 "<b>Windows Explorer Menu:</b> Not added yet"
             )
-            self.bt_explorer_ctx_btn.setText("Add 'Create .torrent' to Explorer Right-Click Menu")
+            self.bt_explorer_ctx_btn.setText("Add BrassFork Submenu to Explorer Right-Click Menu")
 
     def _toggle_explorer_context_menu(self):
         st = get_windows_explorer_context_menu_status()
@@ -3665,7 +3665,7 @@ class _TorrentCreateWorker(QThread):
     def run(self):
         try:
             res = torrent_creator.create_torrent_file(
-                source_path=self._params["source_path"],
+                source_path=self._params["source_paths"],
                 output_path=self._params["output_path"],
                 piece_length=self._params.get("piece_length", 0),
                 trackers=self._params.get("trackers"),
@@ -3673,6 +3673,7 @@ class _TorrentCreateWorker(QThread):
                 comment=self._params.get("comment", ""),
                 private=bool(self._params.get("private", False)),
                 created_by=f"BrassFork {CURRENT_VERSION}",
+                torrent_name=self._params.get("torrent_name", ""),
                 progress_cb=lambda done, total: self.progress.emit(done, total),
                 cancel_check=lambda: self._cancel_requested,
             )
@@ -3683,10 +3684,53 @@ class _TorrentCreateWorker(QThread):
             self.failed.emit(str(exc))
 
 
-class CreateTorrentDialog(ThemedModalDialog):
-    """Modal dialog for creating a standard .torrent file from a local file or folder."""
+class _SourceDropListWidget(QListWidget):
+    """File/folder list widget accepting drag-and-drop and Delete key removal."""
+    paths_dropped = pyqtSignal(list)
+    delete_pressed = pyqtSignal()
 
-    def __init__(self, main_window, source_path: str = "", parent=None):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData() is not None and event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if event.mimeData() is not None and event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event):
+        if event.mimeData() is not None and event.mimeData().hasUrls():
+            paths = []
+            for url in event.mimeData().urls():
+                if url.isLocalFile():
+                    local = url.toLocalFile()
+                    if local:
+                        paths.append(local)
+            if paths:
+                self.paths_dropped.emit(paths)
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            self.delete_pressed.emit()
+            return
+        super().keyPressEvent(event)
+
+
+class CreateTorrentDialog(ThemedModalDialog):
+    """Modal dialog for creating a standard .torrent file from one or more files or folders."""
+
+    def __init__(self, main_window, source_paths=None, parent=None):
         base_dir = getattr(main_window, "base_dir", "")
         icon_path = os.path.join(base_dir, "BrassFork.png") if base_dir else ""
         if icon_path and not os.path.exists(icon_path):
@@ -3699,44 +3743,71 @@ class CreateTorrentDialog(ThemedModalDialog):
         )
         self.main_window = main_window
         self._worker = None
+        self._source_paths = []
+        self._name_edited_manually = False
         self._output_edited_manually = False
         self._last_result = None
 
-        self.setMinimumSize(620, 560)
-        self.resize(660, 610)
+        self.setMinimumSize(660, 640)
+        self.resize(700, 690)
 
         outer = self.body_layout
         outer.setContentsMargins(18, 14, 18, 16)
-        outer.setSpacing(10)
+        outer.setSpacing(9)
 
-        # Source picker
-        src_hdr = QLabel("SOURCE FILE OR FOLDER")
+        # Sources list (supports single file, folder, or multi-file/folder selection)
+        src_hdr_row = QHBoxLayout()
+        src_hdr = QLabel("SOURCE FILES / FOLDERS (DROP ITEMS HERE OR USE ADD BUTTONS)")
         src_hdr.setObjectName("sectionTitle")
-        outer.addWidget(src_hdr)
+        src_hdr_row.addWidget(src_hdr)
+        src_hdr_row.addStretch()
+        self.source_count_label = QLabel("0 items")
+        self.source_count_label.setObjectName("statLabel")
+        src_hdr_row.addWidget(self.source_count_label)
+        outer.addLayout(src_hdr_row)
 
-        src_row = QHBoxLayout()
-        src_row.setSpacing(6)
-        self.source_edit = QLineEdit()
-        self.source_edit.setPlaceholderText("Select a file or folder to package into a .torrent...")
-        self.source_edit.textChanged.connect(self._on_source_changed)
-        src_row.addWidget(self.source_edit, stretch=1)
+        self.sources_list = _SourceDropListWidget(self)
+        self.sources_list.setFixedHeight(108)
+        self.sources_list.setToolTip(
+            "Files and folders to include in the .torrent. You can drag and drop items here or select multiple files in Windows Explorer."
+        )
+        self.sources_list.paths_dropped.connect(self.add_source_paths)
+        self.sources_list.delete_pressed.connect(self._remove_selected_sources)
+        outer.addWidget(self.sources_list)
 
-        self.browse_file_btn = QPushButton("Browse File...")
-        self.browse_file_btn.clicked.connect(self._browse_source_file)
-        src_row.addWidget(self.browse_file_btn)
+        src_btn_row = QHBoxLayout()
+        src_btn_row.setSpacing(6)
+        self.browse_files_btn = QPushButton("Add Files...")
+        self.browse_files_btn.clicked.connect(self._browse_source_files)
+        src_btn_row.addWidget(self.browse_files_btn)
 
-        self.browse_folder_btn = QPushButton("Browse Folder...")
+        self.browse_folder_btn = QPushButton("Add Folder...")
         self.browse_folder_btn.clicked.connect(self._browse_source_folder)
-        src_row.addWidget(self.browse_folder_btn)
-        outer.addLayout(src_row)
+        src_btn_row.addWidget(self.browse_folder_btn)
 
-        # Output .torrent path
-        out_hdr = QLabel("SAVE .TORRENT AS")
-        out_hdr.setObjectName("sectionTitle")
-        outer.addWidget(out_hdr)
+        self.remove_src_btn = QPushButton("Remove Selected")
+        self.remove_src_btn.clicked.connect(self._remove_selected_sources)
+        src_btn_row.addWidget(self.remove_src_btn)
+
+        self.clear_src_btn = QPushButton("Clear")
+        self.clear_src_btn.clicked.connect(self._clear_sources)
+        src_btn_row.addWidget(self.clear_src_btn)
+        src_btn_row.addStretch()
+        outer.addLayout(src_btn_row)
+
+        # Torrent name & Output .torrent path
+        name_row = QHBoxLayout()
+        name_row.setSpacing(8)
+        name_row.addWidget(QLabel("Torrent Name:"))
+        self.torrent_name_edit = QLineEdit()
+        self.torrent_name_edit.setPlaceholderText("Auto-filled from selected file or folder")
+        self.torrent_name_edit.textEdited.connect(self._on_name_edited)
+        name_row.addWidget(self.torrent_name_edit, stretch=1)
+        outer.addLayout(name_row)
 
         out_row = QHBoxLayout()
-        out_row.setSpacing(6)
+        out_row.setSpacing(8)
+        out_row.addWidget(QLabel("Save .torrent As:"))
         self.output_edit = QLineEdit()
         self.output_edit.setPlaceholderText("Output .torrent file path...")
         self.output_edit.textEdited.connect(self._on_output_edited)
@@ -3747,11 +3818,11 @@ class CreateTorrentDialog(ThemedModalDialog):
         out_row.addWidget(self.browse_out_btn)
         outer.addLayout(out_row)
 
-        # Options row
+        # Options card
         opts_card = QFrame()
         opts_card.setObjectName("bentoCard")
         opts_l = QGridLayout(opts_card)
-        opts_l.setContentsMargins(12, 10, 12, 10)
+        opts_l.setContentsMargins(12, 9, 12, 9)
         opts_l.setSpacing(8)
 
         opts_l.addWidget(QLabel("Piece Size:"), 0, 0)
@@ -3772,7 +3843,8 @@ class CreateTorrentDialog(ThemedModalDialog):
         self.start_seeding_cb = QCheckBox("Start seeding immediately in BrassFork")
         self.start_seeding_cb.setChecked(is_libtorrent_installed())
         self.start_seeding_cb.setToolTip(
-            "Adds the new .torrent to your queue pointed at the existing file/folder so it verifies and seeds right away."
+            "Adds the new .torrent to your queue pointed at the existing file or folder so it verifies and seeds right away. "
+            "For custom multi-file selections, only single-file or single-folder torrents can seed directly in place."
         )
         opts_l.addWidget(self.start_seeding_cb, 1, 0, 1, 3)
         outer.addWidget(opts_card)
@@ -3786,7 +3858,7 @@ class CreateTorrentDialog(ThemedModalDialog):
         self.trackers_edit.setPlaceholderText(
             "udp://tracker.opentrackr.org:1337/announce\nhttps://tracker.example.com/announce"
         )
-        self.trackers_edit.setFixedHeight(78)
+        self.trackers_edit.setFixedHeight(70)
         outer.addWidget(self.trackers_edit)
 
         ws_lbl = QLabel("WEB SEEDS / HTTP SOURCES (OPTIONAL, ONE URL PER LINE)")
@@ -3795,7 +3867,7 @@ class CreateTorrentDialog(ThemedModalDialog):
 
         self.webseeds_edit = QPlainTextEdit()
         self.webseeds_edit.setPlaceholderText("https://mirror.example.com/files/")
-        self.webseeds_edit.setFixedHeight(52)
+        self.webseeds_edit.setFixedHeight(48)
         outer.addWidget(self.webseeds_edit)
 
         cmt_row = QHBoxLayout()
@@ -3847,32 +3919,98 @@ class CreateTorrentDialog(ThemedModalDialog):
         footer.addWidget(self.create_btn)
         outer.addLayout(footer)
 
-        if source_path:
-            self.source_edit.setText(os.path.normpath(source_path))
+        if source_paths:
+            if isinstance(source_paths, str):
+                self.add_source_paths([source_paths])
+            else:
+                self.add_source_paths(list(source_paths))
 
-    def _on_source_changed(self, text: str):
-        cleaned = text.strip().strip('"')
-        if not self._output_edited_manually and cleaned:
-            suggested = torrent_creator.default_output_torrent_path(cleaned)
-            if suggested:
-                self.output_edit.setText(suggested)
+    def add_source_paths(self, paths):
+        """Append one or more files/folders to the source list (deduplicated)."""
+        if self._worker is not None and self._worker.isRunning():
+            return
+        existing_keys = {os.path.normcase(p) for p in self._source_paths}
+        added = False
+        for p in torrent_creator.normalize_source_paths(paths):
+            key = os.path.normcase(p)
+            if key not in existing_keys:
+                existing_keys.add(key)
+                self._source_paths.append(p)
+                added = True
+        if added:
+            self._refresh_sources_ui()
+
+    def _refresh_sources_ui(self):
+        self.sources_list.clear()
+        for p in self._source_paths:
+            kind = "[Folder] " if os.path.isdir(p) else ""
+            self.sources_list.addItem(f"{kind}{p}")
+        n = len(self._source_paths)
+        self.source_count_label.setText(f"{n} {'item' if n == 1 else 'items'}")
+
+        if n > 0:
+            suggested_name, suggested_out = torrent_creator.default_torrent_name_and_output(
+                self._source_paths
+            )
+            if not self._name_edited_manually and suggested_name:
+                self.torrent_name_edit.setText(suggested_name)
+            if not self._output_edited_manually and suggested_out:
+                self.output_edit.setText(suggested_out)
+        else:
+            if not self._name_edited_manually:
+                self.torrent_name_edit.clear()
+            if not self._output_edited_manually:
+                self.output_edit.clear()
+
+        can_in_place = n == 1
+        self.start_seeding_cb.setEnabled(can_in_place)
+        if not can_in_place:
+            self.start_seeding_cb.setChecked(False)
+
+    def _on_name_edited(self, text: str):
+        self._name_edited_manually = bool(text.strip())
+        if not self._output_edited_manually and self._source_paths and text.strip():
+            _, suggested_out = torrent_creator.default_torrent_name_and_output(self._source_paths)
+            out_dir = os.path.dirname(suggested_out)
+            clean_name = text.strip()
+            self.output_edit.setText(
+                os.path.join(out_dir, f"{clean_name}.torrent") if out_dir else f"{clean_name}.torrent"
+            )
 
     def _on_output_edited(self, _text: str):
         self._output_edited_manually = True
 
-    def _browse_source_file(self):
+    def _browse_source_files(self):
         start_dir = self.main_window.settings.get("default_save_dir", os.path.expanduser("~"))
-        path, _ = QFileDialog.getOpenFileName(self, "Select Source File", start_dir, "All Files (*)")
-        if path:
-            self._output_edited_manually = False
-            self.source_edit.setText(os.path.normpath(path))
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Select Source File(s)", start_dir, "All Files (*)"
+        )
+        if paths:
+            self.add_source_paths(paths)
 
     def _browse_source_folder(self):
         start_dir = self.main_window.settings.get("default_save_dir", os.path.expanduser("~"))
         path = QFileDialog.getExistingDirectory(self, "Select Source Folder", start_dir)
         if path:
-            self._output_edited_manually = False
-            self.source_edit.setText(os.path.normpath(path))
+            self.add_source_paths([path])
+
+    def _remove_selected_sources(self):
+        if self._worker is not None and self._worker.isRunning():
+            return
+        rows = sorted({idx.row() for idx in self.sources_list.selectedIndexes()}, reverse=True)
+        for row in rows:
+            if 0 <= row < len(self._source_paths):
+                self._source_paths.pop(row)
+        if rows:
+            self._refresh_sources_ui()
+
+    def _clear_sources(self):
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self._source_paths.clear()
+        self._name_edited_manually = False
+        self._output_edited_manually = False
+        self._refresh_sources_ui()
 
     def _browse_output_file(self):
         current = self.output_edit.text().strip() or self.main_window.settings.get(
@@ -3889,29 +4027,31 @@ class CreateTorrentDialog(ThemedModalDialog):
 
     def _set_inputs_enabled(self, enabled: bool):
         for w in (
-            self.source_edit,
-            self.browse_file_btn,
+            self.sources_list,
+            self.browse_files_btn,
             self.browse_folder_btn,
+            self.remove_src_btn,
+            self.clear_src_btn,
+            self.torrent_name_edit,
             self.output_edit,
             self.browse_out_btn,
             self.piece_size_combo,
             self.private_cb,
-            self.start_seeding_cb,
             self.trackers_edit,
             self.webseeds_edit,
             self.comment_edit,
             self.create_btn,
         ):
             w.setEnabled(enabled)
+        self.start_seeding_cb.setEnabled(enabled and len(self._source_paths) == 1)
 
     def _start_creation(self):
-        src = self.source_edit.text().strip().strip('"')
-        out = self.output_edit.text().strip().strip('"')
-        if not src or not os.path.exists(src):
-            QMessageBox.warning(self, "Missing Source", "Select an existing file or folder first.")
+        if not self._source_paths:
+            QMessageBox.warning(self, "Missing Source", "Add at least one file or folder first.")
             return
+        out = self.output_edit.text().strip().strip('"')
         if not out:
-            out = torrent_creator.default_output_torrent_path(src)
+            out = torrent_creator.default_output_torrent_path(self._source_paths)
             self.output_edit.setText(out)
         if not out.lower().endswith(".torrent"):
             out += ".torrent"
@@ -3928,8 +4068,9 @@ class CreateTorrentDialog(ThemedModalDialog):
         self.status_label.setText("Hashing pieces...")
 
         params = {
-            "source_path": src,
+            "source_paths": list(self._source_paths),
             "output_path": out,
+            "torrent_name": self.torrent_name_edit.text().strip(),
             "piece_length": int(self.piece_size_combo.currentData() or 0),
             "trackers": torrent_creator.parse_tracker_tiers(self.trackers_edit.toPlainText()),
             "web_seeds": torrent_creator.parse_web_seeds(self.webseeds_edit.toPlainText()),
@@ -3959,12 +4100,14 @@ class CreateTorrentDialog(ThemedModalDialog):
 
         info_hash = res.get("info_hash", "")
         piece_count = res.get("piece_count", 0)
+        file_count = res.get("file_count", 1)
         out_path = res.get("output_path", "")
         self.status_label.setText(
-            f"Created {os.path.basename(out_path)} ({piece_count} pieces) | Info Hash: {info_hash}"
+            f"Created {os.path.basename(out_path)} ({file_count} {'file' if file_count == 1 else 'files'}, "
+            f"{piece_count} pieces) | Info Hash: {info_hash}"
         )
 
-        if self.start_seeding_cb.isChecked():
+        if self.start_seeding_cb.isChecked() and res.get("can_seed_in_place"):
             save_dir = res.get("save_dir", "")
             if out_path and save_dir:
                 self.main_window.add_created_torrent_for_seeding(out_path, save_dir)
@@ -8100,8 +8243,7 @@ class MainWindow(QMainWindow):
         if sources:
             self.ingest_sources(sources, from_external=True)
         if create_targets:
-            target_path = create_targets[0]
-            QTimer.singleShot(60, lambda p=target_path: self.open_create_torrent_dialog(source_path=p))
+            self._enqueue_create_torrent_paths(create_targets)
 
     def _restore_and_activate_window(self):
         if self._tray_icon is not None and self._tray_icon.isVisible():
@@ -8198,11 +8340,65 @@ class MainWindow(QMainWindow):
         if paths:
             self.ingest_sources(paths, from_external=True)
 
-    def open_create_torrent_dialog(self, source_path: str = ""):
-        dlg = CreateTorrentDialog(self, source_path=source_path, parent=self)
+    def _enqueue_create_torrent_paths(self, paths):
+        """Coalesce rapid Explorer multi-select IPC spawns into one CreateTorrentDialog."""
+        incoming = torrent_creator.normalize_source_paths(paths)
+        if not incoming:
+            return
+        active_dlg = getattr(self, "_active_create_torrent_dialog", None)
+        if active_dlg is not None:
+            try:
+                if active_dlg.isVisible():
+                    active_dlg.add_source_paths(incoming)
+                    active_dlg.raise_()
+                    active_dlg.activateWindow()
+                    return
+            except RuntimeError:
+                self._active_create_torrent_dialog = None
+
+        if not hasattr(self, "_pending_create_torrent_paths"):
+            self._pending_create_torrent_paths = []
+        existing = {os.path.normcase(p) for p in self._pending_create_torrent_paths}
+        for p in incoming:
+            key = os.path.normcase(p)
+            if key not in existing:
+                existing.add(key)
+                self._pending_create_torrent_paths.append(p)
+
+        timer = getattr(self, "_create_torrent_batch_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._flush_create_torrent_batch)
+            self._create_torrent_batch_timer = timer
+        # 250 ms gives Windows Explorer time to finish spawning per-file IPC handoffs.
+        timer.start(250)
+
+    def _flush_create_torrent_batch(self):
+        paths = list(getattr(self, "_pending_create_torrent_paths", []))
+        self._pending_create_torrent_paths = []
+        if paths:
+            self.open_create_torrent_dialog(source_paths=paths)
+
+    def open_create_torrent_dialog(self, source_paths=None):
+        active_dlg = getattr(self, "_active_create_torrent_dialog", None)
+        if active_dlg is not None:
+            try:
+                if active_dlg.isVisible():
+                    if source_paths:
+                        active_dlg.add_source_paths(source_paths)
+                    active_dlg.raise_()
+                    active_dlg.activateWindow()
+                    return
+            except RuntimeError:
+                self._active_create_torrent_dialog = None
+
+        dlg = CreateTorrentDialog(self, source_paths=source_paths, parent=self)
+        self._active_create_torrent_dialog = dlg
         try:
             dlg.exec()
         finally:
+            self._active_create_torrent_dialog = None
             dispose_dialog(dlg)
 
     def add_created_torrent_for_seeding(self, torrent_path: str, save_dir: str) -> bool:
@@ -10438,6 +10634,6 @@ if __name__ == "__main__":
     if _cli_sources:
         QTimer.singleShot(80, lambda: window.ingest_sources(_cli_sources, from_external=True))
     if _cli_create_torrent:
-        QTimer.singleShot(140, lambda: window.open_create_torrent_dialog(source_path=_cli_create_torrent))
+        QTimer.singleShot(140, lambda: window._enqueue_create_torrent_paths([_cli_create_torrent]))
     
     sys.exit(app.exec())
