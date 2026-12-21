@@ -115,7 +115,11 @@ def sanitize_torrent_settings(raw: Optional[Dict[str, Any]] = None) -> Dict[str,
         raw_ratio = cfg.get("seed_ratio_limit", DEFAULT_SEED_RATIO_LIMIT)
         if raw_ratio is None or raw_ratio == "":
             raw_ratio = DEFAULT_SEED_RATIO_LIMIT
-        cfg["seed_ratio_limit"] = round(max(0.0, min(50.0, float(raw_ratio))), 2)
+        f_ratio = float(raw_ratio)
+        if f_ratio < 0.0:
+            cfg["seed_ratio_limit"] = -1.0
+        else:
+            cfg["seed_ratio_limit"] = round(min(100000.0, f_ratio), 2)
     except (TypeError, ValueError):
         cfg["seed_ratio_limit"] = DEFAULT_SEED_RATIO_LIMIT
 
@@ -1097,7 +1101,10 @@ class TorrentEngine:
                 if ih:
                     task.info_hash = ih
                 link = (getattr(task, "link", "") or "").strip().lower()
-                task.status = "Fetching Metadata..." if link.startswith("magnet:?") else "Downloading"
+                if getattr(task, "status", "") == "Seeding" or getattr(task, "seed_mode", False):
+                    task.status = "Seeding"
+                else:
+                    task.status = "Fetching Metadata..." if link.startswith("magnet:?") else "Downloading"
                 return True
             except Exception as exc:
                 task.status = "Error"
@@ -1311,10 +1318,29 @@ class TorrentEngine:
                 return cand_uid
         return None
 
+    def get_effective_seed_ratio_limit(self, task: Any) -> float:
+        """Return effective ratio limit for a torrent (-1.0 = unlimited, 0.0 = stop immediately)."""
+        task_limit = getattr(task, "seed_ratio_limit", None)
+        if task_limit is not None and task_limit != "":
+            try:
+                val = float(task_limit)
+                return -1.0 if val < 0.0 else round(min(100000.0, val), 2)
+            except (TypeError, ValueError):
+                pass
+        raw_global = self._torrent_config.get("seed_ratio_limit", DEFAULT_SEED_RATIO_LIMIT)
+        if raw_global is None or raw_global == "":
+            return DEFAULT_SEED_RATIO_LIMIT
+        try:
+            gval = float(raw_global)
+            return -1.0 if gval < 0.0 else round(min(100000.0, gval), 2)
+        except (TypeError, ValueError):
+            return DEFAULT_SEED_RATIO_LIMIT
+
     def _check_seeding_limit(self, task: Any, handle: Any) -> bool:
         """Pause and complete handle when seeding ratio limit is reached. Returns True if stopped."""
-        raw_limit = self._torrent_config.get("seed_ratio_limit", DEFAULT_SEED_RATIO_LIMIT)
-        limit = DEFAULT_SEED_RATIO_LIMIT if raw_limit is None else max(0.0, float(raw_limit))
+        limit = self.get_effective_seed_ratio_limit(task)
+        if limit < 0.0:
+            return False
         if limit == 0.0 or task.ratio >= limit:
             try:
                 if handle is not None and handle.is_valid():

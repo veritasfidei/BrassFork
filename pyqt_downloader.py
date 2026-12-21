@@ -871,7 +871,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.4"
-INTERNAL_BUILD_NUMBER = 73
+INTERNAL_BUILD_NUMBER = 74
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -2758,16 +2758,29 @@ class SettingsDialog(ThemedModalDialog):
         self.bt_upload_limit_spin.setToolTip("Cap total BitTorrent upload speed. 0.0 means unlimited.")
         limits_form.addRow("Upload Speed Limit:", self.bt_upload_limit_spin)
 
+        ratio_row = QHBoxLayout()
+        ratio_row.setSpacing(8)
         self.bt_seed_ratio_spin = QDoubleSpinBox()
-        self.bt_seed_ratio_spin.setRange(0.0, 50.0)
+        self.bt_seed_ratio_spin.setRange(0.0, 100000.0)
         self.bt_seed_ratio_spin.setDecimals(2)
         self.bt_seed_ratio_spin.setSingleStep(0.25)
         self.bt_seed_ratio_spin.setSpecialValueText("0.00 (Stop immediately)")
         self.bt_seed_ratio_spin.setToolTip(
             "Automatically stop seeding once a torrent reaches this upload-to-download ratio "
-            "(default 1.00 = 1:1 fair share). Set to 0.00 to stop immediately after completion."
+            "(default 1.00). Set to 0.00 to stop immediately after completion, or check Unlimited."
         )
-        limits_form.addRow("Stop Seeding at Ratio:", self.bt_seed_ratio_spin)
+        ratio_row.addWidget(self.bt_seed_ratio_spin)
+
+        self.bt_seed_ratio_unlimited_cb = QCheckBox("Unlimited")
+        self.bt_seed_ratio_unlimited_cb.setToolTip(
+            "Keep seeding indefinitely without an automatic ratio cap."
+        )
+        self.bt_seed_ratio_unlimited_cb.toggled.connect(
+            lambda checked: self.bt_seed_ratio_spin.setEnabled(not checked)
+        )
+        ratio_row.addWidget(self.bt_seed_ratio_unlimited_cb)
+        ratio_row.addStretch()
+        limits_form.addRow("Stop Seeding at Ratio:", ratio_row)
         bt_layout.addWidget(limits_group)
         bt_layout.addStretch()
 
@@ -2978,9 +2991,15 @@ class SettingsDialog(ThemedModalDialog):
         self.bt_max_conns_spin.setValue(int(cfg.get("max_connections", 200)))
         self.bt_upload_limit_spin.setValue(float(cfg.get("upload_limit_mb_s", 0.0)))
         _raw_ratio = cfg.get("seed_ratio_limit", DEFAULT_SEED_RATIO_LIMIT)
-        self.bt_seed_ratio_spin.setValue(
-            DEFAULT_SEED_RATIO_LIMIT if _raw_ratio is None else float(_raw_ratio)
-        )
+        _f_ratio = DEFAULT_SEED_RATIO_LIMIT if _raw_ratio is None else float(_raw_ratio)
+        if _f_ratio < 0.0:
+            self.bt_seed_ratio_unlimited_cb.setChecked(True)
+            self.bt_seed_ratio_spin.setEnabled(False)
+            self.bt_seed_ratio_spin.setValue(DEFAULT_SEED_RATIO_LIMIT)
+        else:
+            self.bt_seed_ratio_unlimited_cb.setChecked(False)
+            self.bt_seed_ratio_spin.setEnabled(True)
+            self.bt_seed_ratio_spin.setValue(_f_ratio)
 
     def _collect_bt_settings(self):
         dns_route = self.bt_proxy_dns_checkbox.isChecked()
@@ -3003,7 +3022,10 @@ class SettingsDialog(ThemedModalDialog):
             "proxy_tracker_connections": dns_route,
             "max_connections": self.bt_max_conns_spin.value(),
             "upload_limit_mb_s": self.bt_upload_limit_spin.value(),
-            "seed_ratio_limit": self.bt_seed_ratio_spin.value(),
+            "seed_ratio_limit": (
+                -1.0 if self.bt_seed_ratio_unlimited_cb.isChecked()
+                else self.bt_seed_ratio_spin.value()
+            ),
         })
 
     def _refresh_bt_tab_state(self):
@@ -3459,6 +3481,7 @@ class DownloadTask:
         self.added_on = time.time()
         self.completed_on = 0.0
         self.ratio = 0.0
+        self.seed_ratio_limit = None  # None = global default, -1.0 = unlimited, >= 0.0 = custom ratio
         self.info_hash = ""
         self.selected_files = None
         self.torrent_verified = False
@@ -3496,6 +3519,7 @@ class DownloadTask:
             "completed_on": self.completed_on,
             "uploaded_bytes": self.uploaded_bytes,
             "ratio": self.ratio,
+            "seed_ratio_limit": self.seed_ratio_limit,
         }
         
     @classmethod
@@ -3534,7 +3558,16 @@ class DownloadTask:
         task.torrent_verified = bool(data.get("torrent_verified", False))
         task.torrent_extracted = bool(data.get("torrent_extracted", False))
         task.post_process_note = data.get("post_process_note", "") or ""
-        if task.status in ("Extracting...", "Verifying...", "Seeding"):
+        raw_task_ratio = data.get("seed_ratio_limit", None)
+        if raw_task_ratio is None or raw_task_ratio == "":
+            task.seed_ratio_limit = None
+        else:
+            try:
+                rv = float(raw_task_ratio)
+                task.seed_ratio_limit = -1.0 if rv < 0.0 else round(min(100000.0, rv), 2)
+            except (TypeError, ValueError):
+                task.seed_ratio_limit = None
+        if task.status in ("Extracting...", "Verifying..."):
             task.status = resolve_post_process_status(task, is_seeding=False)
         # A name taken from the server (links like bzzhr.to/<id> carry none).
         if data.get("filename") and data["filename"] != task.filename:
@@ -6833,6 +6866,18 @@ class MainWindow(QMainWindow):
     def _run_boot_auto_start(self):
         if getattr(self, "_closing", False):
             return
+        # Resume torrents that were actively seeding when BrassFork last closed.
+        if is_libtorrent_installed():
+            for t in self.tasks:
+                if (
+                    getattr(t, "backend_type", "http") == "torrent"
+                    and getattr(t, "status", "") == "Seeding"
+                    and not getattr(t, "pause_flag", False)
+                ):
+                    try:
+                        self.backend_registry.start_task(t)
+                    except Exception as exc:
+                        logging.warning("Failed to resume seeding for %s: %s", getattr(t, "filename", ""), exc)
         global_on = bool(self.settings.get("auto_start_on_boot", False))
         to_start = layout_manager.select_boot_autostart_tasks(self.tasks, global_autostart=global_on)
         if not to_start:
@@ -7099,6 +7144,10 @@ class MainWindow(QMainWindow):
             stop_seed_act.setEnabled(any(t.status == "Seeding" for t in torrent_selected))
             stop_seed_act.triggered.connect(self.stop_seeding_selected)
             menu.addAction(stop_seed_act)
+
+            ratio_limit_act = QAction("Set Seeding Ratio Limit...", menu)
+            ratio_limit_act.triggered.connect(self.set_seed_ratio_limit_selected)
+            menu.addAction(ratio_limit_act)
 
             copy_mag_act = QAction("Copy Magnet Link", menu)
             copy_mag_act.triggered.connect(self.copy_magnet_selected)
@@ -9002,6 +9051,91 @@ class MainWindow(QMainWindow):
         if hasattr(self, "torrent_inspector"):
             self._sync_torrent_inspector_selection()
         self.trigger_history_save()
+
+    def set_seed_ratio_limit_selected(self):
+        targets = [
+            t for t in self.get_selected_tasks()
+            if getattr(t, "backend_type", "http") == "torrent"
+        ]
+        if not targets:
+            return
+
+        dlg = ThemedModalDialog(
+            title="Set Seeding Ratio Limit",
+            theme_spec=get_active_theme(),
+            icon_path=self._resolve_dialog_icon_path(),
+            parent=self,
+        )
+        dlg.setMinimumWidth(400)
+        lay = dlg.body_layout
+        lay.setContentsMargins(18, 14, 18, 16)
+        lay.setSpacing(10)
+
+        label_text = (
+            f"Configure stop-seeding ratio for <b>{len(targets)} selected torrents</b>:"
+            if len(targets) > 1
+            else f"Configure stop-seeding ratio for <b>{targets[0].filename}</b>:"
+        )
+        hdr = QLabel(label_text)
+        hdr.setWordWrap(True)
+        lay.addWidget(hdr)
+
+        cur_val = getattr(targets[0], "seed_ratio_limit", None)
+        rb_global = QRadioButton("Use global default (File -> Settings -> BitTorrent)")
+        rb_unlimited = QRadioButton("Unlimited (never stop seeding automatically)")
+        rb_custom = QRadioButton("Stop seeding at custom ratio:")
+        lay.addWidget(rb_global)
+        lay.addWidget(rb_unlimited)
+
+        custom_row = QHBoxLayout()
+        custom_row.addWidget(rb_custom)
+        spin = QDoubleSpinBox()
+        spin.setRange(0.0, 100000.0)
+        spin.setDecimals(2)
+        spin.setSingleStep(0.25)
+        spin.setSpecialValueText("0.00 (Stop immediately)")
+        spin.setValue(DEFAULT_SEED_RATIO_LIMIT if (cur_val is None or cur_val < 0.0) else float(cur_val))
+        custom_row.addWidget(spin)
+        custom_row.addStretch()
+        lay.addLayout(custom_row)
+
+        rb_custom.toggled.connect(spin.setEnabled)
+        if cur_val is None:
+            rb_global.setChecked(True)
+            spin.setEnabled(False)
+        elif float(cur_val) < 0.0:
+            rb_unlimited.setChecked(True)
+            spin.setEnabled(False)
+        else:
+            rb_custom.setChecked(True)
+            spin.setEnabled(True)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(dlg.reject)
+        btn_row.addWidget(cancel_btn)
+        ok_btn = QPushButton("Apply")
+        ok_btn.setObjectName("primaryBtn")
+        ok_btn.clicked.connect(dlg.accept)
+        btn_row.addWidget(ok_btn)
+        lay.addLayout(btn_row)
+
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                if rb_global.isChecked():
+                    new_limit = None
+                elif rb_unlimited.isChecked():
+                    new_limit = -1.0
+                else:
+                    new_limit = round(float(spin.value()), 2)
+                for t in targets:
+                    t.seed_ratio_limit = new_limit
+                save_history(self.tasks)
+                if getattr(self, "torrent_inspector", None) is not None:
+                    self.torrent_inspector.refresh_now()
+        finally:
+            dispose_dialog(dlg)
 
     def stop_seeding_selected(self):
         """Stop seeding selected torrent task(s) while keeping downloaded files on disk."""
