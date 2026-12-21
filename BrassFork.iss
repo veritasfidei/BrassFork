@@ -1,4 +1,4 @@
-#define MyAppVersion "1.0.4"
+#define MyAppVersion "1.0.4.1"
 
 [Setup]
 AppId={{9E5B7C3F-4A2D-4F8B-B3E2-6D0F4C8E2B51}
@@ -13,7 +13,7 @@ OutputDir=installer_output
 OutputBaseFilename=BrassFork-{#MyAppVersion}-Setup
 SetupIconFile=BrassFork.ico
 UninstallDisplayIcon={app}\BrassFork.exe
-VersionInfoVersion={#MyAppVersion}.0
+VersionInfoVersion={#MyAppVersion}
 VersionInfoCompany=BrassFork
 VersionInfoDescription=BrassFork
 VersionInfoProductName=BrassFork

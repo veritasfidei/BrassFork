@@ -874,8 +874,8 @@ from providers import (
 )
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
-CURRENT_VERSION = "v1.0.4"
-INTERNAL_BUILD_NUMBER = 83
+CURRENT_VERSION = "v1.0.4.1"
+INTERNAL_BUILD_NUMBER = 84
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -9110,6 +9110,7 @@ class MainWindow(QMainWindow):
                 dispose_dialog(dialog)
                 
         # Proceed with deletion
+        http_cleanup_targets = []
         for task in tasks_to_delete:
             # 1. Cancel / detach from backend (and delete torrent payload via engine if requested)
             task.cancel_flag = True
@@ -9118,14 +9119,13 @@ class MainWindow(QMainWindow):
                 task.status = "Cancelled"
             else:
                 task.status = "Cancelled"
-                # 2. Delete the physical HTTP file if requested
-                if delete_files and os.path.exists(task.filepath):
-                    try:
-                        os.remove(task.filepath)
-                        if os.path.exists(segment_state_path(task.filepath)):
-                            os.remove(segment_state_path(task.filepath))
-                    except Exception as e:
-                        logging.error("Failed to delete %s: %s", task.filepath, e)
+                if delete_files:
+                    task._delete_files_on_cancel = True
+                    http_cleanup_targets.append((
+                        getattr(task, "filepath", "") or "",
+                        getattr(task, "save_dir", "") or "",
+                        getattr(task, "base_save_dir", "") or "",
+                    ))
 
             # 3. Remove from UI tree
             if task.tree_item:
@@ -9141,23 +9141,68 @@ class MainWindow(QMainWindow):
             if task in self.tasks:
                 self.tasks.remove(task)
 
-        # 5. Clean up any now-empty task folders created on disk when "Also delete files" was checked
-        if delete_files:
-            remaining_dirs = {
-                os.path.normcase(os.path.realpath(getattr(t, "save_dir", "") or ""))
-                for t in self.tasks
-                if getattr(t, "save_dir", "") and os.path.isdir(getattr(t, "save_dir", ""))
-            }
-            for task in tasks_to_delete:
-                if getattr(task, "backend_type", "http") != "torrent":
-                    sdir = getattr(task, "save_dir", "") or ""
-                    bdir = getattr(task, "base_save_dir", "") or ""
-                    if sdir and os.path.isdir(sdir) and os.path.normcase(os.path.realpath(sdir)) not in remaining_dirs:
-                        cleanup_empty_task_folder(sdir, bdir)
+        # 5. Delete HTTP files, segment state files, and now-empty task folders (with deferred retries
+        #    for active downloads whose file handles take a moment to release on Windows)
+        if delete_files and http_cleanup_targets:
+            self._delete_http_task_files_with_retry(http_cleanup_targets)
 
         if hasattr(self, "torrent_inspector"):
             self._sync_torrent_inspector_selection()
         self.trigger_history_save()
+
+    def _active_task_save_dirs(self):
+        return {
+            os.path.normcase(os.path.realpath(getattr(t, "save_dir", "") or ""))
+            for t in list(getattr(self, "tasks", []) or [])
+            if getattr(t, "save_dir", "") and os.path.isdir(getattr(t, "save_dir", ""))
+        }
+
+    def _cleanup_http_targets_once(self, targets):
+        """Try to remove HTTP files, segment state files, and empty task folders once.
+
+        Returns True when any target file or candidate empty folder still needs a retry.
+        """
+        needs_retry = False
+        folder_candidates = []
+        seen_folders = set()
+        for fpath, sdir, bdir in targets:
+            for path in (fpath, segment_state_path(fpath) if fpath else ""):
+                if path and os.path.exists(path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        needs_retry = True
+            if sdir:
+                key = (sdir, bdir)
+                if key not in seen_folders:
+                    seen_folders.add(key)
+                    folder_candidates.append(key)
+
+        remaining_dirs = self._active_task_save_dirs()
+        for sdir, bdir in folder_candidates:
+            if not (sdir and os.path.isdir(sdir)):
+                continue
+            if os.path.normcase(os.path.realpath(sdir)) in remaining_dirs:
+                continue
+            cleanup_empty_task_folder(sdir, bdir)
+            if os.path.isdir(sdir):
+                needs_retry = True
+        return needs_retry
+
+    def _delete_http_task_files_with_retry(self, targets, retry_delays=(0.25, 0.75, 1.5, 3.0, 6.0)):
+        """Remove deleted HTTP task files and empty folders immediately, retrying if handles are closing."""
+        if not targets:
+            return
+        if not self._cleanup_http_targets_once(targets):
+            return
+
+        def _deferred():
+            for delay in retry_delays:
+                time.sleep(delay)
+                if not self._cleanup_http_targets_once(targets):
+                    return
+
+        threading.Thread(target=_deferred, daemon=True).start()
 
     def set_seed_ratio_limit_selected(self):
         targets = [
@@ -10643,6 +10688,12 @@ class MainWindow(QMainWindow):
         finally:
             if getattr(task, "_run_token", 0) == my_token or getattr(task, "_http_worker_active", False):
                 task._http_worker_active = False
+            if getattr(task, "_delete_files_on_cancel", False):
+                self._cleanup_http_targets_once([(
+                    getattr(task, "filepath", "") or "",
+                    getattr(task, "save_dir", "") or "",
+                    getattr(task, "base_save_dir", "") or "",
+                )])
 
     def _download_worker_body(self, task, my_token):
         def _stopped():

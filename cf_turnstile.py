@@ -113,14 +113,20 @@ def _kill_profile_chromium(profile_dir):
     return
 
 
-def _set_taskbar_hidden_win32(hidden=True):
-    """Hide/restore BrassFork's off-screen Chromium window from the Windows taskbar.
+def _set_taskbar_hidden_win32(hidden=True, target_pids=None):
+    """Hide/restore BrassFork's Chromium window from the Windows taskbar.
 
     Uses WS_EX_TOOLWINDOW so Chromium stays rendered at full speed off-screen
-    (Turnstile still passes) while showing ZERO taskbar icons.
+    (Turnstile still passes) while showing zero taskbar icons.
+    When target_pids is provided, matches strictly by owning process ID so
+    Windows 11 DPI/multi-monitor clamping never causes BrassFork's own window
+    to be skipped, and personal Chrome/Edge windows are never touched.
+    Returns True if at least one matching Chromium window was processed.
     """
     if sys.platform != "win32":
-        return
+        return False
+    pid_filter = {int(p) for p in (target_pids or ()) if p}
+    matched_any = False
     try:
         import ctypes
         from ctypes import wintypes
@@ -144,6 +150,8 @@ def _set_taskbar_hidden_win32(hidden=True):
         user32.IsWindowVisible.restype = wintypes.BOOL
         user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
         user32.GetClassNameW.restype = ctypes.c_int
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
         user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
         user32.GetWindowRect.restype = wintypes.BOOL
         user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
@@ -159,18 +167,26 @@ def _set_taskbar_hidden_win32(hidden=True):
         class_buf = ctypes.create_unicode_buffer(64)
 
         def _cb(hwnd, _lparam):
+            nonlocal matched_any
             try:
                 if not user32.IsWindowVisible(hwnd):
                     return True
                 user32.GetClassNameW(hwnd, class_buf, 64)
                 if class_buf.value != "Chrome_WidgetWin_1":
                     return True
-                rect = RECT()
-                if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-                    return True
-                # Only touch Chromium windows positioned off-screen by BrassFork
-                if hidden and rect.left > -5000 and rect.top > -5000:
-                    return True
+                if pid_filter:
+                    owner_pid = wintypes.DWORD(0)
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner_pid))
+                    if int(owner_pid.value) not in pid_filter:
+                        return True
+                elif hidden:
+                    rect = RECT()
+                    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                        return True
+                    # Fallback when no PID filter is available: only touch off-screen windows
+                    if rect.left > -5000 and rect.top > -5000:
+                        return True
+                matched_any = True
                 ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
                 if hidden:
                     new_ex = (ex | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
@@ -187,6 +203,7 @@ def _set_taskbar_hidden_win32(hidden=True):
         user32.EnumWindows(EnumWindowsProc(_cb), 0)
     except Exception:
         pass
+    return matched_any
 
 
 class _Win32BrowserJob:
@@ -463,6 +480,30 @@ class TurnstileSolver:
                 return int(proc.pid)
         return None
 
+    def _tracked_pids_snapshot(self):
+        with self._pid_lock:
+            return set(self._active_pids)
+
+    async def _hide_taskbar_if_needed(self, timeout=2.0):
+        """Poll briefly until BrassFork's off-screen Chromium window is hidden from the taskbar."""
+        if sys.platform != "win32" or self.show_window or self._revealed:
+            return False
+        pids = self._tracked_pids_snapshot()
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        hid = False
+        while time.monotonic() < deadline:
+            if self._revealed or self.show_window or self._browser is None:
+                return hid
+            if _set_taskbar_hidden_win32(True, target_pids=pids):
+                hid = True
+                # One follow-up pass in case Chromium re-applies styles while mapping the initial tab
+                await asyncio.sleep(0.15)
+                if not self._revealed and not self.show_window and self._browser is not None:
+                    _set_taskbar_hidden_win32(True, target_pids=pids)
+                return True
+            await asyncio.sleep(0.05)
+        return hid
+
     def _force_kill_browser_tree(self, browser, pid):
         """Ensure the entire Chromium process tree is terminated (no zombie windows)."""
         for proc in (
@@ -475,22 +516,50 @@ class TurnstileSolver:
                         proc.kill()
                 except Exception:
                     pass
+        try:
+            self._win32_job.terminate_all()
+        except Exception:
+            pass
+        with self._pid_lock:
+            pids_to_kill = set(self._active_pids)
+            self._active_pids.clear()
         if pid:
+            pids_to_kill.add(int(pid))
+        for p in pids_to_kill:
             try:
                 if sys.platform == "win32":
                     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                     subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        ["taskkill", "/F", "/T", "/PID", str(p)],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         timeout=5,
                         creationflags=creationflags,
                     )
                 else:
-                    os.kill(pid, 9)
+                    os.kill(p, 9)
             except Exception:
                 pass
         _kill_profile_chromium(self._profile_dir)
+
+    async def _wait_profile_unlocked(self, timeout=1.5):
+        """Wait briefly for Chromium's profile lockfile to clear before relaunching."""
+        lock_candidates = [
+            os.path.join(self._profile_dir, name)
+            for name in ("SingletonLock", "lockfile")
+        ]
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while time.monotonic() < deadline:
+            locked = False
+            for path in lock_candidates:
+                if os.path.exists(path) or os.path.islink(path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        locked = True
+            if not locked:
+                return
+            await asyncio.sleep(0.1)
 
     async def _close_browser(self):
         browser = self._browser
@@ -509,6 +578,7 @@ class TurnstileSolver:
             logger.error("TurnstileSolver: error stopping browser gracefully: %s", e)
         finally:
             self._force_kill_browser_tree(browser, pid)
+            await self._wait_profile_unlocked(timeout=1.5)
 
     async def _ensure_browser(self):
         if self._browser is not None:
@@ -584,8 +654,7 @@ class TurnstileSolver:
                     })();"""
                 ))
                 if not self.show_window:
-                    await asyncio.sleep(0.15)
-                    _set_taskbar_hidden_win32(True)
+                    await self._hide_taskbar_if_needed(timeout=2.0)
                 logger.info("TurnstileSolver: browser ready, popup creation blocked")
                 return
             except Exception as e:
@@ -642,6 +711,8 @@ class TurnstileSolver:
             self._tab = None
             raise RuntimeError("Tab hijacked or failed to load correct URL.")
             
+        if not self.show_window and not self._revealed and sys.platform == "win32":
+            _set_taskbar_hidden_win32(True, target_pids=self._tracked_pids_snapshot())
         logger.info("TurnstileSolver: page loaded: %s", page_url)
         return tab
 
@@ -692,7 +763,7 @@ class TurnstileSolver:
         try:
             if not self.show_window:
                 await tab.set_window_state(left=50, top=50, width=500, height=550, state="normal")
-                _set_taskbar_hidden_win32(False)
+                _set_taskbar_hidden_win32(False, target_pids=self._tracked_pids_snapshot())
             await tab.bring_to_front()
         except Exception as e:
             logger.warning("TurnstileSolver: could not show the window: %s", e)
@@ -707,7 +778,7 @@ class TurnstileSolver:
         try:
             if not self.show_window:
                 await tab.set_window_state(left=-32000, top=-32000, width=500, height=550, state="normal")
-                _set_taskbar_hidden_win32(True)
+                _set_taskbar_hidden_win32(True, target_pids=self._tracked_pids_snapshot())
         except Exception as e:
             logger.warning("TurnstileSolver: could not hide the window: %s", e)
         if self._notify:
@@ -1021,74 +1092,102 @@ class TurnstileSolver:
                 "The link may have expired or the file is unavailable.")
         return urllib.parse.urljoin(link, result["hx"])
 
+    async def _resolve_single_attempt_locked(self, link, notify=None, should_stop=None):
+        """Run one resolution attempt while the caller already holds self._browser_lock."""
+        self._check_aborted(should_stop)
+        self._cancel_idle_close()
+        self._notify, self._revealed = notify, False
+        reusing_warm_browser = self._browser is not None
+        if reusing_warm_browser:
+            await self._sleep_interruptible(0.4, should_stop)
+        await self._ensure_browser()
+        self._check_aborted(should_stop)
+        try:
+            logger.info("TurnstileSolver: resolving %s", link)
+            tab = await self._navigate(link)
+        except SolverAborted:
+            raise
+        except Exception as e:
+            self._check_aborted(should_stop)
+            logger.error("TurnstileSolver: initial navigation failed: %s", e)
+            await self._close_browser()
+            await self._ensure_browser()
+            self._check_aborted(should_stop)
+            tab = await self._navigate(link)
+
+        try:
+            await self._sleep_interruptible(2.0, should_stop)
+            if "datanodes.to" in link.lower():
+                direct_url = await self._resolve_datanodes_async(link, tab, should_stop=should_stop)
+            elif "bzzhr.to" in link.lower():
+                direct_url = await self._resolve_bzzhr_async(link, tab, should_stop=should_stop)
+            else:
+                direct_url = await self._resolve_fuckingfast_async(link, tab, should_stop=should_stop)
+        except SolverAborted:
+            logger.info("TurnstileSolver: aborted resolution for paused/cancelled task: %s", link)
+            await self._close_extra_targets()
+            if self._tab is not None:
+                try:
+                    await self._tab.get("about:blank")
+                except Exception:
+                    pass
+            self._schedule_idle_close(15.0)
+            raise
+        finally:
+            # Never leave the window on screen (a failure closes the browser).
+            if self._revealed and self._tab is not None:
+                await self._user_done(self._tab)
+            self._notify, self._revealed = None, False
+
+        self._check_aborted(should_stop)
+        ua_raw = await tab.evaluate("JSON.stringify(navigator.userAgent)", return_by_value=True)
+        user_agent = json.loads(ua_raw) if isinstance(ua_raw, str) else str(ua_raw)
+
+        raw_cookies = await self._browser.cookies.get_all()
+        cookies = {c.name: c.value for c in raw_cookies}
+
+        self._user_agent = user_agent
+        self._cookies = cookies
+        logger.info("TurnstileSolver: resolved -> %s", direct_url[:60])
+
+        # Navigating back to about:blank cleans up the solver window visually
+        # and prevents the page from continuing to execute scripts or use RAM
+        # while waiting for the next link.
+        await self._close_extra_targets()
+        try:
+            await self._tab.get("about:blank")
+        except Exception as e:
+            logger.warning("TurnstileSolver: could not clear tab after solve: %s", e)
+        self._schedule_idle_close(15.0)
+        self._check_aborted(should_stop)
+        return {"direct_url": direct_url, "cookies": cookies, "user_agent": user_agent}
+
     async def _resolve_direct_link_async(self, link, notify=None, should_stop=None):
         # Bail out immediately before waiting for the browser lock if paused/cancelled.
         self._check_aborted(should_stop)
         async with self._browser_lock:
-            self._check_aborted(should_stop)
-            self._cancel_idle_close()
-            self._notify, self._revealed = notify, False
-            await self._ensure_browser()
-            self._check_aborted(should_stop)
-            try:
-                logger.info("TurnstileSolver: resolving %s", link)
-                tab = await self._navigate(link)
-            except SolverAborted:
-                raise
-            except Exception as e:
+            last_exc = None
+            for attempt in range(2):
                 self._check_aborted(should_stop)
-                logger.error("TurnstileSolver: initial navigation failed: %s", e)
-                await self._close_browser()
-                await self._ensure_browser()
-                self._check_aborted(should_stop)
-                tab = await self._navigate(link)
-
-            try:
-                await self._sleep_interruptible(2.0, should_stop)
-                if "datanodes.to" in link.lower():
-                    direct_url = await self._resolve_datanodes_async(link, tab, should_stop=should_stop)
-                elif "bzzhr.to" in link.lower():
-                    direct_url = await self._resolve_bzzhr_async(link, tab, should_stop=should_stop)
-                else:
-                    direct_url = await self._resolve_fuckingfast_async(link, tab, should_stop=should_stop)
-            except SolverAborted:
-                logger.info("TurnstileSolver: aborted resolution for paused/cancelled task: %s", link)
-                await self._close_extra_targets()
-                if self._tab is not None:
-                    try:
-                        await self._tab.get("about:blank")
-                    except Exception:
-                        pass
-                self._schedule_idle_close(15.0)
-                raise
-            finally:
-                # Never leave the window on screen (a failure closes the browser).
-                if self._revealed and self._tab is not None:
-                    await self._user_done(self._tab)
-                self._notify, self._revealed = None, False
-
-            self._check_aborted(should_stop)
-            ua_raw = await tab.evaluate("JSON.stringify(navigator.userAgent)", return_by_value=True)
-            user_agent = json.loads(ua_raw) if isinstance(ua_raw, str) else str(ua_raw)
-
-            raw_cookies = await self._browser.cookies.get_all()
-            cookies = {c.name: c.value for c in raw_cookies}
-
-            self._user_agent = user_agent
-            self._cookies = cookies
-            logger.info("TurnstileSolver: resolved -> %s", direct_url[:60])
-            
-            # Navigating back to about:blank cleans up the solver window visually
-            # and prevents the page from continuing to execute scripts or use RAM
-            # while waiting for the next link.
-            await self._close_extra_targets()
-            try:
-                await self._tab.get("about:blank")
-            except Exception as e:
-                logger.warning("TurnstileSolver: could not clear tab after solve: %s", e)
-            self._schedule_idle_close(15.0)
-            self._check_aborted(should_stop)
-            return {"direct_url": direct_url, "cookies": cookies, "user_agent": user_agent}
+                try:
+                    return await self._resolve_single_attempt_locked(
+                        link, notify=notify, should_stop=should_stop
+                    )
+                except SolverAborted:
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+                    # Tear down inside _browser_lock so queued workers never inherit a broken browser.
+                    await self._close_browser()
+                    if attempt == 0 and not self._is_aborted(should_stop):
+                        logger.warning(
+                            "TurnstileSolver: attempt 1 failed for %s (%s); retrying with fresh browser",
+                            link,
+                            exc,
+                        )
+                        await self._sleep_interruptible(0.5, should_stop)
+                        continue
+                    raise last_exc
 
     def get_direct_link(self, link, notify=None, should_stop=None):
         """notify(True) is called when the window is shown because the user
@@ -1098,18 +1197,7 @@ class TurnstileSolver:
         return self._submit(self._resolve_with_cleanup(link, notify, should_stop=should_stop))
 
     async def _resolve_with_cleanup(self, link, notify=None, should_stop=None):
-        try:
-            return await self._resolve_direct_link_async(link, notify, should_stop=should_stop)
-        except SolverAborted:
-            # Clean user pause/cancel: keep the healthy shared browser warm for other tasks.
-            raise
-        except Exception:
-            # Any failed resolution tears the browser down so a broken instance
-            # is never reused — reuse was causing repeated browser re-spawns that
-            # never reached the download page.
-            async with self._browser_lock:
-                await self._close_browser()
-            raise
+        return await self._resolve_direct_link_async(link, notify, should_stop=should_stop)
 
     @property
     def user_agent(self):

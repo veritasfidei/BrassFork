@@ -2,6 +2,14 @@
 
 All notable changes to **BrassFork** (and its upstream **SilverSpoon** foundation by **billysams21**) are documented in this file.
 
+## [BrassFork v1.0.4.1] - 2026-12-21
+
+### Fixed
+* **HTTP Delete & Empty Folder Cleanup (`pyqt_downloader.py`, `torrent_engine.py`)**: Deleting active or queued HTTP downloads with **Also delete downloaded files from disk** checked now cleans up the file, `.segments` state file, and empty task folder reliably after active worker file handles close, instead of failing silently on Windows file locks. Also fixed BitTorrent subfolder cleanup on removal.
+* **Background Chromium Taskbar Visibility (`cf_turnstile.py`)**: Switched Win32 taskbar hiding to match BrassFork's tracked Chromium PIDs directly with short startup polling and post-navigation re-checks, preventing the off-screen solver window from lingering in the Windows taskbar.
+* **Concurrent CAPTCHA Solver Stability (`cf_turnstile.py`)**: Kept error teardown and profile-lock release inside the solver browser lock, terminated the browser job object cleanly on teardown, added brief pacing between back-to-back warm solves, and added an automatic one-shot retry on transient browser errors so queued parts do not fail in pairs.
+* **Windows Metadata & Defender False-Positive Hardening (`version_info.txt`, `BrassFork.iss`, `build_exe.bat`, `torrent_engine.py`, `cf_turnstile.py`)**: Added proper Windows executable/installer version metadata (`BrassFork`), disabled UPX/solid installer compression, and removed hidden PowerShell process-kill calls.
+
 ## [BrassFork v1.0.4] - 2026-12-20
 
 ### Added

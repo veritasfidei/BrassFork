@@ -4,7 +4,7 @@
   <p>A desktop BitTorrent client and download manager forked from <a href="https://github.com/billysams21/SilverSpoon">SilverSpoon</a>, with native support for <code>.torrent</code> files, <code>magnet:</code> links, direct HTTP/HTTPS downloads, and file hosts like FuckingFast, DataNodes, FileKeeper, and BZZHR.</p>
   <p>
     <a href="https://github.com/veritasfidei/BrassFork/releases">
-      <img src="https://img.shields.io/badge/release-v1.0.4-d4a24c?style=for-the-badge" alt="Release v1.0.4" />
+      <img src="https://img.shields.io/badge/release-v1.0.4.1-d4a24c?style=for-the-badge" alt="Release v1.0.4.1" />
     </a>
     <a href="LICENSE">
       <img src="https://img.shields.io/badge/license-GPL--3.0-22c55e?style=for-the-badge" alt="License GPL-3.0" />
@@ -62,7 +62,7 @@
 ## Installation
 
 ### Windows Installer
-Download **BrassFork-1.0.4-Setup.exe** from the [Releases](https://github.com/veritasfidei/BrassFork/releases) page and run it. On first launch, BrassFork will prompt to download Chrome for Testing into your user folder for file-host solving.
+Download **BrassFork-1.0.4.1-Setup.exe** from the [Releases](https://github.com/veritasfidei/BrassFork/releases) page and run it. On first launch, BrassFork will prompt to download Chrome for Testing into your user folder for file-host solving.
 
 ### Build From Source (Windows)
 Clone or download the repository and run **`build_exe.bat`**. It sets up a local `.venv`, installs `requirements.txt` and `pyinstaller`, and builds `dist\BrassFork`.
