@@ -871,7 +871,7 @@ from providers import (
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.0.4"
-INTERNAL_BUILD_NUMBER = 72
+INTERNAL_BUILD_NUMBER = 73
 
 # Download queue column definitions: (key, label, default_width, default_visible, common_bt_default)
 QUEUE_COLUMNS = (
@@ -3474,6 +3474,7 @@ class DownloadTask:
             "uid": self.uid,
             "link": self.link,
             "base_save_dir": self.base_save_dir,
+            "save_dir": self.save_dir,
             "folder_name": self.folder_name,
             "status": self.status,
             "error_message": self.error_message,
@@ -3500,6 +3501,9 @@ class DownloadTask:
     @classmethod
     def from_dict(cls, data):
         task = cls(data["link"], data["base_save_dir"], data["folder_name"])
+        if data.get("save_dir"):
+            task.save_dir = os.path.normpath(data["save_dir"])
+            task.filepath = os.path.normpath(os.path.join(task.save_dir, task.filename))
         # Ensure it doesn't auto-start if it was active when closed
         if data["status"] in ("Downloading", "Pending", "Starting...", "Resolving Container...", "Pausing...", "Solving CAPTCHA...", "Waiting for you to solve CAPTCHA"):
             task.status = "Paused"
@@ -4110,7 +4114,11 @@ class CreateTorrentDialog(ThemedModalDialog):
         if self.start_seeding_cb.isChecked() and res.get("can_seed_in_place"):
             save_dir = res.get("save_dir", "")
             if out_path and save_dir:
-                self.main_window.add_created_torrent_for_seeding(out_path, save_dir)
+                self.main_window.add_created_torrent_for_seeding(
+                    out_path,
+                    save_dir,
+                    total_bytes=int(res.get("total_bytes") or 0),
+                )
 
     def _on_failed(self, err_msg: str):
         self._set_inputs_enabled(True)
@@ -8401,13 +8409,22 @@ class MainWindow(QMainWindow):
             self._active_create_torrent_dialog = None
             dispose_dialog(dlg)
 
-    def add_created_torrent_for_seeding(self, torrent_path: str, save_dir: str) -> bool:
+    def add_created_torrent_for_seeding(self, torrent_path: str, save_dir: str, total_bytes: int = 0) -> bool:
         if not torrent_path or not os.path.isfile(torrent_path):
             return False
         if not self._ensure_bittorrent_ready_for_ingest():
             return False
         display_name = parse_torrent_display_name(torrent_path)
         task = DownloadTask(torrent_path, save_dir, folder_name=display_name)
+        # Point directly at the existing parent directory instead of nesting another folder_name
+        # subfolder, and mark seed_mode so libtorrent seeds the already-hashed files immediately.
+        task.save_dir = os.path.normpath(save_dir)
+        task.filepath = os.path.normpath(os.path.join(task.save_dir, task.filename))
+        task.seed_mode = True
+        if total_bytes > 0:
+            task.total_bytes = int(total_bytes)
+            task.downloaded_bytes = int(total_bytes)
+            task.progress = 100.0
         task.pause_flag = False
         task.cancel_flag = False
         task.status = "Pending"

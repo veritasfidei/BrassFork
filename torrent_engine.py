@@ -998,6 +998,16 @@ class TorrentEngine:
             except Exception:
                 pass
 
+        # When seeding a freshly created .torrent whose files are already verified on disk,
+        # set libtorrent's seed_mode flag so it enters Seeding immediately instead of re-downloading.
+        if getattr(task, "seed_mode", False) and hasattr(atp, "flags"):
+            seed_mode_flag = getattr(tflags, "seed_mode", 0)
+            if seed_mode_flag:
+                try:
+                    atp.flags = _set_flag(atp.flags, seed_mode_flag)
+                except Exception:
+                    pass
+
         # Respect PEX disable flag if configured
         if not self._torrent_config.get("enable_pex", True):
             disable_pex = getattr(tflags, "disable_pex", 0)
