@@ -162,7 +162,12 @@ class HttpDownloadBackend(DownloadBackend):
         task._run_token = getattr(task, "_run_token", 0) + 1
         task.status = "Starting..."
         if self._worker_starter is not None:
-            self._worker_starter(task)
+            task._http_worker_active = True
+            try:
+                self._worker_starter(task)
+            except Exception:
+                task._http_worker_active = False
+                raise
         return True
 
     def pause_task(self, task: Any) -> None:
@@ -367,6 +372,13 @@ class BackendRegistry:
     @property
     def torrent_backend(self) -> DownloadBackend:
         return self._backends[BackendType.TORRENT]
+
+    @property
+    def torrent_engine(self) -> Optional[Any]:
+        tb = self._backends.get(BackendType.TORRENT)
+        if tb is None:
+            return None
+        return getattr(tb, "_engine", None) or getattr(tb, "engine", None)
 
     def get(self, backend_type: str) -> DownloadBackend:
         return self._backends.get(backend_type, self._backends[BackendType.HTTP])

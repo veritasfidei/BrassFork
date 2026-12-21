@@ -103,6 +103,8 @@ try:
         QMessageBox,
         QPushButton,
         QScrollArea,
+        QComboBox,
+        QDoubleSpinBox,
         QSpinBox,
         QTabBar,
         QTabWidget,
@@ -620,8 +622,30 @@ if _HAS_PYQT6:
             self.spin_ul_limit.setFixedWidth(105)
             ctrl_row.addWidget(self.spin_ul_limit)
 
+            ctrl_row.addWidget(QLabel("Seed Ratio:"))
+            self.combo_ratio_mode = QComboBox()
+            self.combo_ratio_mode.addItem("Global", "global")
+            self.combo_ratio_mode.addItem("Unlimited", "unlimited")
+            self.combo_ratio_mode.addItem("Custom", "custom")
+            self.combo_ratio_mode.setToolTip(
+                "Choose whether this torrent follows the global seeding ratio limit, seeds indefinitely, or stops at a custom ratio."
+            )
+            self.combo_ratio_mode.currentIndexChanged.connect(self._on_ratio_mode_changed)
+            ctrl_row.addWidget(self.combo_ratio_mode)
+
+            self.spin_ratio_limit = QDoubleSpinBox()
+            self.spin_ratio_limit.setRange(0.0, 100000.0)
+            self.spin_ratio_limit.setDecimals(2)
+            self.spin_ratio_limit.setSingleStep(0.25)
+            self.spin_ratio_limit.setFixedWidth(92)
+            self.spin_ratio_limit.setEnabled(False)
+            self.spin_ratio_limit.setToolTip(
+                "Custom stop-seeding ratio for this torrent (0.00 = stop immediately). Click Apply to save."
+            )
+            ctrl_row.addWidget(self.spin_ratio_limit)
+
             self.btn_apply_limits = QPushButton("Apply")
-            self.btn_apply_limits.setToolTip("Apply the download and upload speed limits above to this torrent.")
+            self.btn_apply_limits.setToolTip("Apply the speed limits and seeding ratio above to this torrent.")
             self.btn_apply_limits.clicked.connect(self._on_apply_limits)
             ctrl_row.addWidget(self.btn_apply_limits)
 
@@ -1012,6 +1036,17 @@ if _HAS_PYQT6:
                 if task_switched:
                     self.spin_dl_limit.setValue(int(d.get("download_limit", 0) // 1024))
                     self.spin_ul_limit.setValue(int(d.get("upload_limit", 0) // 1024))
+                    t_ratio = getattr(self._task, "seed_ratio_limit", None)
+                    if t_ratio is None:
+                        self.combo_ratio_mode.setCurrentIndex(0)
+                        self.spin_ratio_limit.setEnabled(False)
+                    elif float(t_ratio) < 0.0:
+                        self.combo_ratio_mode.setCurrentIndex(1)
+                        self.spin_ratio_limit.setEnabled(False)
+                    else:
+                        self.combo_ratio_mode.setCurrentIndex(2)
+                        self.spin_ratio_limit.setEnabled(True)
+                        self.spin_ratio_limit.setValue(float(t_ratio))
             finally:
                 self._syncing_controls = False
 
@@ -1191,11 +1226,36 @@ if _HAS_PYQT6:
             if eng and self._task:
                 eng.set_super_seeding(self._task, checked)
 
+        def _on_ratio_mode_changed(self, _idx=0):
+            if hasattr(self, "spin_ratio_limit") and hasattr(self, "combo_ratio_mode"):
+                is_custom = self.combo_ratio_mode.currentData() == "custom"
+                self.spin_ratio_limit.setEnabled(is_custom)
+
         def _on_apply_limits(self):
             eng = self._get_engine()
-            if eng and self._task:
-                eng.set_torrent_download_limit(self._task, self.spin_dl_limit.value())
-                eng.set_torrent_upload_limit(self._task, self.spin_ul_limit.value())
+            if self._task:
+                if eng:
+                    eng.set_torrent_download_limit(self._task, self.spin_dl_limit.value())
+                    eng.set_torrent_upload_limit(self._task, self.spin_ul_limit.value())
+                mode = self.combo_ratio_mode.currentData() if hasattr(self, "combo_ratio_mode") else "global"
+                old_status = getattr(self._task, "status", "")
+                if mode == "global":
+                    self._task.seed_ratio_limit = None
+                elif mode == "unlimited":
+                    self._task.seed_ratio_limit = -1.0
+                else:
+                    self._task.seed_ratio_limit = round(float(self.spin_ratio_limit.value()), 2)
+                # If this torrent had already stopped at its old ratio limit and the new limit
+                # allows more uploading, resume seeding immediately.
+                if eng and old_status in ("Completed", "Completed ✓", "Extracted", "Extract Cancelled", "Verified"):
+                    eff = eng.get_effective_seed_ratio_limit(self._task) if hasattr(eng, "get_effective_seed_ratio_limit") else -1.0
+                    cur_ratio = float(getattr(self._task, "ratio", 0.0) or 0.0)
+                    if eff < 0.0 or cur_ratio < eff:
+                        self._task.pause_flag = False
+                        self._task.cancel_flag = False
+                        self._task.status = "Seeding"
+                        eng.start_task(self._task)
+                self._notify_mutated()
                 self.refresh_now()
 
         def _on_set_location(self):

@@ -115,7 +115,11 @@ def sanitize_torrent_settings(raw: Optional[Dict[str, Any]] = None) -> Dict[str,
         raw_ratio = cfg.get("seed_ratio_limit", DEFAULT_SEED_RATIO_LIMIT)
         if raw_ratio is None or raw_ratio == "":
             raw_ratio = DEFAULT_SEED_RATIO_LIMIT
-        cfg["seed_ratio_limit"] = round(max(0.0, min(50.0, float(raw_ratio))), 2)
+        f_ratio = float(raw_ratio)
+        if f_ratio < 0.0:
+            cfg["seed_ratio_limit"] = -1.0
+        else:
+            cfg["seed_ratio_limit"] = round(min(100000.0, f_ratio), 2)
     except (TypeError, ValueError):
         cfg["seed_ratio_limit"] = DEFAULT_SEED_RATIO_LIMIT
 
@@ -228,6 +232,165 @@ def validate_torrent_info_paths(torrent_info: Any, save_dir: str) -> None:
             flag_symlink = getattr(files, "flag_symlink", 0)
             if flag_symlink and (flags & flag_symlink):
                 raise ValueError(f"Blocked symlink entry in torrent metadata: {rel_path!r}")
+
+
+def extract_magnet_info_hash(source: str) -> str:
+    """Extract a normalized lowercase hex info hash from a magnet URI (v1 hex/base32 or v2 btmh)."""
+    text = (source or "").strip().strip('"').strip("'")
+    if not text.lower().startswith("magnet:?"):
+        return ""
+    try:
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(text).query)
+        for xt in qs.get("xt") or []:
+            m_v1 = re.search(r"urn:btih:([A-Fa-f0-9]{40}|[A-Za-z2-7]{32})", xt, re.IGNORECASE)
+            if m_v1:
+                raw = m_v1.group(1)
+                if len(raw) == 40:
+                    return raw.lower()
+                if len(raw) == 32:
+                    try:
+                        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+                        bits = 0
+                        for ch in raw.upper():
+                            bits = (bits << 5) | alphabet.index(ch)
+                        return bits.to_bytes(20, "big").hex().lower()
+                    except Exception:
+                        pass
+            m_v2 = re.search(r"urn:btmh:1220([A-Fa-f0-9]{64})", xt, re.IGNORECASE)
+            if m_v2:
+                return m_v2.group(1).lower()
+    except Exception:
+        pass
+    return ""
+
+
+def _scan_torrent_files_in_dir(torrent_info: Any, candidate_dir: str) -> Tuple[bool, int, int, int]:
+    """Return (all_exact_match, matched_bytes, total_bytes, matched_files) for candidate_dir."""
+    if torrent_info is None or not candidate_dir or not os.path.isdir(candidate_dir):
+        return (False, 0, 0, 0)
+    files = torrent_info.files() if hasattr(torrent_info, "files") else None
+    if files is None:
+        return (False, 0, 0, 0)
+    num_files = files.num_files() if hasattr(files, "num_files") else 0
+    if num_files <= 0:
+        return (False, 0, 0, 0)
+    all_exact = True
+    matched_bytes = 0
+    total_bytes = 0
+    matched_files = 0
+    for idx in range(num_files):
+        try:
+            rel_path = files.file_path(idx)
+            expected_size = max(0, int(files.file_size(idx)))
+            total_bytes += expected_size
+            full_path = os.path.join(candidate_dir, rel_path)
+            if not os.path.isfile(full_path):
+                all_exact = False
+                continue
+            actual_size = os.path.getsize(full_path)
+            if actual_size != expected_size:
+                all_exact = False
+            if actual_size > 0 or expected_size == 0:
+                matched_files += 1
+                matched_bytes += min(actual_size, expected_size)
+        except Exception:
+            all_exact = False
+    return (all_exact, matched_bytes, total_bytes, matched_files)
+
+
+def _torrent_files_exist_on_disk(torrent_info: Any, save_dir: str) -> bool:
+    """Return True when every file listed in torrent_info exists under save_dir with matching size."""
+    all_exact, _matched_bytes, _total_bytes, matched_files = _scan_torrent_files_in_dir(torrent_info, save_dir)
+    return bool(all_exact and matched_files > 0)
+
+
+def resolve_existing_torrent_save_dir(
+    torrent_info: Any,
+    base_save_dir: str,
+    default_save_dir: str = "",
+) -> Tuple[str, bool, int, int]:
+    """Find which candidate save directory already contains complete or partial torrent files.
+
+    Checks default_save_dir (BrassFork's nested folder), base_save_dir (standard BitTorrent root),
+    and base_save_dir's parent (when the user pointed directly at the torrent's own folder).
+    Returns (chosen_save_dir, all_exact_match, matched_bytes, total_bytes).
+    """
+    fallback = os.path.normpath(default_save_dir or base_save_dir or ".")
+    if torrent_info is None:
+        return (fallback, False, 0, 0)
+
+    candidates: List[str] = []
+    seen = set()
+
+    def _add_cand(path: str) -> None:
+        if not path:
+            return
+        norm = os.path.normpath(path)
+        key = os.path.normcase(norm)
+        if key not in seen:
+            seen.add(key)
+            candidates.append(norm)
+
+    ti_name = ""
+    try:
+        ti_name = str(torrent_info.name() or "").strip()
+    except Exception:
+        ti_name = ""
+
+    def _add_with_parent_if_named(path: str) -> None:
+        if not path:
+            return
+        _add_cand(path)
+        norm_p = os.path.normpath(path)
+        parent = os.path.dirname(norm_p)
+        if ti_name and parent and parent != norm_p:
+            if os.path.basename(norm_p).lower() == ti_name.lower():
+                _add_cand(parent)
+
+    _add_with_parent_if_named(default_save_dir)
+    _add_with_parent_if_named(base_save_dir)
+
+    best_dir = fallback
+    best_score = (0, 0, 0)
+    best_result = (fallback, False, 0, 0)
+    for cand in candidates:
+        all_exact, matched_bytes, total_bytes, matched_files = _scan_torrent_files_in_dir(torrent_info, cand)
+        if matched_files <= 0:
+            continue
+        score = (1 if all_exact else 0, matched_bytes, matched_files)
+        if score > best_score:
+            best_score = score
+            best_dir = cand
+            best_result = (best_dir, all_exact, matched_bytes, total_bytes)
+    return best_result
+
+
+def resolve_existing_save_dir_from_info(
+    info: Dict[str, Any],
+    base_save_dir: str,
+    default_save_dir: str = "",
+) -> Tuple[str, bool, int, int]:
+    """Same candidate-root scan as resolve_existing_torrent_save_dir, using an inspect_torrent_file dict."""
+    fallback = os.path.normpath(default_save_dir or base_save_dir or ".")
+    files_list = info.get("files") or [] if isinstance(info, dict) else []
+    if not files_list:
+        return (fallback, False, 0, 0)
+
+    class _DictFiles:
+        def num_files(self) -> int:
+            return len(files_list)
+        def file_path(self, i: int) -> str:
+            return str(files_list[i].get("path", ""))
+        def file_size(self, i: int) -> int:
+            return int(files_list[i].get("size", 0) or 0)
+
+    class _DictTI:
+        def name(self) -> str:
+            return str(info.get("name", "") or "")
+        def files(self) -> Any:
+            return _DictFiles()
+
+    return resolve_existing_torrent_save_dir(_DictTI(), base_save_dir, default_save_dir)
 
 
 def build_libtorrent_settings_pack(
@@ -594,10 +757,13 @@ def safe_delete_torrent_payload(task: Any) -> int:
         return 0
 
     candidates: List[str] = []
-    filename = (getattr(task, "filename", "") or "").strip()
-    if filename and "\x00" not in filename and not filename.startswith("magnet:"):
-        if not os.path.isabs(filename) and ".." not in filename.replace("\\", "/").split("/"):
-            candidates.append(os.path.join(resolved_root, filename))
+    for attr_name in ("filename", "folder_name"):
+        val = (getattr(task, attr_name, "") or "").strip()
+        if val and "\x00" not in val and not val.startswith("magnet:"):
+            if not os.path.isabs(val) and ".." not in val.replace("\\", "/").split("/"):
+                cand_path = os.path.join(resolved_root, val)
+                if cand_path not in candidates:
+                    candidates.append(cand_path)
 
     filepath = (getattr(task, "filepath", "") or "").strip()
     if filepath and "\x00" not in filepath:
@@ -875,6 +1041,163 @@ class TorrentEngine:
     def _resume_file_path(self, uid: str) -> str:
         return os.path.join(self.state_dir, f"{_safe_uid_filename(uid)}.fastresume")
 
+    def _cached_torrent_path(self, uid: str) -> str:
+        return os.path.join(self.state_dir, f"{_safe_uid_filename(uid)}.torrent")
+
+    def _cached_torrent_by_hash_path(self, info_hash: str) -> str:
+        cleaned = re.sub(r"[^a-f0-9]", "", (info_hash or "").strip().lower())
+        if not cleaned:
+            return ""
+        return os.path.join(self.state_dir, f"meta_{cleaned}.torrent")
+
+    def cache_torrent_file(self, torrent_path: str, info_hash: str = "", uid: str = "") -> Optional[str]:
+        """Copy an existing .torrent file into BrassFork's persistent metadata cache by info_hash and uid."""
+        if not torrent_path or not os.path.isfile(torrent_path):
+            return None
+        try:
+            with open(torrent_path, "rb") as fh:
+                raw = fh.read()
+            if not raw:
+                return None
+            os.makedirs(self.state_dir, exist_ok=True)
+            saved_path = None
+            if info_hash:
+                hp = self._cached_torrent_by_hash_path(info_hash)
+                if hp:
+                    _atomic_write_bytes(hp, raw)
+                    saved_path = hp
+            if uid:
+                up = self._cached_torrent_path(uid)
+                _atomic_write_bytes(up, raw)
+                if saved_path is None:
+                    saved_path = up
+            return saved_path
+        except Exception:
+            return None
+
+    def get_cached_torrent_path_for_task(self, task_or_source: Any) -> Optional[str]:
+        """Locate a local .torrent file for a task or magnet URI (direct file, uid cache, or info_hash cache)."""
+        if isinstance(task_or_source, str):
+            link = task_or_source.strip()
+            uid = ""
+            ih = extract_magnet_info_hash(link)
+        else:
+            link = (getattr(task_or_source, "link", "") or "").strip()
+            uid = getattr(task_or_source, "uid", "") or ""
+            ih = (getattr(task_or_source, "info_hash", "") or "").strip().lower()
+            if not ih and link.lower().startswith("magnet:?"):
+                ih = extract_magnet_info_hash(link)
+
+        if link and not link.lower().startswith("magnet:?") and os.path.isfile(link):
+            return link
+        if uid:
+            up = self._cached_torrent_path(uid)
+            if os.path.isfile(up):
+                return up
+        if ih:
+            hp = self._cached_torrent_by_hash_path(ih)
+            if hp and os.path.isfile(hp):
+                return hp
+        return None
+
+    def _save_metadata_cache(self, uid: str, handle: Any) -> None:
+        """Persist a torrent's info metadata as a local .torrent file keyed by uid and info_hash."""
+        if handle is None or self._lt is None:
+            return
+        try:
+            if not handle.is_valid():
+                return
+            ti = handle.torrent_file() if hasattr(handle, "torrent_file") else None
+            if ti is None:
+                return
+            if hasattr(self._lt, "create_torrent") and hasattr(self._lt, "bencode"):
+                raw = self._lt.bencode(self._lt.create_torrent(ti).generate())
+                if raw:
+                    os.makedirs(self.state_dir, exist_ok=True)
+                    if uid:
+                        _atomic_write_bytes(self._cached_torrent_path(uid), raw)
+                    ih = _format_info_hash(ti) or _format_info_hash(handle)
+                    if ih:
+                        hp = self._cached_torrent_by_hash_path(ih)
+                        if hp:
+                            _atomic_write_bytes(hp, raw)
+        except Exception:
+            pass
+
+    def has_local_metadata(self, task: Any) -> bool:
+        """Return True if a .torrent file or cached metadata exists locally for task."""
+        if self.get_cached_torrent_path_for_task(task):
+            return True
+        uid = getattr(task, "uid", "")
+        if uid and os.path.isfile(self._resume_file_path(uid)):
+            return True
+        return False
+
+    def reconcile_existing_torrent_files(self, task: Any) -> Dict[str, Any]:
+        """Scan disk for complete or partial files matching task's local .torrent metadata.
+
+        Checks task.save_dir, task.base_save_dir, and parent folders if the user pointed
+        directly at the torrent root folder. Removes stale 0% .fastresume files when
+        existing files are discovered at a resolved location.
+        Returns dict with keys: found, all_exact, save_dir, matched_bytes, total_bytes.
+        """
+        result = {
+            "found": False,
+            "all_exact": False,
+            "save_dir": getattr(task, "save_dir", "") or "",
+            "matched_bytes": 0,
+            "total_bytes": int(getattr(task, "total_bytes", 0) or 0),
+        }
+        if getattr(task, "backend_type", "http") != "torrent":
+            return result
+        local_tf = self.get_cached_torrent_path_for_task(task)
+        if not local_tf or not os.path.isfile(local_tf):
+            return result
+        try:
+            lt = self._load_libtorrent()
+            ti = lt.torrent_info(local_tf)
+        except Exception:
+            return result
+
+        cur_save = getattr(task, "save_dir", "") or ""
+        base_save = getattr(task, "base_save_dir", "") or ""
+        resolved_dir, all_exact, matched_bytes, total_bytes = resolve_existing_torrent_save_dir(
+            ti, base_save, cur_save
+        )
+        if matched_bytes <= 0 and not all_exact:
+            return result
+
+        dir_changed = bool(resolved_dir and os.path.normcase(resolved_dir) != os.path.normcase(cur_save))
+        if dir_changed:
+            task.save_dir = resolved_dir
+            if getattr(task, "filename", ""):
+                task.filepath = os.path.normpath(os.path.join(resolved_dir, task.filename))
+        if total_bytes > 0:
+            task.total_bytes = total_bytes
+
+        # Delete stale .fastresume if save_dir changed or disk already has complete files while progress < 100%
+        uid = getattr(task, "uid", "")
+        if uid and (dir_changed or (all_exact and float(getattr(task, "progress", 0.0) or 0.0) < 100.0)):
+            resume_path = self._resume_file_path(uid)
+            try:
+                if os.path.exists(resume_path):
+                    os.remove(resume_path)
+            except Exception:
+                pass
+
+        ih = _format_info_hash(ti)
+        if ih:
+            if not getattr(task, "info_hash", ""):
+                task.info_hash = ih
+            self.cache_torrent_file(local_tf, info_hash=ih, uid=uid)
+
+        result["found"] = True
+        result["all_exact"] = bool(all_exact)
+        result["save_dir"] = resolved_dir
+        result["matched_bytes"] = int(matched_bytes)
+        result["total_bytes"] = int(total_bytes)
+        return result
+
     def _handle_key(self, handle: Any) -> str:
         ih = _format_info_hash(handle)
         return ih if ih else str(id(handle))
@@ -966,17 +1289,43 @@ class TorrentEngine:
                 logging.warning("Ignoring corrupt fastresume for %s: %s", task.uid, exc)
                 atp = None
 
+        loaded_from_fastresume = atp is not None
+        local_tf = self.get_cached_torrent_path_for_task(task)
         if atp is None:
             link = (getattr(task, "link", "") or "").strip()
-            if link.lower().startswith("magnet:?"):
+            if local_tf and os.path.isfile(local_tf):
+                ti = lt.torrent_info(local_tf)
+                base_dir = getattr(task, "base_save_dir", "") or ""
+                if base_dir:
+                    resolved_dir, _all_exact, _mbytes, _tbytes = resolve_existing_torrent_save_dir(ti, base_dir, save_dir)
+                    if resolved_dir and os.path.normcase(resolved_dir) != os.path.normcase(save_dir):
+                        save_dir = resolved_dir
+                        try:
+                            task.save_dir = resolved_dir
+                        except Exception:
+                            pass
+                validate_torrent_info_paths(ti, save_dir)
+                atp = lt.add_torrent_params()
+                atp.ti = ti
+                # Ensure hash-keyed cache exists for future re-adds
+                ih = _format_info_hash(ti)
+                if ih:
+                    self.cache_torrent_file(local_tf, info_hash=ih, uid=getattr(task, "uid", ""))
+            elif link.lower().startswith("magnet:?"):
                 atp = lt.parse_magnet_uri(link)
             else:
                 ti = lt.torrent_info(link)
                 validate_torrent_info_paths(ti, save_dir)
                 atp = lt.add_torrent_params()
                 atp.ti = ti
-        elif getattr(atp, "ti", None) is not None:
-            validate_torrent_info_paths(atp.ti, save_dir)
+        else:
+            if getattr(atp, "ti", None) is None and local_tf and os.path.isfile(local_tf):
+                try:
+                    atp.ti = lt.torrent_info(local_tf)
+                except Exception:
+                    pass
+            if getattr(atp, "ti", None) is not None:
+                validate_torrent_info_paths(atp.ti, save_dir)
 
         os.makedirs(save_dir, exist_ok=True)
         atp.save_path = save_dir
@@ -997,6 +1346,33 @@ class TorrentEngine:
                         atp.flags = _clear_flag(atp.flags, paused_flag)
             except Exception:
                 pass
+
+        # When seeding a torrent whose files are already present on disk (explicit seed_mode
+        # or restarting a completed/seeding torrent without a .fastresume file), set seed_mode
+        # so libtorrent enters Seeding immediately instead of queuing a download from 0%.
+        want_seed_mode = bool(getattr(task, "seed_mode", False))
+        if (
+            not want_seed_mode
+            and not loaded_from_fastresume
+            and getattr(atp, "ti", None) is not None
+            and (
+                getattr(task, "status", "") == "Seeding"
+                or float(getattr(task, "progress", 0.0) or 0.0) >= 100.0
+            )
+            and _torrent_files_exist_on_disk(atp.ti, save_dir)
+        ):
+            want_seed_mode = True
+            try:
+                task.seed_mode = True
+            except Exception:
+                pass
+        if want_seed_mode and hasattr(atp, "flags"):
+            seed_mode_flag = getattr(tflags, "seed_mode", 0)
+            if seed_mode_flag:
+                try:
+                    atp.flags = _set_flag(atp.flags, seed_mode_flag)
+                except Exception:
+                    pass
 
         # Respect PEX disable flag if configured
         if not self._torrent_config.get("enable_pex", True):
@@ -1066,9 +1442,14 @@ class TorrentEngine:
                     try:
                         st_now = existing.status()
                         has_meta = bool(getattr(st_now, "has_metadata", True))
+                        is_seed_now = bool(getattr(st_now, "is_seeding", False)) or float(getattr(st_now, "progress", 0.0)) >= 1.0
                     except Exception:
                         has_meta = True
-                    task.status = "Downloading" if has_meta else "Fetching Metadata..."
+                        is_seed_now = False
+                    if is_seed_now or getattr(task, "status", "") == "Seeding" or getattr(task, "seed_mode", False):
+                        task.status = "Seeding"
+                    else:
+                        task.status = "Downloading" if has_meta else "Fetching Metadata..."
                     return True
                 except Exception as exc:
                     task.status = "Error"
@@ -1087,7 +1468,13 @@ class TorrentEngine:
                 if ih:
                     task.info_hash = ih
                 link = (getattr(task, "link", "") or "").strip().lower()
-                task.status = "Fetching Metadata..." if link.startswith("magnet:?") else "Downloading"
+                has_local_ti = getattr(atp, "ti", None) is not None
+                if getattr(task, "status", "") == "Seeding" or getattr(task, "seed_mode", False):
+                    task.status = "Seeding"
+                elif has_local_ti:
+                    task.status = "Downloading"
+                else:
+                    task.status = "Fetching Metadata..." if link.startswith("magnet:?") else "Downloading"
                 return True
             except Exception as exc:
                 task.status = "Error"
@@ -1171,6 +1558,7 @@ class TorrentEngine:
             if handle is not None:
                 self._uid_by_handle_key.pop(self._handle_key(handle), None)
                 if self._session is not None and handle.is_valid():
+                    self._save_metadata_cache(uid, handle)
                     try:
                         self._session.remove_torrent(handle)
                         removed_live = True
@@ -1218,6 +1606,8 @@ class TorrentEngine:
             if handle is not None:
                 self._uid_by_handle_key.pop(self._handle_key(handle), None)
                 if self._session is not None and handle.is_valid():
+                    if not delete_files:
+                        self._save_metadata_cache(uid, handle)
                     try:
                         if delete_files and hasattr(self._lt, "session") and hasattr(self._lt.session, "delete_files"):
                             self._session.remove_torrent(handle, self._lt.session.delete_files)
@@ -1230,21 +1620,42 @@ class TorrentEngine:
         if delete_files:
             save_dir = getattr(task, "save_dir", "") or ""
             base_save_dir = getattr(task, "base_save_dir", "") or ""
+            sub_names = [
+                v for v in (
+                    (getattr(task, "folder_name", "") or "").strip(),
+                    (getattr(task, "filename", "") or "").strip(),
+                )
+                if v and "\x00" not in v and not v.startswith("magnet:") and not os.path.isabs(v)
+                and ".." not in v.replace("\\", "/").split("/")
+            ]
+
+            def _cleanup_all_folders() -> bool:
+                removed_any = False
+                if save_dir and os.path.isdir(save_dir):
+                    for sub in dict.fromkeys(sub_names):
+                        sub_path = os.path.join(save_dir, sub)
+                        if os.path.isdir(sub_path):
+                            if cleanup_empty_task_folder(sub_path, save_dir):
+                                removed_any = True
+                if cleanup_empty_task_folder(save_dir, base_save_dir):
+                    removed_any = True
+                return removed_any
+
             if not removed_live:
                 safe_delete_torrent_payload(task)
-                cleanup_empty_task_folder(save_dir, base_save_dir)
+                _cleanup_all_folders()
             else:
                 # libtorrent removes files asynchronously on its disk thread; clean up leftover
                 # torrent subfolder and empty task folder once disk unlinks finish.
                 def _deferred_folder_cleanup():
-                    for delay in (0.35, 1.0, 2.5):
+                    for delay in (0.35, 1.0, 2.5, 5.0, 10.0):
                         time.sleep(delay)
                         try:
                             safe_delete_torrent_payload(task)
                         except Exception:
                             pass
                         try:
-                            if cleanup_empty_task_folder(save_dir, base_save_dir):
+                            if _cleanup_all_folders():
                                 return
                         except Exception:
                             pass
@@ -1301,10 +1712,29 @@ class TorrentEngine:
                 return cand_uid
         return None
 
+    def get_effective_seed_ratio_limit(self, task: Any) -> float:
+        """Return effective ratio limit for a torrent (-1.0 = unlimited, 0.0 = stop immediately)."""
+        task_limit = getattr(task, "seed_ratio_limit", None)
+        if task_limit is not None and task_limit != "":
+            try:
+                val = float(task_limit)
+                return -1.0 if val < 0.0 else round(min(100000.0, val), 2)
+            except (TypeError, ValueError):
+                pass
+        raw_global = self._torrent_config.get("seed_ratio_limit", DEFAULT_SEED_RATIO_LIMIT)
+        if raw_global is None or raw_global == "":
+            return DEFAULT_SEED_RATIO_LIMIT
+        try:
+            gval = float(raw_global)
+            return -1.0 if gval < 0.0 else round(min(100000.0, gval), 2)
+        except (TypeError, ValueError):
+            return DEFAULT_SEED_RATIO_LIMIT
+
     def _check_seeding_limit(self, task: Any, handle: Any) -> bool:
         """Pause and complete handle when seeding ratio limit is reached. Returns True if stopped."""
-        raw_limit = self._torrent_config.get("seed_ratio_limit", DEFAULT_SEED_RATIO_LIMIT)
-        limit = DEFAULT_SEED_RATIO_LIMIT if raw_limit is None else max(0.0, float(raw_limit))
+        limit = self.get_effective_seed_ratio_limit(task)
+        if limit < 0.0:
+            return False
         if limit == 0.0 or task.ratio >= limit:
             try:
                 if handle is not None and handle.is_valid():
@@ -1350,6 +1780,7 @@ class TorrentEngine:
                             ih = _format_info_hash(handle)
                             if ih:
                                 task.info_hash = ih
+                            self._save_metadata_cache(uid, handle)
                             self._request_resume_save(handle)
                         except ValueError as sec_exc:
                             # Immediately quarantine and remove malicious magnet metadata
@@ -1367,7 +1798,7 @@ class TorrentEngine:
                         if not self._check_seeding_limit(task, handle):
                             task.progress = 100.0
                             task.speed = 0.0
-                            if task.status not in ACTIVE_POST_PROCESS_STATUSES and task.status not in TERMINAL_POST_PROCESS_STATUSES:
+                            if task.status not in ACTIVE_POST_PROCESS_STATUSES:
                                 task.status = "Seeding"
                     if handle is not None:
                         self._request_resume_save(handle)
@@ -1409,7 +1840,18 @@ class TorrentEngine:
                     continue
                 try:
                     st = handle.status()
-                    task.progress = round(float(getattr(st, "progress", 0.0)) * 100.0, 2)
+                    ts_enum = getattr(self._lt, "torrent_status", None)
+                    checking_states = {
+                        v for v in (
+                            getattr(ts_enum, "checking_files", None),
+                            getattr(ts_enum, "checking_resume_data", None),
+                        )
+                        if v is not None
+                    }
+                    st_state = getattr(st, "state", None)
+                    is_checking = (st_state in checking_states) if checking_states else False
+                    if not (is_checking and getattr(task, "seed_mode", False) and float(getattr(task, "progress", 0.0) or 0.0) >= 100.0):
+                        task.progress = round(float(getattr(st, "progress", 0.0)) * 100.0, 2)
                     dl_bps = float(getattr(st, "download_payload_rate", getattr(st, "download_rate", 0.0)))
                     ul_bps = float(getattr(st, "upload_payload_rate", getattr(st, "upload_rate", 0.0)))
                     task.speed = dl_bps / (1024.0 * 1024.0)
@@ -1470,6 +1912,9 @@ class TorrentEngine:
                         task.upload_speed = 0.0
                         if task.status not in PROTECTED_TORRENT_STATUSES:
                             task.status = "Paused"
+                    elif is_checking and not getattr(st, "is_seeding", False):
+                        if task.status not in PROTECTED_TORRENT_STATUSES:
+                            task.status = "Checking Files..."
                     elif getattr(st, "is_seeding", False) or task.progress >= 100.0:
                         if not self._check_seeding_limit(task, handle):
                             task.progress = 100.0
@@ -1858,13 +2303,67 @@ class TorrentEngine:
                 return False
 
     def force_recheck(self, task: Any) -> bool:
+        prev_save = getattr(task, "save_dir", "") or ""
+        rec = self.reconcile_existing_torrent_files(task)
+        new_save = getattr(task, "save_dir", "") or ""
+        dir_changed = bool(new_save and os.path.normcase(new_save) != os.path.normcase(prev_save))
+
         with self._lock:
             handle = self._get_live_handle(task)
-            if handle is None:
+            # If the files live in a different resolved folder than the live handle's save_path,
+            # detach the stale handle so re-adding points libtorrent at the real files on disk.
+            if handle is not None and dir_changed:
+                uid = getattr(task, "uid", "")
+                self._handles.pop(uid, None)
+                self._uid_by_handle_key.pop(self._handle_key(handle), None)
+                try:
+                    if self._session is not None and handle.is_valid():
+                        self._session.remove_torrent(handle)
+                except Exception:
+                    pass
+                handle = None
+
+        if handle is None:
+            # Start the torrent so libtorrent loads metadata and checks existing files on disk
+            uid = getattr(task, "uid", "")
+            if uid:
+                resume_path = self._resume_file_path(uid)
+                try:
+                    if os.path.exists(resume_path):
+                        os.remove(resume_path)
+                except Exception:
+                    pass
+            if rec.get("all_exact"):
+                task.seed_mode = True
+                task.progress = 100.0
+                if rec.get("total_bytes"):
+                    task.downloaded_bytes = int(rec["total_bytes"])
+                task.status = "Seeding"
+                return self.start_task(task)
+            task.seed_mode = False
+            task.status = "Checking Files..."
+            if not self.start_task(task):
                 return False
+            with self._lock:
+                handle = self._get_live_handle(task)
+                if handle is not None:
+                    try:
+                        handle.force_recheck()
+                    except Exception:
+                        pass
+            return True
+
+        with self._lock:
             try:
+                task.seed_mode = False
+                self._disable_auto_managed(handle)
                 handle.force_recheck()
-                task.status = "Verifying..."
+                if not getattr(task, "pause_flag", False):
+                    try:
+                        handle.resume()
+                    except Exception:
+                        pass
+                task.status = "Checking Files..."
                 return True
             except Exception as exc:
                 logging.warning("Force recheck failed: %s", exc)
@@ -2076,14 +2575,44 @@ class TorrentEngine:
             return False
         dest = os.path.abspath(new_dir)
         os.makedirs(dest, exist_ok=True)
+        task.save_dir = dest
+        task.base_save_dir = dest
+        if getattr(task, "filename", ""):
+            task.filepath = os.path.normpath(os.path.join(dest, task.filename))
+
+        # Check if complete or partial files already exist at dest (or its parent if dest IS the torrent folder)
+        rec = self.reconcile_existing_torrent_files(task)
+        if rec.get("found"):
+            resolved = rec["save_dir"]
+            with self._lock:
+                handle = self._get_live_handle(task)
+                if handle is not None:
+                    uid = getattr(task, "uid", "")
+                    self._handles.pop(uid, None)
+                    self._uid_by_handle_key.pop(self._handle_key(handle), None)
+                    try:
+                        if self._session is not None and handle.is_valid():
+                            self._session.remove_torrent(handle)
+                    except Exception:
+                        pass
+            if rec.get("all_exact"):
+                task.seed_mode = True
+                task.progress = 100.0
+                if rec.get("total_bytes"):
+                    task.downloaded_bytes = int(rec["total_bytes"])
+                task.pause_flag = False
+                task.status = "Seeding"
+                return self.start_task(task)
+            task.seed_mode = False
+            task.status = "Checking Files..."
+            return self.start_task(task)
+
         with self._lock:
             handle = self._get_live_handle(task)
             if handle is None or not hasattr(handle, "move_storage"):
-                return False
+                return True
             try:
                 handle.move_storage(dest)
-                task.save_dir = dest
-                task.base_save_dir = dest
                 self._request_resume_save(handle)
                 return True
             except Exception as exc:
@@ -2121,7 +2650,8 @@ class TorrentEngine:
                 pass
 
             outstanding = 0
-            for handle in list(self._handles.values()):
+            for uid_key, handle in list(self._handles.items()):
+                self._save_metadata_cache(uid_key, handle)
                 if self._request_resume_save(handle):
                     outstanding += 1
 
@@ -2320,6 +2850,160 @@ def register_windows_torrent_associations(
         return True, "BrassFork is registered for .torrent files and magnet: links."
     except Exception as exc:
         return False, f"Failed to register Windows associations: {exc}"
+
+
+def _default_windows_create_torrent_command() -> Tuple[str, str]:
+    """Return (create_command, icon_path) for the Windows Explorer context menu."""
+    if getattr(sys, "frozen", False):
+        exe = os.path.abspath(sys.executable)
+        return f'"{exe}" --create-torrent "%1"', f'"{exe}",0'
+    py_exe = os.path.abspath(sys.executable)
+    script = os.path.abspath(os.path.join(os.path.dirname(__file__), "pyqt_downloader.py"))
+    ico_file = os.path.abspath(os.path.join(os.path.dirname(__file__), "BrassFork.ico"))
+    icon = f'"{ico_file}",0' if os.path.isfile(ico_file) else f'"{py_exe}",0'
+    return f'"{py_exe}" "{script}" --create-torrent "%1"', icon
+
+
+_EXPLORER_CTX_ROOT_KEYS: Tuple[str, str] = (
+    r"Software\Classes\*\shell\BrassFork",
+    r"Software\Classes\Directory\shell\BrassFork",
+)
+_EXPLORER_CTX_LEGACY_KEYS: Tuple[str, str] = (
+    r"Software\Classes\*\shell\BrassForkCreateTorrent",
+    r"Software\Classes\Directory\shell\BrassForkCreateTorrent",
+)
+_EXPLORER_CTX_SUBVERB = r"shell\CreateTorrent"
+
+
+def _delete_reg_tree_best_effort(wr, root, subkey: str) -> None:
+    """Recursively remove a registry key and its subkeys without failing on missing entries."""
+    try:
+        with wr.OpenKey(root, subkey) as k:
+            children = []
+            idx = 0
+            while True:
+                try:
+                    children.append(wr.EnumKey(k, idx))
+                    idx += 1
+                except OSError:
+                    break
+        for child in children:
+            _delete_reg_tree_best_effort(wr, root, subkey + "\\" + child)
+    except OSError:
+        pass
+    try:
+        wr.DeleteKey(root, subkey)
+    except OSError:
+        pass
+
+
+def register_windows_explorer_context_menu(
+    create_command: Optional[str] = None,
+    icon_path: Optional[str] = None,
+    winreg_module: Optional[Any] = None,
+) -> Tuple[bool, str]:
+    """Register a cascading 'BrassFork -> Create .torrent with BrassFork' Explorer submenu (HKCU)."""
+    if winreg_module is None and sys.platform != "win32":
+        return False, "Explorer context menu registration is only supported on Windows."
+
+    try:
+        wr = winreg_module
+        if wr is None:
+            import winreg as wr
+        default_cmd, default_icon = _default_windows_create_torrent_command()
+        cmd = create_command or default_cmd
+        icon = icon_path or default_icon
+        root = wr.HKEY_CURRENT_USER
+
+        def _set_val(subkey: str, name: str, value: str) -> None:
+            with wr.CreateKey(root, subkey) as k:
+                wr.SetValueEx(k, name, 0, wr.REG_SZ, value)
+
+        # Clean up any legacy flat context menu entries so there are no duplicates.
+        for legacy_key in _EXPLORER_CTX_LEGACY_KEYS:
+            _delete_reg_tree_best_effort(wr, root, legacy_key)
+
+        for base_key in _EXPLORER_CTX_ROOT_KEYS:
+            _set_val(base_key, "MUIVerb", "BrassFork")
+            _set_val(base_key, "Icon", icon)
+            _set_val(base_key, "SubCommands", "")
+            # MultiSelectModel=Player allows selecting many files/folders at once in Explorer.
+            _set_val(base_key, "MultiSelectModel", "Player")
+
+            verb_key = base_key + "\\" + _EXPLORER_CTX_SUBVERB
+            _set_val(verb_key, "", "Create .torrent with BrassFork")
+            _set_val(verb_key, "MUIVerb", "Create .torrent with BrassFork")
+            _set_val(verb_key, "Icon", icon)
+            _set_val(verb_key, "MultiSelectModel", "Player")
+            _set_val(verb_key + r"\command", "", cmd)
+
+        if winreg_module is None and sys.platform == "win32":
+            try:
+                import ctypes
+                ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+            except Exception:
+                pass
+
+        return True, "Added the 'BrassFork -> Create .torrent with BrassFork' submenu to Windows Explorer."
+    except Exception as exc:
+        return False, f"Failed to register Explorer context menu: {exc}"
+
+
+def unregister_windows_explorer_context_menu(
+    winreg_module: Optional[Any] = None,
+) -> Tuple[bool, str]:
+    """Remove the cascading BrassFork submenu (and any legacy flat entries) from Windows Explorer."""
+    if winreg_module is None and sys.platform != "win32":
+        return False, "Explorer context menu registration is only supported on Windows."
+
+    try:
+        wr = winreg_module
+        if wr is None:
+            import winreg as wr
+        root = wr.HKEY_CURRENT_USER
+
+        for base_key in _EXPLORER_CTX_ROOT_KEYS + _EXPLORER_CTX_LEGACY_KEYS:
+            _delete_reg_tree_best_effort(wr, root, base_key)
+
+        if winreg_module is None and sys.platform == "win32":
+            try:
+                import ctypes
+                ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+            except Exception:
+                pass
+
+        return True, "Removed the BrassFork submenu from the Windows Explorer right-click menu."
+    except Exception as exc:
+        return False, f"Failed to remove Explorer context menu: {exc}"
+
+
+def get_windows_explorer_context_menu_status(
+    winreg_module: Optional[Any] = None,
+) -> Dict[str, bool]:
+    """Return {'registered': bool, 'files': bool, 'folders': bool} for the cascading Explorer menu."""
+    status = {"registered": False, "files": False, "folders": False}
+    if winreg_module is None and sys.platform != "win32":
+        return status
+    try:
+        wr = winreg_module
+        if wr is None:
+            import winreg as wr
+        root = wr.HKEY_CURRENT_USER
+
+        def _has_submenu(base_key: str) -> bool:
+            try:
+                with wr.OpenKey(root, base_key + "\\" + _EXPLORER_CTX_SUBVERB + r"\command") as k:
+                    val, _ = wr.QueryValueEx(k, "")
+                    return bool(val)
+            except OSError:
+                return False
+
+        status["files"] = _has_submenu(_EXPLORER_CTX_ROOT_KEYS[0])
+        status["folders"] = _has_submenu(_EXPLORER_CTX_ROOT_KEYS[1])
+        status["registered"] = bool(status["files"] and status["folders"])
+    except Exception:
+        pass
+    return status
 
 
 def get_windows_association_status(winreg_module: Optional[Any] = None) -> Dict[str, bool]:

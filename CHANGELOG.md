@@ -2,6 +2,19 @@
 
 All notable changes to **BrassFork** (and its upstream **SilverSpoon** foundation by **billysams21**) are documented in this file.
 
+## [BrassFork v1.0.4.1] - 2026-12-21
+
+Small bug-fix and polish update for `v1.0.4`.
+
+### Fixed
+* Deleting active HTTP or torrent downloads with **Also delete downloaded files from disk** checked now removes the files and empty download folder reliably.
+* Stopped the background solver Chromium window from lingering in the Windows taskbar and cleaned up concurrent CAPTCHA solving errors.
+* Flattened the Live Telemetry speed graph back to zero when downloads finish or stop.
+* Added proper Windows version metadata so Task Manager shows `BrassFork`, and adjusted build/installer settings to avoid false-positive Defender flags.
+
+### Changed
+* Condensed the queue/torrent right-click menu by grouping secondary actions into submenus (**Files & Verification**, **Retry & Queue**, and **Torrent Options**) so it fits better on smaller screens.
+
 ## [BrassFork v1.0.4] - 2026-12-20
 
 ### Added
